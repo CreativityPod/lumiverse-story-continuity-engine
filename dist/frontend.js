@@ -99,8 +99,13 @@ function normalizeStoryClockValue(field, value) {
 // Never use the machine's current time, timezone or daylight saving rules.
 function storyClockInstant(world) {
   if (typeof world?.date !== "string" || typeof world.time !== "string") return null;
-  const { value: date, description: dateDescription } = clockParts(normalizeStoryClockValue("date", world.date));
-  const { value: time, description: timeDescription } = clockParts(normalizeStoryClockValue("time", world.time));
+  let dateParts, timeParts;
+  try {
+    dateParts = clockParts(normalizeStoryClockValue("date", world.date));
+    timeParts = clockParts(normalizeStoryClockValue("time", world.time));
+  } catch { return null; }
+  const { value: date, description: dateDescription } = dateParts;
+  const { value: time, description: timeDescription } = timeParts;
   if (/\b(?:approx\.?|approximate(?:ly)?|around|roughly|estimated)\b/i.test(`${dateDescription} ${timeDescription}`)) return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}(?::\d{2})?$/.test(time)) return null;
   return { millis: Date.parse(`${date}T${time}Z`), seconds: time.length === 8 };
@@ -109,9 +114,7 @@ function storyClockInstant(world) {
 function deadlineInstant(value) {
   if (typeof value !== "string") return null;
   const match = value.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2})?)$/);
-  if (!match) return null;
-  try { return storyClockInstant({ date: match[1], time: match[2] }); }
-  catch { return null; }
+  return match ? storyClockInstant({ date: match[1], time: match[2] }) : null;
 }
 
 const isStoryDeadline = value => typeof value === "string" && (value === "Unknown" || deadlineInstant(value) !== null);
@@ -125,9 +128,11 @@ function storyDuration(value) {
   return { seconds, precise: /s(?: |$)/.test(value.trim()) };
 }
 
+const countdownSeconds = value => storyDuration(value)?.seconds ?? null;
+
 function addStoryDuration(instant, duration) {
   const date = new Date(instant.millis + duration.seconds * 1000);
-  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() > 9999) return null;
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 0 || date.getUTCFullYear() > 9999) return null;
   return date.toISOString().slice(0, instant.seconds || duration.precise ? 19 : 16);
 }
 
@@ -135,8 +140,7 @@ function advanceStoryClock(previous, elapsed) {
   if (elapsed === "Unknown") return null;
   const duration = storyDuration(elapsed);
   if (!duration) throw Object.assign(new Error("Use an explicitly elapsed duration such as 20m or 1h 15m"), { field: "elapsed", code: "invalid_elapsed" });
-  let start;
-  try { start = storyClockInstant(previous); } catch { return null; }
+  const start = storyClockInstant(previous);
   if (!start || !duration.seconds) return null;
   const result = addStoryDuration(start, duration);
   if (!result) throw Object.assign(new Error("Elapsed time is outside the supported fictional calendar"), { field: "elapsed", code: "invalid_elapsed" });
@@ -154,7 +158,7 @@ function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt) {
   if (!duration) throw invalid();
   let instant;
   if (["start", "end"].includes(anchor)) {
-    try { instant = storyClockInstant(anchor === "start" ? startWorld : endWorld); } catch { /* The saved clock has no usable exact anchor. */ }
+    instant = storyClockInstant(anchor === "start" ? startWorld : endWorld);
     if (!instant) return "Unknown";
   } else instant = deadlineInstant(anchor === "due" ? previousDueAt : anchor);
   const dueAt = instant && addStoryDuration(instant, duration);
@@ -162,20 +166,25 @@ function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt) {
   return dueAt;
 }
 
-function deadlineRemainingSeconds(dueAt, world) {
-  const due = deadlineInstant(dueAt);
-  if (!due) return null;
-  try {
-    const current = storyClockInstant(world);
-    return current ? Math.max(0, (due.millis - current.millis) / 1000) : null;
-  } catch { return null; }
+function deadlineRemainingSeconds(dueAt, world, lastReading) {
+  const due = deadlineInstant(dueAt), current = due && storyClockInstant(world);
+  return current ? Math.max(0, (due.millis - current.millis) / 1000) : countdownSeconds(lastReading);
+}
+
+function storyClockFromCountdown(dueAt, reading) {
+  const due = deadlineInstant(dueAt), duration = storyDuration(reading);
+  if (!due || !duration) return null;
+  const stamp = addStoryDuration(due, { ...duration, seconds: -duration.seconds });
+  if (!stamp) return null;
+  const [date, time] = stamp.split("T");
+  return { date, time };
 }
 
 function formatDeadlineRemaining(seconds) {
   if (!Number.isFinite(seconds)) return "";
   if (seconds === 0) return "Expired";
   const parts = [];
-  for (const [unit, size] of [["day", 86400], ["hour", 3600], ["minute", 60], ["second", 1]]) {
+  for (const [unit, size] of [["hour", 3600], ["minute", 60], ["second", 1]]) {
     const count = Math.floor(seconds / size);
     if (count) parts.push(`${count} ${unit}${count === 1 ? "" : "s"}`);
     seconds %= size;
@@ -543,8 +552,11 @@ export function setup(ctx) {
       snapshotContent.append(root);
     };
     record("World and current scene", { ...snapshot.world, date: formatStoryClockValue("date", snapshot.world.date), time: formatStoryClockValue("time", snapshot.world.time) });
-    for (const { name, dueAt, timing, remainingSeconds } of snapshot.deadlines ?? []) {
-      record(name, { Deadline: dueAt === "Unknown" ? timing : dueAt?.replace("T", " "), Countdown: formatDeadlineRemaining(remainingSeconds) });
+    for (const { name, dueAt, timing, remainingSeconds, remainingIsReading } of snapshot.deadlines ?? []) {
+      const unresolved = !dueAt || dueAt === "Unknown";
+      const countdown = formatDeadlineRemaining(remainingSeconds);
+      record(name, { "Due at": unresolved ? "Unresolved" : dueAt.replace("T", " "),
+        ...(unresolved ? { Timing: timing } : {}), Countdown: countdown && remainingIsReading ? `${countdown} (last reported)` : countdown });
     }
     for (const char of snapshot.characters ?? []) record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`, { age: char.age, gender: char.gender, ...char.appearance, ...char.visible });
     const names = new Map((snapshot.characters ?? []).map(char => [char.id, char.name]));

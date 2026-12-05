@@ -360,8 +360,11 @@ export function setup(ctx) {
       snapshotContent.append(root);
     };
     record("World and current scene", { ...snapshot.world, date: formatStoryClockValue("date", snapshot.world.date), time: formatStoryClockValue("time", snapshot.world.time) });
-    for (const { name, dueAt, timing, remainingSeconds } of snapshot.deadlines ?? []) {
-      record(name, { Deadline: dueAt === "Unknown" ? timing : dueAt?.replace("T", " "), Countdown: formatDeadlineRemaining(remainingSeconds) });
+    for (const { name, dueAt, timing, remainingSeconds, remainingIsReading } of snapshot.deadlines ?? []) {
+      const unresolved = !dueAt || dueAt === "Unknown";
+      const countdown = formatDeadlineRemaining(remainingSeconds);
+      record(name, { "Due at": unresolved ? "Unresolved" : dueAt.replace("T", " "),
+        ...(unresolved ? { Timing: timing } : {}), Countdown: countdown && remainingIsReading ? `${countdown} (last reported)` : countdown });
     }
     for (const char of snapshot.characters ?? []) record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`, { age: char.age, gender: char.gender, ...char.appearance, ...char.visible });
     const names = new Map((snapshot.characters ?? []).map(char => [char.id, char.name]));

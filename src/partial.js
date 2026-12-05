@@ -163,7 +163,7 @@ export function recoverPartialTrackerOutput(output, registry, options = {}) {
     return changed;
   };
   if (!Object.hasOwn(candidate, "deadlines")) candidate.deadlines = [];
-  const clockFields = ["date", "time", "elapsed"];
+  const clockFields = ["date", "time", "elapsed", "clockSource"];
   for (const kind of TRACKER_COLLECTIONS) if (!Array.isArray(candidate[kind])) {
     note(kind, "", null, "invalid_collection", kind); candidate[kind] = [];
   }
@@ -266,7 +266,7 @@ export function scopePartialRetry(output, partial, registry) {
   for (const record of Array.isArray(output.characters) ? output.characters : []) if (references.has(record?.id) && !scoped.characters.some(entry => entry.id === record.id)) scoped.characters.push(structuredClone(record));
   // Coupled physical updates and clock rollovers must also stay together on retry.
   const coupled = [issues.filter(issue => issue.code === "dependent_change"),
-    issues.filter(issue => issue.kind === "world" && issue.fields?.some(field => ["date", "time", "elapsed"].includes(field)))];
+    issues.filter(issue => issue.kind === "world" && issue.fields?.some(field => ["date", "time", "elapsed", "clockSource"].includes(field)))];
   for (const group of coupled) if (group.some(issue => !accepted.has(issue))) for (const issue of group) {
     accepted.delete(issue);
     const records = issue.kind === "world" ? [scoped.world] : scoped[issue.kind];

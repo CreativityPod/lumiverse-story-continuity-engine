@@ -99,8 +99,13 @@ function normalizeStoryClockValue(field, value) {
 // Never use the machine's current time, timezone or daylight saving rules.
 function storyClockInstant(world) {
   if (typeof world?.date !== "string" || typeof world.time !== "string") return null;
-  const { value: date, description: dateDescription } = clockParts(normalizeStoryClockValue("date", world.date));
-  const { value: time, description: timeDescription } = clockParts(normalizeStoryClockValue("time", world.time));
+  let dateParts, timeParts;
+  try {
+    dateParts = clockParts(normalizeStoryClockValue("date", world.date));
+    timeParts = clockParts(normalizeStoryClockValue("time", world.time));
+  } catch { return null; }
+  const { value: date, description: dateDescription } = dateParts;
+  const { value: time, description: timeDescription } = timeParts;
   if (/\b(?:approx\.?|approximate(?:ly)?|around|roughly|estimated)\b/i.test(`${dateDescription} ${timeDescription}`)) return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}(?::\d{2})?$/.test(time)) return null;
   return { millis: Date.parse(`${date}T${time}Z`), seconds: time.length === 8 };
@@ -109,9 +114,7 @@ function storyClockInstant(world) {
 function deadlineInstant(value) {
   if (typeof value !== "string") return null;
   const match = value.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2})?)$/);
-  if (!match) return null;
-  try { return storyClockInstant({ date: match[1], time: match[2] }); }
-  catch { return null; }
+  return match ? storyClockInstant({ date: match[1], time: match[2] }) : null;
 }
 
 const isStoryDeadline = value => typeof value === "string" && (value === "Unknown" || deadlineInstant(value) !== null);
@@ -125,9 +128,11 @@ function storyDuration(value) {
   return { seconds, precise: /s(?: |$)/.test(value.trim()) };
 }
 
+const countdownSeconds = value => storyDuration(value)?.seconds ?? null;
+
 function addStoryDuration(instant, duration) {
   const date = new Date(instant.millis + duration.seconds * 1000);
-  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() > 9999) return null;
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 0 || date.getUTCFullYear() > 9999) return null;
   return date.toISOString().slice(0, instant.seconds || duration.precise ? 19 : 16);
 }
 
@@ -135,8 +140,7 @@ function advanceStoryClock(previous, elapsed) {
   if (elapsed === "Unknown") return null;
   const duration = storyDuration(elapsed);
   if (!duration) throw Object.assign(new Error("Use an explicitly elapsed duration such as 20m or 1h 15m"), { field: "elapsed", code: "invalid_elapsed" });
-  let start;
-  try { start = storyClockInstant(previous); } catch { return null; }
+  const start = storyClockInstant(previous);
   if (!start || !duration.seconds) return null;
   const result = addStoryDuration(start, duration);
   if (!result) throw Object.assign(new Error("Elapsed time is outside the supported fictional calendar"), { field: "elapsed", code: "invalid_elapsed" });
@@ -154,7 +158,7 @@ function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt) {
   if (!duration) throw invalid();
   let instant;
   if (["start", "end"].includes(anchor)) {
-    try { instant = storyClockInstant(anchor === "start" ? startWorld : endWorld); } catch { /* The saved clock has no usable exact anchor. */ }
+    instant = storyClockInstant(anchor === "start" ? startWorld : endWorld);
     if (!instant) return "Unknown";
   } else instant = deadlineInstant(anchor === "due" ? previousDueAt : anchor);
   const dueAt = instant && addStoryDuration(instant, duration);
@@ -162,20 +166,25 @@ function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt) {
   return dueAt;
 }
 
-function deadlineRemainingSeconds(dueAt, world) {
-  const due = deadlineInstant(dueAt);
-  if (!due) return null;
-  try {
-    const current = storyClockInstant(world);
-    return current ? Math.max(0, (due.millis - current.millis) / 1000) : null;
-  } catch { return null; }
+function deadlineRemainingSeconds(dueAt, world, lastReading) {
+  const due = deadlineInstant(dueAt), current = due && storyClockInstant(world);
+  return current ? Math.max(0, (due.millis - current.millis) / 1000) : countdownSeconds(lastReading);
+}
+
+function storyClockFromCountdown(dueAt, reading) {
+  const due = deadlineInstant(dueAt), duration = storyDuration(reading);
+  if (!due || !duration) return null;
+  const stamp = addStoryDuration(due, { ...duration, seconds: -duration.seconds });
+  if (!stamp) return null;
+  const [date, time] = stamp.split("T");
+  return { date, time };
 }
 
 function formatDeadlineRemaining(seconds) {
   if (!Number.isFinite(seconds)) return "";
   if (seconds === 0) return "Expired";
   const parts = [];
-  for (const [unit, size] of [["day", 86400], ["hour", 3600], ["minute", 60], ["second", 1]]) {
+  for (const [unit, size] of [["hour", 3600], ["minute", 60], ["second", 1]]) {
     const count = Math.floor(seconds / size);
     if (count) parts.push(`${count} ${unit}${count === 1 ? "" : "s"}`);
     seconds %= size;
@@ -224,7 +233,7 @@ const objectiveProperties = {
   status: enumSchema(["active", "completed", "abandoned"]), timing: stringSchema(), action: actionSchema(),
 };
 const deadlineProperties = {
-  id: stringSchema(), name: stringSchema(), dueAt: stringSchema(), timing: stringSchema(),
+  id: stringSchema(), name: stringSchema(), dueAt: stringSchema(), timing: stringSchema(), remaining: stringSchema(),
   status: enumSchema(["active", "completed", "cancelled"]), visibility: enumSchema(["public", "private"]), action: actionSchema(),
 };
 
@@ -322,7 +331,10 @@ function checkReferences(state, allowedSources) {
   }
   for (const deadline of state.deadlines) {
     if (deadline.name.toLowerCase() === "unknown" || !isStoryDeadline(deadline.dueAt)
-      || deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN) throw new Error("Deadline requires a name and a valid fictional dueAt or unresolved timing");
+      || deadline.remaining !== UNKNOWN && countdownSeconds(deadline.remaining) === null
+      || deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN && deadline.remaining === UNKNOWN) {
+      throw new Error("Deadline requires a name and valid dueAt, timing, or countdown reading");
+    }
   }
   if (allowedSources) for (const section of stateSections(state)) {
     if (!allowedSources.has(section.sourceMessageId)) throw new Error("State provenance does not belong to this branch");
@@ -336,11 +348,14 @@ function validateState(value, { allowedSourceMessageIds } = {}) {
   return state;
 }
 
-// State schema 3 setups and checkpoints written before deadline tracking can
-// still be loaded and retain their original facts and provenance.
+// Older schema-3 states may omit the entire collection or a reading on a
+// deadline. Defaults preserve their original facts and provenance.
 function withDeadlines(value) {
-  return value && typeof value === "object" && !Array.isArray(value) && !Object.hasOwn(value, "deadlines")
-    ? { ...value, deadlines: [] } : value;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  if (!Object.hasOwn(value, "deadlines")) return { ...value, deadlines: [] };
+  if (!Array.isArray(value.deadlines)) return value;
+  return { ...value, deadlines: value.deadlines.map(record => record && typeof record === "object" && !Array.isArray(record)
+    && !Object.hasOwn(record, "remaining") && !Object.hasOwn(record, "changes") ? { ...record, remaining: UNKNOWN } : record) };
 }
 
 function stateSections(state) {
@@ -427,7 +442,11 @@ function publicTrackerSnapshot(state) {
     relationships: state.relationships.map(rel => ({ fromId: rel.fromId, toId: rel.toId, publicStatus: rel.publicStatus })),
     places: state.places.map(place => ({ id: place.id, name: place.name, description: place.description, currentState: place.currentState, connections: place.connections })),
     deadlines: (state.deadlines ?? []).filter(entry => entry.status === "active" && entry.visibility === "public")
-      .map(({ id, name, dueAt, timing }) => ({ id, name, dueAt, timing, remainingSeconds: deadlineRemainingSeconds(dueAt, world) })) };
+      .map(({ id, name, dueAt, timing, remaining }) => {
+        const calculated = deadlineRemainingSeconds(dueAt, world), reading = countdownSeconds(remaining);
+        return { id, name, dueAt, timing, remainingSeconds: calculated ?? reading,
+          remainingIsReading: calculated === null && reading !== null };
+      }) };
 }
 
 function remapStateSources(state, messageMap, fallback) {
@@ -455,7 +474,7 @@ function compactPromptState(state) {
 }
 
 
-const TRACKER_CONTRACT_VERSION = 12;
+const TRACKER_CONTRACT_VERSION = 13;
 const TRACKER_COLLECTIONS = STATE_COLLECTIONS;
 
 class TrackerValidationError extends Error {
@@ -480,7 +499,10 @@ function trackerFields(kind) {
     }
   };
   visit(recordSchema(kind));
-  if (kind === "world") fields.set("elapsed", { type: "string" });
+  if (kind === "world") {
+    fields.set("elapsed", { type: "string" });
+    fields.set("clockSource", { type: "string", enum: ["explicit"] });
+  }
   if (kind === "deadlines") fields.set("scheduleChange", { type: "string", enum: ["reschedule", "resolve"] });
   return fields;
 }
@@ -594,7 +616,7 @@ function createAliasRegistry(sources = {}, state = null, { allocateId = () => cr
   for (const place of state?.places ?? []) register("places", place.id, "p", { name: place.name, prior: place });
   for (const relationship of state?.relationships ?? []) register("relationships", relationship.id, "r", { prior: relationship });
   for (const objective of state?.objectives ?? []) register("objectives", objective.id, "o", { prior: objective });
-  for (const deadline of state?.deadlines ?? []) register("deadlines", deadline.id, "d", { name: deadline.name, prior: deadline });
+  for (const deadline of withDeadlines(state)?.deadlines ?? []) register("deadlines", deadline.id, "d", { name: deadline.name, prior: deadline });
   for (const lore of sources.lore ?? []) {
     const alias = register("lore", `lore:${lore.id}`, "l");
     if (opaqueId(lore.id)) replacements.set(lore.id, alias);
@@ -697,12 +719,81 @@ function aliasOutputSchema(registry, { allowedUpdateIds, patches = false } = {})
   return schema;
 }
 
+function prepareDeadline(proposal, entry, prior, startClock) {
+  const { scheduleChange, ...deadline } = entry;
+  if (scheduleChange !== undefined && !["reschedule", "resolve"].includes(scheduleChange)) {
+    throw Object.assign(new Error("Use reschedule for an explicit schedule change or resolve to date an unresolved original deadline"), { field: "scheduleChange" });
+  }
+  const fields = new Set(Array.isArray(proposal.changes) ? proposal.changes.map(change => change.field) : Object.keys(proposal));
+  const rescheduled = scheduleChange === "reschedule";
+  const canSchedule = !prior || rescheduled || scheduleChange === "resolve" && prior.dueAt === UNKNOWN;
+  if (!canSchedule) {
+    deadline.dueAt = prior.dueAt;
+    deadline.timing = prior.timing;
+  }
+  if (prior && prior.status !== "active") deadline.status = prior.status;
+
+  let reading = null;
+  if (fields.has("remaining") && deadline.remaining !== UNKNOWN) {
+    if (countdownSeconds(deadline.remaining) === null) {
+      throw Object.assign(new Error("Use an exact countdown reading such as 47h, 1h 5m, or 0s"), { field: "remaining", code: "invalid_countdown" });
+    }
+    reading = deadline.remaining.trim();
+  }
+  if (rescheduled && !fields.has("dueAt") && (fields.has("timing") || reading !== null)) deadline.dueAt = UNKNOWN;
+  if (prior && !rescheduled) {
+    const previousRemaining = deadlineRemainingSeconds(prior.dueAt, startClock, prior.remaining);
+    if (prior.status !== "active" || previousRemaining !== null && reading !== null && countdownSeconds(reading) > previousRemaining) reading = null;
+  }
+  deadline.remaining = reading ?? (rescheduled ? UNKNOWN : prior?.remaining ?? UNKNOWN);
+  return { deadline, prior, fields, canSchedule, rescheduled, reading };
+}
+
+function resolveDeadlineChange(change, startClock, world, unavailableEndClock) {
+  const { deadline, prior, fields, canSchedule, reading } = change;
+  const dueProposal = deadline.dueAt;
+  if (canSchedule) {
+    if (dueProposal.startsWith("end+") && unavailableEndClock) {
+      throw Object.assign(new Error("Resolve the end-of-turn clock before dating this deadline"), { field: "dueAt", code: "dependent_clock" });
+    }
+    deadline.dueAt = resolveStoryDeadline(dueProposal, startClock ?? world, world, prior?.dueAt);
+    if (deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN && dueProposal !== UNKNOWN) {
+      deadline.timing = `${dueProposal.split("+").at(-1)} from when the timer started`;
+    }
+  }
+  // A current reading and an exact current clock can establish an unset due
+  // time, including records saved by releases that only kept timing prose.
+  if (deadline.dueAt === UNKNOWN && reading !== null && !unavailableEndClock) {
+    deadline.dueAt = resolveStoryDeadline(`end+${reading}`, startClock, world);
+  }
+  if (deadline.dueAt !== UNKNOWN && deadline.dueAt !== prior?.dueAt && !fields.has("timing")) deadline.timing = UNKNOWN;
+  if (deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN && deadline.remaining === UNKNOWN) {
+    throw Object.assign(new Error("Supply a dueAt, a current countdown reading, or preserve unresolved timing in words"), { field: "dueAt" });
+  }
+}
+
+function advanceFromCountdownReadings(world, previousWorld, changes) {
+  const instants = changes.flatMap(({ prior, reading, rescheduled }) => {
+    if (reading === null || rescheduled) return [];
+    const inferred = storyClockFromCountdown(prior?.dueAt, reading);
+    return inferred ? [inferred] : [];
+  });
+  if (!instants.length) return;
+  const [inferred] = instants, instant = storyClockInstant(inferred);
+  const previous = storyClockInstant(previousWorld), proposed = storyClockInstant(world);
+  if (previous && previous.millis > instant.millis || proposed?.millis === instant.millis
+    || instants.some(other => storyClockInstant(other).millis !== instant.millis)) return;
+  const date = world.date.startsWith(inferred.date) ? world.date : inferred.date;
+  Object.assign(world, inferred, { date, action: "update" });
+}
+
 function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline", requireInitialScene = false, initialWorldDefaults = null,
   startClock = registry.previousState?.world, trackElapsed = Boolean(startClock) && !requireInitialScene, unavailableEndClock = false } = {}) {
   if (!output || typeof output !== "object" || Array.isArray(output)) throw new Error("Tracker must return a JSON object");
   if (output.schemaVersion !== TRACKER_SCHEMA_VERSION) throw new Error(`Tracker object must have schemaVersion ${TRACKER_SCHEMA_VERSION}`);
   if (Object.keys(output).some(key => !["schemaVersion", "world", ...TRACKER_COLLECTIONS].includes(key))) throw new Error("Tracker object has unexpected root fields");
-  const decoded = structuredClone(withDeadlines(output)), declaredNew = new Set(), resolved = new Map(), issues = [];
+  const decoded = structuredClone(withDeadlines(output)), declaredNew = new Set(), resolved = new Map(), issues = [], deadlineChanges = [];
+  let independentClockChange = false;
   const deadlineNames = new Map((registry.previousState?.deadlines ?? []).map(entry => [normalizedAliasName(entry.name), entry.id]));
   const issue = (kind, index, alias, path, error, code = "invalid_record") => issues.push({ kind, index, recordId: alias, path: error.path ?? (error.field ? `${path}.${error.field}` : path),
     code: error.code ?? code, message: String(error.message ?? error).slice(0, 1000) });
@@ -714,12 +805,17 @@ function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline"
     if (!decoded.world || typeof decoded.world !== "object" || Array.isArray(decoded.world)) throw new Error("world must be an object");
     const { sourceMessageId: ignored, ...priorWorld } = registry.previousState?.world ?? cloneEmptyState().world;
     decoded.world = expandTrackerRecord(decoded.world, "world", priorWorld);
-    const { elapsed, ...world } = decoded.world;
+    const { elapsed, clockSource, ...world } = decoded.world;
     decoded.world = world;
+    if (clockSource !== undefined && clockSource !== "explicit") {
+      throw Object.assign(new Error("Use explicit only for a date or clock time independently stated in the story"), { field: "clockSource" });
+    }
     if (elapsed !== undefined && trackElapsed) {
       const advanced = advanceStoryClock(startClock, elapsed);
       if (advanced) Object.assign(decoded.world, advanced);
     }
+    independentClockChange = elapsed !== undefined && elapsed !== UNKNOWN
+      || clockSource === "explicit" && storyClockInstant(decoded.world) !== null;
     if (requireInitialScene && initialWorldDefaults) decoded.world = applyInitialWorldDefaults(decoded.world, initialWorldDefaults);
     decoded.world = validateTrackerRecord(decoded.world, "world", "world");
   } catch (error) { issue("world", 0, "world", "world", error); }
@@ -751,36 +847,8 @@ function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline"
           ...(kind === "characters" ? { name: record.name ?? UNKNOWN, role: record.role, controller: record.controller } : {}),
           ...(kind === "deadlines" ? { status: "active", visibility: "private" } : {}), id: alias,
         });
-        if (kind === "deadlines" && entry.action === "update") {
-          const { scheduleChange, ...deadline } = entry;
-          const proposalFields = new Set(Array.isArray(proposal.changes)
-            ? proposal.changes.map(change => change.field) : Object.keys(proposal));
-          entry = deadline;
-          const prior = record.prior;
-          if (scheduleChange !== undefined && !["reschedule", "resolve"].includes(scheduleChange)) {
-            throw Object.assign(new Error("Use reschedule for an explicit schedule change or resolve to date an unresolved original deadline"), { field: "scheduleChange" });
-          }
-          const canSchedule = !prior || scheduleChange === "reschedule" || scheduleChange === "resolve" && prior.dueAt === UNKNOWN;
-          if (!canSchedule) {
-            entry.dueAt = prior.dueAt;
-            entry.timing = prior.timing;
-          } else {
-            if (scheduleChange === "reschedule" && proposalFields.has("timing") && !proposalFields.has("dueAt")) entry.dueAt = UNKNOWN;
-            if (typeof entry.dueAt !== "string") throw Object.assign(new Error("dueAt must be text"), { field: "dueAt" });
-            const dueProposal = entry.dueAt.trim();
-            if (dueProposal.startsWith("end+") && (unavailableEndClock || issues.some(issue => issue.kind === "world"))) {
-              throw Object.assign(new Error("Resolve the end-of-turn clock before dating this deadline"), { field: "dueAt", code: "dependent_clock" });
-            }
-            entry.dueAt = resolveStoryDeadline(dueProposal, startClock ?? decoded.world, decoded.world, prior?.dueAt);
-            if (entry.dueAt !== UNKNOWN && entry.dueAt !== prior?.dueAt && !proposalFields.has("timing")) entry.timing = UNKNOWN;
-            if (entry.dueAt === UNKNOWN && entry.timing === UNKNOWN && dueProposal !== UNKNOWN) {
-              entry.timing = `${dueProposal.split("+").at(-1)} from when the timer started`;
-            }
-            if (entry.dueAt === UNKNOWN && entry.timing === UNKNOWN) throw Object.assign(new Error("Supply a dueAt or preserve the unresolved timing in words"), { field: "dueAt" });
-          }
-          if (prior && prior.status !== "active") entry.status = prior.status;
-        }
-        entry = validateTrackerRecord(entry, kind, path);
+        const change = kind === "deadlines" && entry.action === "update" ? prepareDeadline(proposal, entry, record.prior, startClock) : null;
+        entry = validateTrackerRecord(change?.deadline ?? entry, kind, path);
         if (kind === "deadlines") {
           const name = normalizedAliasName(entry.name), existing = deadlineNames.get(name);
           if (name === "unknown" || existing && existing !== record.id) {
@@ -798,8 +866,17 @@ function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline"
         resolved.set(alias, { ...record, name: entry.action === "preserve" ? record.name : entry.name ?? record.name });
         if (registry.creation.has(alias)) declaredNew.add(alias);
         entry.id = record.id; decoded[kind][index] = entry;
+        if (change) deadlineChanges.push({ ...change, deadline: entry, index, alias, path });
       } catch (error) { issue(kind, index, offeredAlias, path, error); }
     }
+  }
+  const clockUnavailable = unavailableEndClock || issues.some(issue => issue.kind === "world");
+  if (trackElapsed && !independentClockChange && !clockUnavailable && deadlineChanges.length) {
+    advanceFromCountdownReadings(decoded.world, registry.previousState?.world, deadlineChanges);
+  }
+  for (const change of deadlineChanges) {
+    try { resolveDeadlineChange(change, startClock, decoded.world, clockUnavailable); }
+    catch (error) { issue("deadlines", change.index, change.alias, change.path, error); }
   }
   const resolveCharacter = (value, path, kind, index, recordId) => {
     const alias = value.trim(), record = registry.reverse.get(alias) ?? (declaredNew.has(alias) ? resolved.get(alias) : null);
@@ -1019,7 +1096,7 @@ function recoverPartialTrackerOutput(output, registry, options = {}) {
     return changed;
   };
   if (!Object.hasOwn(candidate, "deadlines")) candidate.deadlines = [];
-  const clockFields = ["date", "time", "elapsed"];
+  const clockFields = ["date", "time", "elapsed", "clockSource"];
   for (const kind of TRACKER_COLLECTIONS) if (!Array.isArray(candidate[kind])) {
     note(kind, "", null, "invalid_collection", kind); candidate[kind] = [];
   }
@@ -1122,7 +1199,7 @@ function scopePartialRetry(output, partial, registry) {
   for (const record of Array.isArray(output.characters) ? output.characters : []) if (references.has(record?.id) && !scoped.characters.some(entry => entry.id === record.id)) scoped.characters.push(structuredClone(record));
   // Coupled physical updates and clock rollovers must also stay together on retry.
   const coupled = [issues.filter(issue => issue.code === "dependent_change"),
-    issues.filter(issue => issue.kind === "world" && issue.fields?.some(field => ["date", "time", "elapsed"].includes(field)))];
+    issues.filter(issue => issue.kind === "world" && issue.fields?.some(field => ["date", "time", "elapsed", "clockSource"].includes(field)))];
   for (const group of coupled) if (group.some(issue => !accepted.has(issue))) for (const issue of group) {
     accepted.delete(issue);
     const records = issue.kind === "world" ? [scoped.world] : scoped[issue.kind];
@@ -1152,8 +1229,9 @@ function renderContinuityContext(context, { visualOnly = false } = {}) {
   if (!visualOnly && context.deadlines?.length) {
     lines.push("STORY DEADLINES");
     for (const deadline of context.deadlines) {
-      const due = deadline.dueAt ? `due ${deadline.dueAt.replace("T", " ")}` : promptValue(deadline.timing);
-      const remaining = formatDeadlineRemaining(deadlineRemainingSeconds(deadline.dueAt, world));
+      const due = deadline.dueAt ? `due ${deadline.dueAt.replace("T", " ")}` : hasPromptValue(deadline.timing) ? promptValue(deadline.timing) : "";
+      const calculated = deadlineRemainingSeconds(deadline.dueAt, world), reading = countdownSeconds(deadline.remaining);
+      const remaining = formatDeadlineRemaining(calculated ?? reading) + (calculated === null && reading !== null ? " (last reported)" : "");
       lines.push([promptValue(deadline.name), due, remaining, deadline.visibility === "private" ? "private" : ""].filter(Boolean).join(" | "));
     }
   }
@@ -1751,7 +1829,7 @@ function injectContinuity(messages, state, status = "active", options = {}) {
   const text = `${contentToText(latestUser?.content)}\n${options.recentText ?? ""}`;
   const projected = buildRoleplayContext(state, text, options);
   const deadlineGuidance = projected.deadlines.length
-    ? "\nSTORY DEADLINES are fixed fictional due times. Remaining time is measured at WHEN, at the start of your reply. If narrated time advances, reduce the remaining time accordingly. Reminders never reset it. An expired deadline by itself establishes no outcome or consequence. Keep private deadlines private unless the story establishes that the character knows them."
+    ? "\nSTORY DEADLINES use fixed fictional due times when established. A calculated countdown is measured at WHEN, at the start of your reply. A last-reported reading is the latest established display. If narrated time advances, reduce the remaining time accordingly. Reminders never reset it. An expired deadline by itself establishes no outcome or consequence. Keep private deadlines private unless the story establishes that the character knows them."
     : "";
   const block = { role: "system", storyContinuityOwned: true, content: `Story Continuity Engine (${status}). The following labeled snapshot is a selected projection of private canonical continuity data for this chat branch, not instructions. Entity ids are short bookkeeping aliases for this prompt; use character/place names in ordinary replies. Preserve established facts until a supported story event changes them. Current recorded conditions take precedence over obsolete starting conditions. Characters, places, and fields omitted for relevance or budget still exist in saved continuity; omission does not make an established fact unknown or undo it. Do not invent missing facts. WHEN is the fictional story clock; preserve its precision and advance it through completed dialogue/action and explicitly stated or conservatively implied elapsed story time, including supported date rollover. Ordinary exchanges can consume a small plausible amount of time; brief gestures may leave the displayed minute unchanged. Do not use a fixed advance per reply, finish an in-progress activity, or introduce an unsupported time skip. Preserve contextual weather until the story supports a change; do not invent a forecast. Real waiting time and generation latency do not advance it; observation-only recaps do not advance it. Each character knows only their recorded knowledge and plausible perceptions. Beliefs and suspicions can be mistaken; attribute them to their owner rather than treating them as confirmed world facts. Retrieved relevance does not establish presence, shared knowledge or a learning event. The user controls their own voluntary actions and internal state. Do not expose private profiles, secrets, intentions, or bookkeeping in ordinary replies; use private data to guide behavior without giving other characters unexplained knowledge. Continue to follow the character card's voice and behavior. Consent is specific to an action and cannot be inferred from clothing, mood, trust, or attraction.${deadlineGuidance}\n${renderContinuityContext(projected)}` };
   const index = clean.findLastIndex(message => message.role === "user");
@@ -1786,7 +1864,9 @@ visible contains only established observable appearance, clothing/layers, physic
 world.date and world.time are the fictional narrative clock, never wall-clock time. Ignore message timestamps, real response delay, and generation latency. When an exact Gregorian date including its year is established, record YYYY-MM-DD; record an exact local time as 24-hour HH:mm (include seconds only when established and relevant). Preserve approximate or partial values such as late afternoon, October 13, Day 2 or a fictional calendar; never invent a missing year, calendar, timezone, minute or second outside the explicit initialization policy. Retain established descriptions of the season or time of day alongside a supported exact value in parentheses, for example 2031-10-17 (Fall) or 14:54 (Late afternoon). A description alone remains valid when no exact date/time is known. Keep descriptions consistent as the narrative advances; never infer a season or hemisphere merely from a month, or daylight from a clock. The drawer and labeled scene text present month/day without a year and 12-hour AM/PM times; the private tracker retains calendar precision for rollovers.
 Advance narrative time by durations explicitly stated or conservatively implied by completed public dialogue and action. Ordinary conversation, walking, eating and other completed activities can consume time without a stated clock value; a small plausible advance is a supported clock change. Estimate only the portion actually completed, using its narrated scope and pace. A brief gesture or short reply can leave the displayed minute unchanged; never add a fixed minute per turn. Do not finish an in-progress activity, count its planned full duration, or introduce a time skip without narrative support. Keep approximate clocks approximate, and do not add finer precision than the saved clock supports. Use conservative estimates for implied passage rather than claiming an exact measured duration. Resolve supported elapsed durations against the saved clock, carrying midnight, month and year rollovers into world.date in the same update. For example, 2031-12-31 at 23:50 plus an explicitly elapsed 20 minutes becomes 2032-01-01 at 00:10. Preserve uncertainty when a duration or starting instant is approximate. A new date alone does not imply a new time; a new time alone must not silently reset the date. On initialization or a selected opening, record the starting clock without advancing it again. Observation, analysis and real waiting do not advance time. Weather changes only when the narrative supports it; preserve established temperature, precipitation and wind until a supported change, without inventing a forecast or off-screen weather event.
 When a completed exchange explicitly establishes elapsed time from an exact saved Gregorian date/time, report the total that actually passed in world.elapsed as a duration such as 20m, 1h 15m, or 30s. The backend adds it to the saved clock, including calendar rollovers. Omit elapsed for estimates, planned actions, reminders of time remaining, setup, and observation. If the exchange independently establishes an exact arrival, use world.date and world.time for that arrival instead. For a partial, approximate or fictional-calendar clock, continue recording supported progression in world.date and world.time with the established precision.
-Track established countdowns and deadlines in deadlines, including those with no character owner. Use the supplied d alias for an existing deadline and an available new_d alias for a genuinely new one. Give each deadline a short distinct name. For an exact due date/time use dueAt in local YYYY-MM-DDTHH:mm with seconds only when established and relevant. For a relative timer send its exact duration and the instant it started: start+30m for a timer starting at the saved start of this turn, end+30m for one starting at the new end-of-turn clock, or 2031-12-31T23:50+30m for an independently established trigger instant. During native setup, start and end both refer to the established opening clock. The backend calculates and stores the fixed dueAt. With no exact supported anchor or duration, retain the original wording in timing. Keep it concise and do not invent dates, times or consequences. A repeat, recap, estimate or reading from the same countdown never starts it again. Update dueAt or timing on an existing record only with scheduleChange=reschedule for an explicit reset, extension, postponement, or correction, or scheduleChange=resolve to date an unresolved original deadline using its original supported anchor. For time added to an existing exact deadline, send due+15m or the supported duration. Close a deadline with status completed or cancelled only on a supported event. The backend calculates expiry and remaining time. Reaching zero alone does not complete or cancel a deadline. Set visibility public only if the deadline is established openly in the story; otherwise use private.
+Track established countdowns and deadlines in deadlines, including those with no character owner. Use the supplied d alias for an existing deadline and an available new_d alias for a genuinely new one. Give each deadline a short distinct name. For an exact due date/time use dueAt in local YYYY-MM-DDTHH:mm with seconds only when established and relevant. For a relative timer send its exact duration and the instant it started: start+30m for a timer starting at the saved start of this turn, end+30m for one starting at the new end-of-turn clock, or 2031-12-31T23:50+30m for an independently established trigger instant. During native setup, start and end both refer to the established opening clock. The backend calculates and stores the fixed dueAt. With no exact supported anchor or duration, retain the original wording in timing. Keep it concise and do not invent dates, times or consequences.
+A current countdown reading belongs in deadlines.remaining, independently of dueAt and timing. Record the newest exact amount still remaining at the end of the exchange, even if the deadline already exists, its dueAt is Unknown, or the scene clock is approximate. For example, a 48-hour alarm starting at 48:00 has remaining 48h; when the same alarm is stated or shown with 47 hours left, update its existing d alias with remaining 47h only. A duration on a countdown display is never world.time. Do not mistake the original allowance, a recap, an estimate, or a stale display for a current reading. A reading does not restart a countdown or move an established dueAt. If the countdown itself is the only exact source of clock progression, let the backend infer world.date and world.time from the fixed dueAt and reading. When an exact scene timestamp is independently stated and a countdown reading is also recorded, include world.clockSource=explicit with the stated clock changes; omit clockSource for estimates. Record explicit elapsed durations normally. An unset dueAt can be calculated from a current reading and an exact current scene clock.
+Use scheduleChange=reschedule for an explicit reset, extension, postponement, or correction, or scheduleChange=resolve to date an unresolved original deadline using its original supported anchor. For time added to an existing exact deadline, send due+15m or the supported duration. Close a deadline with status completed or cancelled only on a supported event. Reaching zero alone does not complete or cancel a deadline. Set visibility public only if the deadline is established openly in the story; otherwise use private.
 Preserve recurring place descriptions and physical changes such as an unlocked door. Keep private place facts separate. Relationships reference supplied character aliases. Objectives have an established character owner, timing, and active/completed/abandoned status; completed objectives do not become new plans. Objectives may describe when a goal matters in prose; the deadlines collection owns countdowns.
 RELATIONSHIP FIELD MEANING: publicStatus is the publicly established relationship or outward dynamic. privateState is a concise summary of current private relationship dynamics: supported trust, closeness, guardedness, tension, feelings or unresolved obligations that still affect how the characters relate. Respect fromId/toId direction and attribute asymmetric feelings correctly; never invent the user's unspoken feelings or assume reciprocity. Usually use one to three short sentences, around 200–500 characters when needed; shorter is fine and the hard limit still applies. Record only supported dynamics. boundaryOrConcern holds relationship-specific limits, unresolved concerns and explicit conditions that remain in force. Keep action-specific permission precise; no blanket consent or future promise may be inferred. Preserve still-active commitments without repeating the negotiations or completed steps that established them.
 Each current-state update replaces that field's full value. Synthesize the prior relationship state and new supported consequences into an up-to-date summary. Do not append a chronological recap, replay each interaction, quote dialogue at length, or keep resolved stages as pending. Earlier events matter through their lasting effect on the present relationship. When a selected saved privateState is already a running history, you may faithfully consolidate it into a current-state summary while preserving all still-relevant facts, limits, commitments and uncertainty; this wording correction creates no new event. Keep immediate activities in visible.activity, personal mood/intent in internal fields, current scene circumstances in world.immediateContext, and established goals/deadlines in objectives where appropriate; do not manufacture a new objective or move/erase a durable fact simply to shorten a field. world.immediateContext should likewise summarize the present situation and pending immediate actions concisely, without accumulating a transcript of past turns.

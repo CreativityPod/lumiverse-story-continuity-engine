@@ -1,6 +1,6 @@
 import { TRACKER_SCHEMA_VERSION, TRACKER_OUTPUT_JSON_SCHEMA, MAX_STORY_DEADLINES, UNKNOWN, validateTrackerRecord, cloneEmptyState, partialTrackerPreview, withDeadlines } from "./schemas.js";
 import { TRACKER_COLLECTIONS, TrackerValidationError, expandTrackerRecord, trackerPatchRecordSchema } from "./protocol.js";
-import { advanceStoryClock, applyInitialWorldDefaults, resolveStoryDeadline } from "./clock.js";
+import { advanceStoryClock, applyInitialWorldDefaults, countdownSeconds, deadlineRemainingSeconds, resolveStoryDeadline, storyClockFromCountdown, storyClockInstant } from "./clock.js";
 
 const ALIAS_LIMITS = { characters: 24, places: 32, relationships: 48, objectives: 12, deadlines: MAX_STORY_DEADLINES };
 const opaqueId = value => /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(value) || value.length >= 16 && /\d/.test(value) && !/\s/.test(value);
@@ -29,7 +29,7 @@ export function createAliasRegistry(sources = {}, state = null, { allocateId = (
   for (const place of state?.places ?? []) register("places", place.id, "p", { name: place.name, prior: place });
   for (const relationship of state?.relationships ?? []) register("relationships", relationship.id, "r", { prior: relationship });
   for (const objective of state?.objectives ?? []) register("objectives", objective.id, "o", { prior: objective });
-  for (const deadline of state?.deadlines ?? []) register("deadlines", deadline.id, "d", { name: deadline.name, prior: deadline });
+  for (const deadline of withDeadlines(state)?.deadlines ?? []) register("deadlines", deadline.id, "d", { name: deadline.name, prior: deadline });
   for (const lore of sources.lore ?? []) {
     const alias = register("lore", `lore:${lore.id}`, "l");
     if (opaqueId(lore.id)) replacements.set(lore.id, alias);
@@ -132,12 +132,81 @@ export function aliasOutputSchema(registry, { allowedUpdateIds, patches = false 
   return schema;
 }
 
+function prepareDeadline(proposal, entry, prior, startClock) {
+  const { scheduleChange, ...deadline } = entry;
+  if (scheduleChange !== undefined && !["reschedule", "resolve"].includes(scheduleChange)) {
+    throw Object.assign(new Error("Use reschedule for an explicit schedule change or resolve to date an unresolved original deadline"), { field: "scheduleChange" });
+  }
+  const fields = new Set(Array.isArray(proposal.changes) ? proposal.changes.map(change => change.field) : Object.keys(proposal));
+  const rescheduled = scheduleChange === "reschedule";
+  const canSchedule = !prior || rescheduled || scheduleChange === "resolve" && prior.dueAt === UNKNOWN;
+  if (!canSchedule) {
+    deadline.dueAt = prior.dueAt;
+    deadline.timing = prior.timing;
+  }
+  if (prior && prior.status !== "active") deadline.status = prior.status;
+
+  let reading = null;
+  if (fields.has("remaining") && deadline.remaining !== UNKNOWN) {
+    if (countdownSeconds(deadline.remaining) === null) {
+      throw Object.assign(new Error("Use an exact countdown reading such as 47h, 1h 5m, or 0s"), { field: "remaining", code: "invalid_countdown" });
+    }
+    reading = deadline.remaining.trim();
+  }
+  if (rescheduled && !fields.has("dueAt") && (fields.has("timing") || reading !== null)) deadline.dueAt = UNKNOWN;
+  if (prior && !rescheduled) {
+    const previousRemaining = deadlineRemainingSeconds(prior.dueAt, startClock, prior.remaining);
+    if (prior.status !== "active" || previousRemaining !== null && reading !== null && countdownSeconds(reading) > previousRemaining) reading = null;
+  }
+  deadline.remaining = reading ?? (rescheduled ? UNKNOWN : prior?.remaining ?? UNKNOWN);
+  return { deadline, prior, fields, canSchedule, rescheduled, reading };
+}
+
+function resolveDeadlineChange(change, startClock, world, unavailableEndClock) {
+  const { deadline, prior, fields, canSchedule, reading } = change;
+  const dueProposal = deadline.dueAt;
+  if (canSchedule) {
+    if (dueProposal.startsWith("end+") && unavailableEndClock) {
+      throw Object.assign(new Error("Resolve the end-of-turn clock before dating this deadline"), { field: "dueAt", code: "dependent_clock" });
+    }
+    deadline.dueAt = resolveStoryDeadline(dueProposal, startClock ?? world, world, prior?.dueAt);
+    if (deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN && dueProposal !== UNKNOWN) {
+      deadline.timing = `${dueProposal.split("+").at(-1)} from when the timer started`;
+    }
+  }
+  // A current reading and an exact current clock can establish an unset due
+  // time, including records saved by releases that only kept timing prose.
+  if (deadline.dueAt === UNKNOWN && reading !== null && !unavailableEndClock) {
+    deadline.dueAt = resolveStoryDeadline(`end+${reading}`, startClock, world);
+  }
+  if (deadline.dueAt !== UNKNOWN && deadline.dueAt !== prior?.dueAt && !fields.has("timing")) deadline.timing = UNKNOWN;
+  if (deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN && deadline.remaining === UNKNOWN) {
+    throw Object.assign(new Error("Supply a dueAt, a current countdown reading, or preserve unresolved timing in words"), { field: "dueAt" });
+  }
+}
+
+function advanceFromCountdownReadings(world, previousWorld, changes) {
+  const instants = changes.flatMap(({ prior, reading, rescheduled }) => {
+    if (reading === null || rescheduled) return [];
+    const inferred = storyClockFromCountdown(prior?.dueAt, reading);
+    return inferred ? [inferred] : [];
+  });
+  if (!instants.length) return;
+  const [inferred] = instants, instant = storyClockInstant(inferred);
+  const previous = storyClockInstant(previousWorld), proposed = storyClockInstant(world);
+  if (previous && previous.millis > instant.millis || proposed?.millis === instant.millis
+    || instants.some(other => storyClockInstant(other).millis !== instant.millis)) return;
+  const date = world.date.startsWith(inferred.date) ? world.date : inferred.date;
+  Object.assign(world, inferred, { date, action: "update" });
+}
+
 export function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline", requireInitialScene = false, initialWorldDefaults = null,
   startClock = registry.previousState?.world, trackElapsed = Boolean(startClock) && !requireInitialScene, unavailableEndClock = false } = {}) {
   if (!output || typeof output !== "object" || Array.isArray(output)) throw new Error("Tracker must return a JSON object");
   if (output.schemaVersion !== TRACKER_SCHEMA_VERSION) throw new Error(`Tracker object must have schemaVersion ${TRACKER_SCHEMA_VERSION}`);
   if (Object.keys(output).some(key => !["schemaVersion", "world", ...TRACKER_COLLECTIONS].includes(key))) throw new Error("Tracker object has unexpected root fields");
-  const decoded = structuredClone(withDeadlines(output)), declaredNew = new Set(), resolved = new Map(), issues = [];
+  const decoded = structuredClone(withDeadlines(output)), declaredNew = new Set(), resolved = new Map(), issues = [], deadlineChanges = [];
+  let independentClockChange = false;
   const deadlineNames = new Map((registry.previousState?.deadlines ?? []).map(entry => [normalizedAliasName(entry.name), entry.id]));
   const issue = (kind, index, alias, path, error, code = "invalid_record") => issues.push({ kind, index, recordId: alias, path: error.path ?? (error.field ? `${path}.${error.field}` : path),
     code: error.code ?? code, message: String(error.message ?? error).slice(0, 1000) });
@@ -149,12 +218,17 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
     if (!decoded.world || typeof decoded.world !== "object" || Array.isArray(decoded.world)) throw new Error("world must be an object");
     const { sourceMessageId: ignored, ...priorWorld } = registry.previousState?.world ?? cloneEmptyState().world;
     decoded.world = expandTrackerRecord(decoded.world, "world", priorWorld);
-    const { elapsed, ...world } = decoded.world;
+    const { elapsed, clockSource, ...world } = decoded.world;
     decoded.world = world;
+    if (clockSource !== undefined && clockSource !== "explicit") {
+      throw Object.assign(new Error("Use explicit only for a date or clock time independently stated in the story"), { field: "clockSource" });
+    }
     if (elapsed !== undefined && trackElapsed) {
       const advanced = advanceStoryClock(startClock, elapsed);
       if (advanced) Object.assign(decoded.world, advanced);
     }
+    independentClockChange = elapsed !== undefined && elapsed !== UNKNOWN
+      || clockSource === "explicit" && storyClockInstant(decoded.world) !== null;
     if (requireInitialScene && initialWorldDefaults) decoded.world = applyInitialWorldDefaults(decoded.world, initialWorldDefaults);
     decoded.world = validateTrackerRecord(decoded.world, "world", "world");
   } catch (error) { issue("world", 0, "world", "world", error); }
@@ -186,36 +260,8 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
           ...(kind === "characters" ? { name: record.name ?? UNKNOWN, role: record.role, controller: record.controller } : {}),
           ...(kind === "deadlines" ? { status: "active", visibility: "private" } : {}), id: alias,
         });
-        if (kind === "deadlines" && entry.action === "update") {
-          const { scheduleChange, ...deadline } = entry;
-          const proposalFields = new Set(Array.isArray(proposal.changes)
-            ? proposal.changes.map(change => change.field) : Object.keys(proposal));
-          entry = deadline;
-          const prior = record.prior;
-          if (scheduleChange !== undefined && !["reschedule", "resolve"].includes(scheduleChange)) {
-            throw Object.assign(new Error("Use reschedule for an explicit schedule change or resolve to date an unresolved original deadline"), { field: "scheduleChange" });
-          }
-          const canSchedule = !prior || scheduleChange === "reschedule" || scheduleChange === "resolve" && prior.dueAt === UNKNOWN;
-          if (!canSchedule) {
-            entry.dueAt = prior.dueAt;
-            entry.timing = prior.timing;
-          } else {
-            if (scheduleChange === "reschedule" && proposalFields.has("timing") && !proposalFields.has("dueAt")) entry.dueAt = UNKNOWN;
-            if (typeof entry.dueAt !== "string") throw Object.assign(new Error("dueAt must be text"), { field: "dueAt" });
-            const dueProposal = entry.dueAt.trim();
-            if (dueProposal.startsWith("end+") && (unavailableEndClock || issues.some(issue => issue.kind === "world"))) {
-              throw Object.assign(new Error("Resolve the end-of-turn clock before dating this deadline"), { field: "dueAt", code: "dependent_clock" });
-            }
-            entry.dueAt = resolveStoryDeadline(dueProposal, startClock ?? decoded.world, decoded.world, prior?.dueAt);
-            if (entry.dueAt !== UNKNOWN && entry.dueAt !== prior?.dueAt && !proposalFields.has("timing")) entry.timing = UNKNOWN;
-            if (entry.dueAt === UNKNOWN && entry.timing === UNKNOWN && dueProposal !== UNKNOWN) {
-              entry.timing = `${dueProposal.split("+").at(-1)} from when the timer started`;
-            }
-            if (entry.dueAt === UNKNOWN && entry.timing === UNKNOWN) throw Object.assign(new Error("Supply a dueAt or preserve the unresolved timing in words"), { field: "dueAt" });
-          }
-          if (prior && prior.status !== "active") entry.status = prior.status;
-        }
-        entry = validateTrackerRecord(entry, kind, path);
+        const change = kind === "deadlines" && entry.action === "update" ? prepareDeadline(proposal, entry, record.prior, startClock) : null;
+        entry = validateTrackerRecord(change?.deadline ?? entry, kind, path);
         if (kind === "deadlines") {
           const name = normalizedAliasName(entry.name), existing = deadlineNames.get(name);
           if (name === "unknown" || existing && existing !== record.id) {
@@ -233,8 +279,17 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
         resolved.set(alias, { ...record, name: entry.action === "preserve" ? record.name : entry.name ?? record.name });
         if (registry.creation.has(alias)) declaredNew.add(alias);
         entry.id = record.id; decoded[kind][index] = entry;
+        if (change) deadlineChanges.push({ ...change, deadline: entry, index, alias, path });
       } catch (error) { issue(kind, index, offeredAlias, path, error); }
     }
+  }
+  const clockUnavailable = unavailableEndClock || issues.some(issue => issue.kind === "world");
+  if (trackElapsed && !independentClockChange && !clockUnavailable && deadlineChanges.length) {
+    advanceFromCountdownReadings(decoded.world, registry.previousState?.world, deadlineChanges);
+  }
+  for (const change of deadlineChanges) {
+    try { resolveDeadlineChange(change, startClock, decoded.world, clockUnavailable); }
+    catch (error) { issue("deadlines", change.index, change.alias, change.path, error); }
   }
   const resolveCharacter = (value, path, kind, index, recordId) => {
     const alias = value.trim(), record = registry.reverse.get(alias) ?? (declaredNew.has(alias) ? resolved.get(alias) : null);

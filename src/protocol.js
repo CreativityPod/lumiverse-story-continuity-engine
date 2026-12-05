@@ -1,7 +1,7 @@
 import { STATE_COLLECTIONS, TRACKER_OUTPUT_JSON_SCHEMA } from "./schemas.js";
 import { normalizeStoryClockValue } from "./clock.js";
 
-export const TRACKER_CONTRACT_VERSION = 12;
+export const TRACKER_CONTRACT_VERSION = 13;
 export const TRACKER_COLLECTIONS = STATE_COLLECTIONS;
 
 export class TrackerValidationError extends Error {
@@ -26,7 +26,10 @@ function trackerFields(kind) {
     }
   };
   visit(recordSchema(kind));
-  if (kind === "world") fields.set("elapsed", { type: "string" });
+  if (kind === "world") {
+    fields.set("elapsed", { type: "string" });
+    fields.set("clockSource", { type: "string", enum: ["explicit"] });
+  }
   if (kind === "deadlines") fields.set("scheduleChange", { type: "string", enum: ["reschedule", "resolve"] });
   return fields;
 }

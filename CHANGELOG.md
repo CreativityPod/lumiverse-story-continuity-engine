@@ -1,6 +1,7 @@
 # 1.8.4
 
 - Save named deadlines against the fictional clock. Calculate remaining time and expiry across scenes and calendar rollovers, and show public deadlines in the drawer.
+- Track current countdown readings such as 47 hours left. Resolve an unset due time when the fictional clock is exact, and show the last reading while the due time is unresolved.
 - Dim and disable Action buttons while their requests are pending. Restore each button when its request finishes or fails.
 
 # 1.8.3

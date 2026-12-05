@@ -131,6 +131,82 @@ test("named deadlines persist across turns and replay with a countdown driven by
   assert.equal(responses.length, 0);
 });
 
+test("reprocessing an older 48-hour alarm saves its 47-hour reading and resolves the due time when the clock is exact", async () => {
+  const h = harness(), baseline = fixtureState(), label = "Alarm";
+  Object.assign(baseline.world, { date: "December 31", time: "Late at night" });
+  const opening = modelOutput(baseline, { initialize: true });
+  opening.deadlines = [{ id: "new_d1", name: label, dueAt: "Unknown", timing: "48 hours from when the alarm clock starts at 48:00",
+    status: "active", visibility: "public", action: "update" }];
+  const turn = (reading, fields = {}) => ({
+    schemaVersion: 3, world: { action: Object.keys(fields).length ? "update" : "preserve",
+      changes: Object.entries(fields).map(([field, value]) => ({ field, value })) },
+    characters: [], relationships: [], places: [], objectives: [],
+    deadlines: reading ? [{ id: "d1", action: "update", changes: [{ field: "remaining", value: reading }] }] : [],
+  });
+  h.setResponse(async () => ({ content: JSON.stringify(opening) }));
+  await h.select();
+  const initial = (await h.engine.loadStore("chat")).current.deadlines[0];
+  assert.equal(initial.remaining, "Unknown");
+  assert.equal(initial.dueAt, "Unknown");
+
+  h.addTurn("The alarm display is now down to 47 hours.", "alarm-reading");
+  h.setResponse(async () => ({ content: JSON.stringify(turn(null)) }));
+  await h.engine.schedule("chat", {}, "owner");
+  assert.equal((await h.engine.status("chat", "owner")).snapshot.deadlines[0].remainingSeconds, null);
+  h.setResponse(async request => {
+    assert.match(request.messages[0].content, /remaining 47h/);
+    assert.match(request.messages[1].content, /47 hours/);
+    return { content: JSON.stringify(turn("47h")) };
+  });
+  await h.engine.handleFrontend({ type: "story_reprocess", chatId: "chat", requestId: "retry-reading" }, "owner");
+  const reported = await h.engine.status("chat", "owner");
+  assert.deepEqual(reported.snapshot.deadlines[0], {
+    id: initial.id, name: label, timing: initial.timing, dueAt: "Unknown", remainingSeconds: 47 * 3600, remainingIsReading: true,
+  });
+  assert.equal(reported.snapshot.world.time, "Late at night");
+  const prompt = await h.engine.intercept([{ role: "user", content: "Keep going." }], { chatId: "chat", userId: "owner" });
+  assert.match(prompt.messages[0].content, /47 hours remaining \(last reported\)/);
+
+  h.addTurn("It is December 31, 2031 at 11:50 p.m. The alarm still shows exactly 47 hours.", "absolute-clock");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("47h", { date: "2031-12-31", time: "23:50" })) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const anchored = (await h.engine.status("chat", "owner")).snapshot.deadlines[0];
+  assert.equal(anchored.id, initial.id);
+  assert.equal(anchored.dueAt, "2032-01-02T22:50");
+  assert.equal(anchored.remainingIsReading, false);
+
+  h.addTurn("The alarm now reads 46 hours.", "later-reading");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("46h", { time: "23:55" })) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const later = (await h.engine.status("chat", "owner")).snapshot;
+  assert.equal(later.world.date, "2032-01-01");
+  assert.equal(later.world.time, "00:50");
+  assert.equal(later.deadlines[0].dueAt, anchored.dueAt);
+  assert.equal(later.deadlines[0].remainingSeconds, 46 * 3600);
+
+  h.addTurn("Ada remembers that they originally had 48 hours.", "old-allowance");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("48h")) }));
+  await h.engine.schedule("chat", {}, "owner");
+  assert.deepEqual((await h.engine.status("chat", "owner")).snapshot.deadlines[0], later.deadlines[0]);
+
+  h.addTurn("The station clock reads 1:20 a.m. The alarm says 42 hours.", "conflicting-clocks");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("42h", { time: "01:20", clockSource: "explicit" })) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const explicit = (await h.engine.status("chat", "owner")).snapshot;
+  assert.equal(explicit.world.time, "01:20");
+  assert.equal(explicit.deadlines[0].dueAt, anchored.dueAt);
+  assert.equal(explicit.deadlines[0].remainingSeconds, 45.5 * 3600);
+
+  h.addTurn("Ada resets the alarm, and the display goes back to 48 hours.", "reset");
+  const reset = turn("48h");
+  reset.deadlines[0].changes.push({ field: "scheduleChange", value: "reschedule" });
+  h.setResponse(async () => ({ content: JSON.stringify(reset) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const restarted = (await h.engine.status("chat", "owner")).snapshot.deadlines[0];
+  assert.equal(restarted.dueAt, "2032-01-03T01:20");
+  assert.equal(restarted.remainingSeconds, 48 * 3600);
+});
+
 test("failed response evidence stays private, persists across restart, and exposes pending/last tracked turns", async () => {
   const h = harness(); await h.select(); const previous = (await h.engine.loadStore("chat")).current;
   h.addTurn("Ada nods."); h.setResponse(async () => ({ content: "PRIVATE_RESPONSE_EXCERPT", finish_reason: "length", usage: { completion_tokens: 30 } }));

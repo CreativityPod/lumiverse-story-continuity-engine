@@ -1,4 +1,4 @@
-import { deadlineRemainingSeconds, isStoryDeadline } from "./clock.js";
+import { countdownSeconds, deadlineRemainingSeconds, isStoryDeadline } from "./clock.js";
 
 export const TRACKER_SCHEMA_VERSION = 3;
 export const STATE_COLLECTIONS = ["characters", "relationships", "places", "objectives", "deadlines"];
@@ -40,7 +40,7 @@ const objectiveProperties = {
   status: enumSchema(["active", "completed", "abandoned"]), timing: stringSchema(), action: actionSchema(),
 };
 const deadlineProperties = {
-  id: stringSchema(), name: stringSchema(), dueAt: stringSchema(), timing: stringSchema(),
+  id: stringSchema(), name: stringSchema(), dueAt: stringSchema(), timing: stringSchema(), remaining: stringSchema(),
   status: enumSchema(["active", "completed", "cancelled"]), visibility: enumSchema(["public", "private"]), action: actionSchema(),
 };
 
@@ -138,7 +138,10 @@ function checkReferences(state, allowedSources) {
   }
   for (const deadline of state.deadlines) {
     if (deadline.name.toLowerCase() === "unknown" || !isStoryDeadline(deadline.dueAt)
-      || deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN) throw new Error("Deadline requires a name and a valid fictional dueAt or unresolved timing");
+      || deadline.remaining !== UNKNOWN && countdownSeconds(deadline.remaining) === null
+      || deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN && deadline.remaining === UNKNOWN) {
+      throw new Error("Deadline requires a name and valid dueAt, timing, or countdown reading");
+    }
   }
   if (allowedSources) for (const section of stateSections(state)) {
     if (!allowedSources.has(section.sourceMessageId)) throw new Error("State provenance does not belong to this branch");
@@ -152,11 +155,14 @@ export function validateState(value, { allowedSourceMessageIds } = {}) {
   return state;
 }
 
-// State schema 3 setups and checkpoints written before deadline tracking can
-// still be loaded and retain their original facts and provenance.
+// Older schema-3 states may omit the entire collection or a reading on a
+// deadline. Defaults preserve their original facts and provenance.
 export function withDeadlines(value) {
-  return value && typeof value === "object" && !Array.isArray(value) && !Object.hasOwn(value, "deadlines")
-    ? { ...value, deadlines: [] } : value;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  if (!Object.hasOwn(value, "deadlines")) return { ...value, deadlines: [] };
+  if (!Array.isArray(value.deadlines)) return value;
+  return { ...value, deadlines: value.deadlines.map(record => record && typeof record === "object" && !Array.isArray(record)
+    && !Object.hasOwn(record, "remaining") && !Object.hasOwn(record, "changes") ? { ...record, remaining: UNKNOWN } : record) };
 }
 
 function stateSections(state) {
@@ -243,7 +249,11 @@ export function publicTrackerSnapshot(state) {
     relationships: state.relationships.map(rel => ({ fromId: rel.fromId, toId: rel.toId, publicStatus: rel.publicStatus })),
     places: state.places.map(place => ({ id: place.id, name: place.name, description: place.description, currentState: place.currentState, connections: place.connections })),
     deadlines: (state.deadlines ?? []).filter(entry => entry.status === "active" && entry.visibility === "public")
-      .map(({ id, name, dueAt, timing }) => ({ id, name, dueAt, timing, remainingSeconds: deadlineRemainingSeconds(dueAt, world) })) };
+      .map(({ id, name, dueAt, timing, remaining }) => {
+        const calculated = deadlineRemainingSeconds(dueAt, world), reading = countdownSeconds(remaining);
+        return { id, name, dueAt, timing, remainingSeconds: calculated ?? reading,
+          remainingIsReading: calculated === null && reading !== null };
+      }) };
 }
 
 export function remapStateSources(state, messageMap, fallback) {

@@ -100,6 +100,24 @@ test("drawer dates omit years and exact times show AM/PM with narrative descript
   } finally { h.restore(); }
 });
 
+test("the deadline drawer shows both the due date and the latest countdown reading", () => {
+  const h = mountHarness();
+  try {
+    const state = fixtureState();
+    state.deadlines = [{ id: "deadline:alarm", name: "Alarm", dueAt: "Unknown", timing: "48 hours from the start",
+      remaining: "47h", status: "active", visibility: "public", sourceMessageId: "card-baseline" }];
+    h.status({ snapshot: publicTrackerSnapshot(state) });
+    const rows = () => [...document.querySelectorAll(".sce-record")].find(record => record.querySelector("h4").textContent === "Alarm").textContent;
+    assert.match(rows(), /Due atUnresolved/);
+    assert.match(rows(), /Countdown47 hours remaining \(last reported\)/);
+    Object.assign(state.world, { date: "2031-12-31", time: "23:50" });
+    state.deadlines[0].dueAt = "2032-01-02T22:50";
+    h.status({ snapshot: publicTrackerSnapshot(state) });
+    assert.match(rows(), /Due at2032-01-02 22:50/);
+    assert.match(rows(), /Countdown47 hours remaining$/);
+  } finally { h.restore(); }
+});
+
 test("drawer displays age/gender and provides a scoped action for older chats", () => {
   const h = mountHarness();
   try {
