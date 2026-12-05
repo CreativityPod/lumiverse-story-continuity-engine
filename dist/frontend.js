@@ -141,7 +141,17 @@ function advanceStoryClock(previous, elapsed) {
   const duration = storyDuration(elapsed);
   if (!duration) throw Object.assign(new Error("Use an explicitly elapsed duration such as 20m or 1h 15m"), { field: "elapsed", code: "invalid_elapsed" });
   const start = storyClockInstant(previous);
-  if (!start || !duration.seconds) return null;
+  if (!duration.seconds) return null;
+  if (!start) {
+    const day = /^Day (\d+)$/i.exec(previous?.date ?? "");
+    const timeOnly = storyClockInstant({ date: "2000-01-01", time: previous?.time });
+    if (!timeOnly) return null;
+    const seconds = (timeOnly.millis - Date.UTC(2000, 0, 1)) / 1000 + duration.seconds;
+    const days = Math.floor(seconds / 86400);
+    if (days && !day) return null;
+    const time = new Date((seconds % 86400) * 1000).toISOString().slice(11, timeOnly.seconds || duration.precise ? 19 : 16);
+    return { date: days ? `Day ${Number(day[1]) + days}` : previous.date, time };
+  }
   const result = addStoryDuration(start, duration);
   if (!result) throw Object.assign(new Error("Elapsed time is outside the supported fictional calendar"), { field: "elapsed", code: "invalid_elapsed" });
   const [date, time] = result.split("T");
@@ -169,6 +179,13 @@ function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt) {
 function deadlineRemainingSeconds(dueAt, world, lastReading) {
   const due = deadlineInstant(dueAt), current = due && storyClockInstant(world);
   return current ? Math.max(0, (due.millis - current.millis) / 1000) : countdownSeconds(lastReading);
+}
+
+function countdownValue(entry, world) {
+  const absolute = deadlineRemainingSeconds(entry.dueAt, world);
+  const reading = countdownSeconds(entry.remaining), elapsed = countdownSeconds(entry.elapsedSinceReading);
+  const relative = reading !== null && elapsed !== null ? Math.max(0, reading - elapsed) : null;
+  return { remainingSeconds: absolute ?? relative ?? reading, remainingIsReading: absolute === null && relative === null && reading !== null };
 }
 
 function storyClockFromCountdown(dueAt, reading) {
@@ -603,7 +620,7 @@ export function setup(ctx) {
     effectiveMode.textContent = info ? `Effective output: ${info.outputMode}${info.outputMode === "plain" ? " (prompt-only JSON; select a structured mode if supported)" : ""}${info.provider ? ` · ${info.provider}` : ""}${info.model ? ` · ${info.model}` : ""}` : "";
     trackingHint.textContent = status.partialUpdates?.length
       ? `Valid updates are saved. Fields needing attention: ${status.partialUpdates.slice(0, 8).map(update => update.components?.length
-        ? update.components.map(component => `${component.label}: ${component.field}${component.shortened ? ` (shortened${component.originalLength ? ` from ${component.originalLength} characters` : ""})` : ""}`).join(", ")
+        ? update.components.map(component => `${component.label}: ${component.field}${component.reviewSource ? " (review card source)" : ""}${component.shortened ? ` (shortened${component.originalLength ? ` from ${component.originalLength} characters` : ""})` : ""}`).join(", ")
         : update.fields.join(", ")).join("; ")}. ${info?.retryPaused ? `A later failure at message ${info.pendingMessageId || "awaiting retry"} has paused tracking; use Reprocess Latest Turn to retry it.` : "Later turns can continue."} A later complete valid replacement clears its warning. Use Retry Incomplete Tracking to retry incomplete components; later turns may be replayed.`
       : info?.retryPaused ? `Showing the saved failure for message ${info.pendingMessageId || "awaiting retry"}. Automatic retries are paused; later turns remain pending. Last tracked: ${info.lastTrackedMessageId || "none"}.`
       : info?.pendingMessageId ? `Tracking is pending for message ${info.pendingMessageId}. Last tracked: ${info.lastTrackedMessageId || "none"}.`
@@ -632,7 +649,7 @@ export function setup(ctx) {
     else if (status.privateStateIncluded) {
       privateText.textContent = status.privateState ? JSON.stringify(status.privateState, null, 2)
         : status.setupPreviewState ? JSON.stringify({ status: "Incomplete setup preview", unavailableFields: status.setupPreview?.unavailableFields ?? [], state: status.setupPreviewState }, null, 2) : "No private state available."; lastPrivateRevision = status.revision;
-      diagnosticDetails.hidden = false; diagnosticText.textContent = JSON.stringify({ lastAttempt: status.trackerDiagnostics ?? null, totals: status.trackerMetrics ?? null }, null, 2); privateDiagnosticKey = diagnosticKey;
+      diagnosticDetails.hidden = false; diagnosticText.textContent = JSON.stringify({ lastAttempt: status.trackerDiagnostics ?? null, countdowns: status.countdownDiagnostics ?? [], totals: status.trackerMetrics ?? null }, null, 2); privateDiagnosticKey = diagnosticKey;
     } else if ((lastPrivateRevision !== status.revision || privateDiagnosticKey !== diagnosticKey) && !status.processing) { privateText.textContent = "Loading current private state…"; requestStatus(); }
   }
   async function handleSetupResult(payload) {

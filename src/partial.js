@@ -1,6 +1,6 @@
-import { TRACKER_SCHEMA_VERSION, TRACKER_TEXT_LIMITS, TrackerScopeError, materializeTrackerOutput } from "./schemas.js";
+import { TRACKER_SCHEMA_VERSION, TRACKER_TEXT_LIMITS, TrackerScopeError } from "./schemas.js";
 import { TRACKER_COLLECTIONS, trackerFieldPaths } from "./protocol.js";
-import { decodeModelOutput } from "./aliases.js";
+import { materializeModelResponse } from "./aliases.js";
 
 const kinds = ["world", ...TRACKER_COLLECTIONS];
 const plain = value => value && typeof value === "object" && !Array.isArray(value);
@@ -171,8 +171,7 @@ export function recoverPartialTrackerOutput(output, registry, options = {}) {
   for (let step = 0; step < 128; step++) {
     try {
       const unavailableEndClock = issues.some(issue => issue.kind === "world" && issue.fields?.some(field => clockFields.includes(field)));
-      const decoded = decodeModelOutput(candidate, registry, { ...options, unavailableEndClock });
-      const state = materializeTrackerOutput(decoded, registry.previousState, options.sourceMessageId, options);
+      const state = materializeModelResponse(candidate, registry, { ...options, unavailableEndClock });
       const partial = normalizePartialUpdate({ sourceMessageId: options.sourceMessageId, issues: [...issues.map(issue => ({ ...issue, id: issue.kind !== "world" && !state[issue.kind].some(record => record.id === issue.id) ? "" : issue.id })), ...(options.pendingIssues ?? [])] });
       return partial ? { state, partial, acceptedUpdates: acceptedTrackerUpdates(candidate, registry, state,
         { ...options, excludedIssues: partial.issues }) } : null;

@@ -140,7 +140,17 @@ export function advanceStoryClock(previous, elapsed) {
   const duration = storyDuration(elapsed);
   if (!duration) throw Object.assign(new Error("Use an explicitly elapsed duration such as 20m or 1h 15m"), { field: "elapsed", code: "invalid_elapsed" });
   const start = storyClockInstant(previous);
-  if (!start || !duration.seconds) return null;
+  if (!duration.seconds) return null;
+  if (!start) {
+    const day = /^Day (\d+)$/i.exec(previous?.date ?? "");
+    const timeOnly = storyClockInstant({ date: "2000-01-01", time: previous?.time });
+    if (!timeOnly) return null;
+    const seconds = (timeOnly.millis - Date.UTC(2000, 0, 1)) / 1000 + duration.seconds;
+    const days = Math.floor(seconds / 86400);
+    if (days && !day) return null;
+    const time = new Date((seconds % 86400) * 1000).toISOString().slice(11, timeOnly.seconds || duration.precise ? 19 : 16);
+    return { date: days ? `Day ${Number(day[1]) + days}` : previous.date, time };
+  }
   const result = addStoryDuration(start, duration);
   if (!result) throw Object.assign(new Error("Elapsed time is outside the supported fictional calendar"), { field: "elapsed", code: "invalid_elapsed" });
   const [date, time] = result.split("T");
@@ -168,6 +178,13 @@ export function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt)
 export function deadlineRemainingSeconds(dueAt, world, lastReading) {
   const due = deadlineInstant(dueAt), current = due && storyClockInstant(world);
   return current ? Math.max(0, (due.millis - current.millis) / 1000) : countdownSeconds(lastReading);
+}
+
+export function countdownValue(entry, world) {
+  const absolute = deadlineRemainingSeconds(entry.dueAt, world);
+  const reading = countdownSeconds(entry.remaining), elapsed = countdownSeconds(entry.elapsedSinceReading);
+  const relative = reading !== null && elapsed !== null ? Math.max(0, reading - elapsed) : null;
+  return { remainingSeconds: absolute ?? relative ?? reading, remainingIsReading: absolute === null && relative === null && reading !== null };
 }
 
 export function storyClockFromCountdown(dueAt, reading) {

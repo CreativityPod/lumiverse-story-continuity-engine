@@ -46,14 +46,15 @@ export function selectRelevantState(state, text = "", { focusCharacterId, retrie
   const positionedPlaces = new Set(characters.flatMap(char => placesAtLocation(state.places, char.visible.position)));
   const places = state.places.filter(place => currentPlaces.includes(place) || positionedPlaces.has(place) || phraseMentioned(text, place.name) || phraseMentioned(text, place.id) || retrieved.places.has(place.id));
   const objectives = state.objectives.filter(objective => ids.has(objective.ownerId) && (objective.status === "active" || phraseMentioned(text, objective.id) || retrieved.objectives.has(objective.id)));
-  return { schemaVersion: state.schemaVersion, world: state.world, characters, relationships, places, objectives, deadlines: state.deadlines ?? [] };
+  return { schemaVersion: state.schemaVersion, world: state.world, characters, relationships, places, objectives, deadlines: (state.deadlines ?? []).filter(entry => entry.status === "active") };
 }
 
 // Whole values are admitted or omitted; neither profiles nor current state are truncated.
 // A projection is never parsed back as canonical state.
 export function buildRoleplayContext(state, text = "", options = {}) {
   const selected = selectRelevantState(state, text, options.visualOnly ? { ...options, retrievedIds: undefined } : options);
-  const compact = encodeModelState(compactPromptState(selected), createAliasRegistry(options.sources, state));
+  const registry = createAliasRegistry(options.sources, state);
+  const compact = encodeModelState(compactPromptState(selected), registry);
   const limit = Math.max(1200, Math.min(64000, options.maxChars ?? ROLEPLAY_CONTEXT_CHARS));
   const projection = { omittedCharacters: state.characters.length - selected.characters.length,
     omittedPlaces: state.places.length - selected.places.length, omittedFields: false };
@@ -75,8 +76,9 @@ export function buildRoleplayContext(state, text = "", options = {}) {
     if (!fits()) { result.characters.pop(); projection.omittedCharacters++; }
   }
   for (const key of ["date", "time"]) add(result.world, key, compact.world[key]);
-  if (!visualOnly) for (const deadline of compact.deadlines ?? []) {
-    if (deadline.status !== "active") continue;
+  if (!visualOnly) for (const [index, deadline] of (compact.deadlines ?? []).entries()) {
+    const saved = selected.deadlines[index];
+    if (saved.elapsedSinceReading) deadline.elapsedSinceReading = saved.elapsedSinceReading;
     result.deadlines.push(deadline);
     if (!fits()) { result.deadlines.pop(); projection.omittedFields = true; }
   }

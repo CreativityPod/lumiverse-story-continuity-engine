@@ -1,5 +1,9 @@
 # 1.8.4
 
+- Preserve the committed setup, export, and checkpoints across failed profile refreshes. Verify cleanup ownership during both scan and deletion.
+- Use chat-selected character variants, group scenarios and speaker IDs. Flag skipped profile sections, ignore hidden drafts, collect consecutive player messages, and bound swipe context to the target's prior checkpoint.
+- Advance relative countdowns from confirmed elapsed time and preserve accepted clocks during deadline-only retries. Private diagnostics show the reading and calculation evidence. Completed records release active timer and objective slots.
+
 - Save named deadlines against the fictional clock. Calculate remaining time and expiry across scenes and calendar rollovers, and show public deadlines in the drawer.
 - Track current countdown readings such as 47 hours left. Resolve an unset due time when the fictional clock is exact, and show the last reading while the due time is unresolved.
 - Dim and disable Action buttons while their requests are pending. Restore each button when its request finishes or fails.

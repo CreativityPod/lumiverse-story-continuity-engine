@@ -1,8 +1,9 @@
-import { countdownSeconds, deadlineRemainingSeconds, isStoryDeadline } from "./clock.js";
+import { countdownSeconds, countdownValue, isStoryDeadline } from "./clock.js";
 
 export const TRACKER_SCHEMA_VERSION = 3;
 export const STATE_COLLECTIONS = ["characters", "relationships", "places", "objectives", "deadlines"];
 export const MAX_STORY_DEADLINES = 12;
+export const MAX_ACTIVE_OBJECTIVES = 12;
 export const MAX_STATE_CHARS = 64000;
 export const TRACKER_TEXT_LIMITS = Object.freeze({ text: 1600, name: 160, id: 180 });
 export const UNKNOWN = "Unknown";
@@ -50,17 +51,21 @@ export const TRACKER_OUTPUT_JSON_SCHEMA = objectSchema({
   characters: listSchema(objectSchema(characterProperties), 24),
   relationships: listSchema(objectSchema(relationshipProperties), 48),
   places: listSchema(objectSchema(placeProperties), 32),
-  objectives: listSchema(objectSchema(objectiveProperties), 12),
-  deadlines: listSchema(objectSchema(deadlineProperties), MAX_STORY_DEADLINES),
+  objectives: listSchema(objectSchema(objectiveProperties), 2 * MAX_ACTIVE_OBJECTIVES),
+  deadlines: listSchema(objectSchema(deadlineProperties), 2 * MAX_STORY_DEADLINES),
 });
 const canonicalSection = properties => objectSchema({ ...Object.fromEntries(Object.entries(properties).filter(([key]) => key !== "action")), sourceMessageId: stringSchema() });
+const savedDeadline = canonicalSection(deadlineProperties);
+// Backend evidence is optional for v1.8.4 saves and absent from the provider schema.
+savedDeadline.properties.readingSourceMessageId = stringSchema();
+savedDeadline.properties.elapsedSinceReading = stringSchema();
 export const CANONICAL_STATE_SCHEMA = objectSchema({
   schemaVersion: { type: "integer", enum: [TRACKER_SCHEMA_VERSION] }, world: canonicalSection(worldProperties),
   characters: listSchema(canonicalSection(characterProperties), 24),
   relationships: listSchema(canonicalSection(relationshipProperties), 48),
   places: listSchema(canonicalSection(placeProperties), 32),
-  objectives: listSchema(canonicalSection(objectiveProperties), 12),
-  deadlines: listSchema(canonicalSection(deadlineProperties), MAX_STORY_DEADLINES),
+  objectives: { type: "array", items: canonicalSection(objectiveProperties) },
+  deadlines: { type: "array", items: savedDeadline },
 });
 
 export function cloneEmptyState() {
@@ -74,11 +79,11 @@ function validateNode(value, schema, path) {
   if (schema.type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid(`${path} must be an object`, "invalid_type");
     const expected = Object.keys(schema.properties);
-    if (Object.keys(value).length !== expected.length || expected.some(key => !Object.hasOwn(value, key))) throw invalid(`${path} has missing or unexpected fields`, "invalid_fields");
-    return Object.fromEntries(expected.map(key => [key, validateNode(value[key], schema.properties[key], `${path}.${key}`)]));
+    if (Object.keys(value).some(key => !Object.hasOwn(schema.properties, key)) || schema.required.some(key => !Object.hasOwn(value, key))) throw invalid(`${path} has missing or unexpected fields`, "invalid_fields");
+    return Object.fromEntries(expected.filter(key => Object.hasOwn(value, key)).map(key => [key, validateNode(value[key], schema.properties[key], `${path}.${key}`)]));
   }
   if (schema.type === "array") {
-    if (!Array.isArray(value) || value.length > schema.maxItems) throw invalid(`${path} exceeds its list limit or is not an array`, "invalid_array");
+    if (!Array.isArray(value) || (schema.maxItems !== undefined && value.length > schema.maxItems)) throw invalid(`${path} exceeds its list limit or is not an array`, "invalid_array");
     return value.map((entry, index) => validateNode(entry, schema.items, `${path}[${index}]`));
   }
   if (schema.type === "integer") {
@@ -87,7 +92,7 @@ function validateNode(value, schema, path) {
   }
   if (typeof value !== "string") throw invalid(`${path} must be text`, "invalid_type");
   const clean = value.replace(/\r\n?/g, "\n").trim();
-  const limit = /\.(id|fromId|toId|ownerId|sourceMessageId)$/.test(path) ? TRACKER_TEXT_LIMITS.id : /\.name$/.test(path) ? TRACKER_TEXT_LIMITS.name : TRACKER_TEXT_LIMITS.text;
+  const limit = /\.(id|fromId|toId|ownerId|sourceMessageId|readingSourceMessageId)$/.test(path) ? TRACKER_TEXT_LIMITS.id : /\.name$/.test(path) ? TRACKER_TEXT_LIMITS.name : TRACKER_TEXT_LIMITS.text;
   if (!clean) throw invalid(`${path} contains invalid text: empty after trimming; provide nonempty text or Unknown for an unsupported fact`, "invalid_text");
   if (clean.length > limit) throw invalid(`${path} contains invalid text: ${clean.length} characters exceeds the ${limit}-character limit; return at most ${limit} characters`, "invalid_text");
   if (/<!--|-->|<\/?story_continuity/i.test(clean)) throw invalid(`${path} contains invalid text: reserved HTML comment or story_continuity markup; return plain text without these markers`, "invalid_text");
@@ -130,6 +135,9 @@ function checkReferences(state, allowedSources) {
     }
   }
   const characters = new Set(state.characters.map(entry => entry.id));
+  for (const [kind, limit] of [["objectives", MAX_ACTIVE_OBJECTIVES], ["deadlines", MAX_STORY_DEADLINES]]) {
+    if (state[kind].filter(entry => entry.status === "active").length > limit) throw new Error(`Too many active ${kind}`);
+  }
   for (const rel of state.relationships) if (!characters.has(rel.fromId) || !characters.has(rel.toId) || rel.fromId === rel.toId) throw new Error("Relationship references must identify two established characters");
   for (const obj of state.objectives) if (!characters.has(obj.ownerId)) throw new Error("Objective owner must be an established character");
   for (const char of state.characters) {
@@ -137,6 +145,8 @@ function checkReferences(state, allowedSources) {
     if (char.controller === "user" && Object.values(char.internal).some(value => value !== UNKNOWN)) throw new Error("User internal state must remain Unknown");
   }
   for (const deadline of state.deadlines) {
+    if (deadline.elapsedSinceReading !== undefined && (countdownSeconds(deadline.elapsedSinceReading) === null || countdownSeconds(deadline.remaining) === null)
+      || deadline.readingSourceMessageId && (deadline.remaining === UNKNOWN || allowedSources && !allowedSources.has(deadline.readingSourceMessageId))) throw new Error("Invalid countdown reading evidence");
     if (deadline.name.toLowerCase() === "unknown" || !isStoryDeadline(deadline.dueAt)
       || deadline.remaining !== UNKNOWN && countdownSeconds(deadline.remaining) === null
       || deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN && deadline.remaining === UNKNOWN) {
@@ -188,7 +198,7 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
       const prior = previousState[kind].find(entry => entry.id === candidate?.id);
       if (candidate?.action !== "preserve" || !prior) return candidate;
       if (kind === "characters" && ["role", "controller"].some(key => candidate[key] !== undefined && candidate[key] !== prior[key])) throw new Error("An established character's role and controller cannot be changed");
-      const { sourceMessageId: ignored, ...data } = prior;
+      const { sourceMessageId: ignored, readingSourceMessageId, elapsedSinceReading, ...data } = prior;
       return { ...data, action: "preserve" };
     });
   }
@@ -197,7 +207,7 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
     if (new Set(output[key].map(entry => entry.id)).size !== output[key].length) throw new Error(`${key} contains duplicate ids`);
   }
   const previous = previousState ?? cloneEmptyState();
-  const unchanged = (candidate, prior) => prior && Object.keys(prior).every(key => key === "sourceMessageId" || JSON.stringify(candidate[key]) === JSON.stringify(prior[key]));
+  const unchanged = (candidate, prior) => prior && Object.keys(candidate).every(key => key === "action" || JSON.stringify(candidate[key]) === JSON.stringify(prior[key]));
   const violations = [];
   if (allowedUpdateIds) for (const kind of STATE_COLLECTIONS) {
     const saved = new Map(previous[kind].map(entry => [entry.id, entry]));
@@ -224,7 +234,11 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
     for (const candidate of output[key]) {
       const prior = merged.get(candidate.id);
       if (key === "characters" && prior && (prior.controller !== candidate.controller || prior.role !== candidate.role)) throw new Error("An established character's role and controller cannot be changed");
-      merged.set(candidate.id, materialize(candidate, prior));
+      const record = materialize(candidate, prior);
+      if (key === "deadlines" && prior?.remaining === record.remaining) {
+        for (const field of ["readingSourceMessageId", "elapsedSinceReading"]) if (prior[field] !== undefined) record[field] = prior[field];
+      }
+      merged.set(candidate.id, record);
     }
     state[key] = [...merged.values()];
   }
@@ -233,12 +247,12 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
 
 export function stateSourceIds(state) {
   if (!state) return [];
-  return [...new Set(stateSections(state).map(entry => entry.sourceMessageId))];
+  return [...new Set(stateSections(state).flatMap(entry => [entry.sourceMessageId, entry.readingSourceMessageId].filter(Boolean)))];
 }
 
 export function trackerStateForLlm(state) {
   if (!state) return null;
-  const strip = section => ({ ...structuredClone(Object.fromEntries(Object.entries(section).filter(([key]) => key !== "sourceMessageId"))), action: "preserve" });
+  const strip = section => ({ ...structuredClone(Object.fromEntries(Object.entries(section).filter(([key]) => !["sourceMessageId", "readingSourceMessageId", "elapsedSinceReading"].includes(key)))), action: "preserve" });
   return { schemaVersion: TRACKER_SCHEMA_VERSION, world: strip(state.world), ...Object.fromEntries(STATE_COLLECTIONS.map(key => [key, (state[key] ?? []).map(strip)])) };
 }
 
@@ -249,21 +263,21 @@ export function publicTrackerSnapshot(state) {
     relationships: state.relationships.map(rel => ({ fromId: rel.fromId, toId: rel.toId, publicStatus: rel.publicStatus })),
     places: state.places.map(place => ({ id: place.id, name: place.name, description: place.description, currentState: place.currentState, connections: place.connections })),
     deadlines: (state.deadlines ?? []).filter(entry => entry.status === "active" && entry.visibility === "public")
-      .map(({ id, name, dueAt, timing, remaining }) => {
-        const calculated = deadlineRemainingSeconds(dueAt, world), reading = countdownSeconds(remaining);
-        return { id, name, dueAt, timing, remainingSeconds: calculated ?? reading,
-          remainingIsReading: calculated === null && reading !== null };
+      .map(entry => {
+        const { id, name, dueAt, timing } = entry;
+        return { id, name, dueAt, timing, ...countdownValue(entry, world) };
       }) };
 }
 
 export function remapStateSources(state, messageMap, fallback) {
   const remapped = structuredClone(state);
-  for (const section of stateSections(remapped)) {
-    const id = section.sourceMessageId;
-    if (fallback) section.sourceMessageId = fallback;
+  for (const section of stateSections(remapped)) for (const field of ["sourceMessageId", "readingSourceMessageId"]) {
+    const id = section[field];
+    if (!id) continue;
+    if (fallback) section[field] = fallback;
     else if (id !== "card-baseline") {
       if (!messageMap.has(id)) throw new Error("Incomplete fork provenance map");
-      section.sourceMessageId = messageMap.get(id);
+      section[field] = messageMap.get(id);
     }
   }
   return validateState(remapped);

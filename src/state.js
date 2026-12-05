@@ -35,15 +35,22 @@ export function isInitializationNotice(message) {
     message.sourceMessageMetadata?.spindle_metadata].some(metadata => metadata?.story_continuity_notice?.version === 1);
 }
 
+export const isHiddenMessage = message => message?.hidden === true || message?.extra?.hidden === true;
+export const speakerId = message => message?.extra?.character_id ?? message?.character_id;
+export const isNarrativeMessage = message => ["user", "assistant"].includes(message?.role)
+  && !isHiddenMessage(message) && !isInitializationNotice(message) && !message.metadata?.story_continuity_setup
+  && !message.metadata?.story_continuity_observation && Boolean(contentToText(message.content).trim());
+
 // Host history projections can carry source IDs instead of extension metadata.
 // Exact text is a fallback for older hosts; user-authored text is never matched.
 export function stripInitializationNotices(messages, storedMessages = [], knownNoticeIds = []) {
-  const ids = new Set([...knownNoticeIds, ...storedMessages.filter(isInitializationNotice).map(message => String(message.id))]);
+  const excluded = message => isHiddenMessage(message) || isInitializationNotice(message);
+  const ids = new Set([...knownNoticeIds, ...storedMessages.filter(excluded).map(message => String(message.id))]);
   return messages.filter(message => {
-    if (isInitializationNotice(message)) return false;
+    if (excluded(message)) return false;
     const id = message.sourceMessageId ?? message.id;
     if (id != null) return !ids.has(String(id));
-    if (message.__isChatHistory && Number.isInteger(message.sourceIndexInChat) && isInitializationNotice(storedMessages[message.sourceIndexInChat])) return false;
+    if (message.__isChatHistory && Number.isInteger(message.sourceIndexInChat) && excluded(storedMessages[message.sourceIndexInChat])) return false;
     return message.role === "user" || ![...Object.values(INITIALIZATION_NOTICE_TEXT), LEGACY_SETUP_CHOICE_TEXT].includes(contentToText(message.content).trim());
   });
 }
@@ -57,55 +64,97 @@ export function fingerprint(value) {
 }
 
 export function messageKey(message) { return `${message.id}::${Number.isInteger(message.swipe_id) ? message.swipe_id : 0}`; }
-export function prefixFingerprint(messages, index) {
-  return fingerprint(messages.slice(0, index + 1).filter(message => !isInitializationNotice(message)).map(message => ({ id: message.id, role: message.role, swipe: message.swipe_id ?? 0,
-    text: contentToText(message.content), setup: message.metadata?.story_continuity_setup ?? null })));
+function fingerprintRow(message) {
+  return { id: message.id, role: message.role, swipe: message.swipe_id ?? 0,
+    text: contentToText(message.content), setup: message.metadata?.story_continuity_setup ?? null };
+}
+export function prefixFingerprint(messages, index, defaultSpeaker) {
+  let previousRole;
+  return fingerprint(messages.slice(0, index + 1).filter(message => !isInitializationNotice(message) && !isHiddenMessage(message)).map(message => {
+    const speaker = speakerId(message);
+    const consecutiveUser = message.role === "user" && previousRole === "user";
+    if (isNarrativeMessage(message)) previousRole = message.role;
+    return { ...fingerprintRow(message), speaker: speaker === defaultSpeaker ? undefined : speaker, consecutiveUser: consecutiveUser || undefined };
+  }));
 }
 
 export function isSpecializedCard(cards, messages = []) {
   const marker = /\b(?:Date Simulator v1\.[45](?:\.\d+)?|Storyteller v1\.6(?:\.\d+)?)\b|<!--DATE_SIM_CASE\b|<!--DATE_SIM_STARTUP_MENU_V1\b/i;
   return cards.some(card => [card.name, card.description, card.system_prompt, card.post_history_instructions, card.first_mes].some(text => marker.test(String(text ?? ""))))
-    || messages.some(message => !isInitializationNotice(message) && (marker.test(contentToText(message.content)) || message.metadata?.date_simulator_setup));
+    || messages.some(message => !isHiddenMessage(message) && !isInitializationNotice(message) && (marker.test(contentToText(message.content)) || message.metadata?.date_simulator_setup));
 }
 
-export function cardSources(cards, messages, lore = []) {
-  const greeting = messages.find(message => message.role === "assistant" && !message.metadata?.story_continuity_setup && !isInitializationNotice(message));
+export function cardSources(cards, messages, lore = [], chat = {}) {
+  const first = messages.find(isNarrativeMessage);
+  const greeting = first?.role === "assistant" ? first : null;
+  const meta = chat.metadata ?? {};
+  const groupOverride = meta.group && meta.group_scenario_override;
+  const memberScenario = groupOverride?.mode === "member" ? cards.find(card => card.id === groupOverride.member_character_id)?.scenario : undefined;
+  const groupScenario = groupOverride?.mode === "custom" ? groupOverride.content : memberScenario;
+  cards = cards.map(card => {
+    const selections = (meta.group && meta.group_alternate_field_selections?.[card.id])
+      || ((!meta.group || card.id === chat.character_id) && meta.alternate_field_selections) || {};
+    const effective = { ...card };
+    for (const field of ["description", "personality", "scenario"]) {
+      const variants = card.extensions?.alternate_fields?.[field];
+      const variant = Array.isArray(variants) && variants.find(item => item.id === selections[field]);
+      if (typeof variant?.content === "string") effective[field] = variant.content;
+    }
+    return effective;
+  });
   const sources = { cards: cards.map(card => ({ id: card.id, name: card.name, description: card.description ?? "", personality: card.personality ?? "",
-    scenario: card.scenario ?? "", exampleDialogue: card.mes_example ?? "", creatorNotes: card.creator_notes ?? "",
-    selectedGreeting: greeting ? "See selected opening below." : card.first_mes ?? "" })),
+    scenario: groupScenario ?? card.scenario ?? "", exampleDialogue: card.mes_example ?? "", creatorNotes: card.creator_notes ?? "",
+    selectedGreeting: greeting ? "See selected opening below." : first ? "" : card.first_mes ?? "" })),
     selectedOpening: greeting ? contentToText(greeting.content) : "", lore };
   if (JSON.stringify(sources).length > MAX_SOURCE_CHARS) throw new Error("Card and lore sources exceed 96,000 characters; shorten the card or attached constant lore before initializing.");
   return sources;
 }
 
 export function importedSetupForMessage(message) {
-  if (isInitializationNotice(message) || message.role !== "assistant" || contentToText(message.content) !== IMPORT_LOADED_TEXT || (message.swipe_id ?? 0) !== 0 || !message.metadata?.story_continuity_setup) return null;
+  if (isHiddenMessage(message) || isInitializationNotice(message) || message.role !== "assistant" || contentToText(message.content) !== IMPORT_LOADED_TEXT || (message.swipe_id ?? 0) !== 0 || !message.metadata?.story_continuity_setup) return null;
   return validateSetupFile(message.metadata.story_continuity_setup);
+}
+
+export function changedSetupTexts(previous, current) {
+  const texts = [];
+  for (const [section, fields] of [["cards", ["description", "personality", "scenario"]], ["lore", ["content"]]]) {
+    const prior = new Map(previous[section].map(record => [record.id, record]));
+    for (const record of current[section]) for (const field of fields) {
+      if (record[field] && record[field] !== prior.get(record.id)?.[field]) texts.push(record[field]);
+    }
+  }
+  return texts;
 }
 
 export function transcriptContext(messages) {
   let anchor = null;
   messages.forEach((message, index) => {
     const setup = importedSetupForMessage(message);
-    if (setup) anchor = { setup, index, id: String(message.id), fingerprint: prefixFingerprint(messages, index) };
+    if (setup) {
+      // Keep existing portable anchors valid across tracker changes to speaker attribution.
+      const rows = messages.slice(0, index + 1).filter(row => !isInitializationNotice(row)).map(fingerprintRow);
+      anchor = { setup, index, id: String(message.id), fingerprint: fingerprint(rows) };
+    }
   });
   return { anchor, startIndex: anchor ? anchor.index + 1 : 0 };
 }
 
-export function listEligibleTurns(messages, context = transcriptContext(messages)) {
+export function listEligibleTurns(messages, context = transcriptContext(messages), sources) {
   const turns = [];
+  const defaultSpeaker = sources?.cards?.length === 1 ? sources.cards[0].id : undefined;
   for (let index = context.startIndex; index < messages.length; index++) {
     const assistant = messages[index];
-    if (isInitializationNotice(assistant) || assistant.role !== "assistant" || !assistant.id || !contentToText(assistant.content).trim() || assistant.metadata?.story_continuity_observation) continue;
-    if (assistant.metadata?.story_continuity_setup) continue;
-    let user = null;
+    if (!isNarrativeMessage(assistant) || assistant.role !== "assistant" || !assistant.id) continue;
+    const users = [];
     for (let prev = index - 1; prev >= context.startIndex; prev--) {
-      if (isInitializationNotice(messages[prev])) continue;
-      if (messages[prev].role === "user") { user = messages[prev]; break; }
+      if (isHiddenMessage(messages[prev]) || isInitializationNotice(messages[prev])) continue;
+      if (messages[prev].role === "user") users.unshift(messages[prev]);
       if (messages[prev].role === "assistant") break;
     }
+    const user = users.at(-1) ?? null;
     if (user && /^\/(?:look|scene|debrief|begin|story-begin)\b/i.test(contentToText(user.content).trim())) continue;
-    turns.push({ assistant, user, index, key: messageKey(assistant), fingerprint: prefixFingerprint(messages, index) });
+    const userText = users.filter(isNarrativeMessage).map(message => contentToText(message.content)).join("\n\n");
+    turns.push({ assistant, user, userText, index, key: messageKey(assistant), fingerprint: prefixFingerprint(messages, index, defaultSpeaker) });
   }
   return turns;
 }
@@ -207,7 +256,7 @@ export function exportInitialSetup(store, turns, context) {
 export function injectContinuity(messages, state, status = "active", options = {}) {
   const clean = stripInitializationNotices(messages).filter(message => !message?.storyContinuityOwned);
   const latestUser = clean.findLast(message => message.role === "user");
-  const text = `${contentToText(latestUser?.content)}\n${options.recentText ?? ""}`;
+  const text = `${options.userText ?? contentToText(latestUser?.content)}\n${options.recentText ?? ""}`;
   const projected = buildRoleplayContext(state, text, options);
   const deadlineGuidance = projected.deadlines.length
     ? "\nSTORY DEADLINES use fixed fictional due times when established. A calculated countdown is measured at WHEN, at the start of your reply. A last-reported reading is the latest established display. If narrated time advances, reduce the remaining time accordingly. Reminders never reset it. An expired deadline by itself establishes no outcome or consequence. Keep private deadlines private unless the story establishes that the character knows them."

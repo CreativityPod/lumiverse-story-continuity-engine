@@ -1,8 +1,8 @@
-import { TRACKER_SCHEMA_VERSION, TRACKER_OUTPUT_JSON_SCHEMA, MAX_STORY_DEADLINES, UNKNOWN, validateTrackerRecord, cloneEmptyState, partialTrackerPreview, withDeadlines } from "./schemas.js";
+import { TRACKER_SCHEMA_VERSION, TRACKER_OUTPUT_JSON_SCHEMA, MAX_STORY_DEADLINES, MAX_ACTIVE_OBJECTIVES, UNKNOWN, validateTrackerRecord, validateState, materializeTrackerOutput, stateSourceIds, cloneEmptyState, partialTrackerPreview, withDeadlines } from "./schemas.js";
 import { TRACKER_COLLECTIONS, TrackerValidationError, expandTrackerRecord, trackerPatchRecordSchema } from "./protocol.js";
-import { advanceStoryClock, applyInitialWorldDefaults, countdownSeconds, deadlineRemainingSeconds, resolveStoryDeadline, storyClockFromCountdown, storyClockInstant } from "./clock.js";
+import { advanceStoryClock, applyInitialWorldDefaults, countdownSeconds, countdownValue, resolveStoryDeadline, storyClockFromCountdown, storyClockInstant } from "./clock.js";
 
-const ALIAS_LIMITS = { characters: 24, places: 32, relationships: 48, objectives: 12, deadlines: MAX_STORY_DEADLINES };
+const ALIAS_LIMITS = { characters: 24, places: 32, relationships: 48, objectives: MAX_ACTIVE_OBJECTIVES, deadlines: MAX_STORY_DEADLINES };
 const opaqueId = value => /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(value) || value.length >= 16 && /\d/.test(value) && !/\s/.test(value);
 const aliasRegexEscape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const normalizedAliasName = value => String(value ?? "").normalize("NFKC").trim().toLowerCase();
@@ -39,7 +39,11 @@ export function createAliasRegistry(sources = {}, state = null, { allocateId = (
   };
   offerCreation("characters", "n", { role: "npc", controller: "model" });
   if (!previousCharacters.some(char => char.controller === "user") && !forward.characters.has("user") && forward.characters.size < 24) offerCreation("characters", "u", { role: "user", controller: "user" }, 1);
-  offerCreation("places", "p"); offerCreation("relationships", "r"); offerCreation("objectives", "o"); offerCreation("deadlines", "d");
+  offerCreation("places", "p"); offerCreation("relationships", "r");
+  // A turn can retire an existing record and start its successor together.
+  // The active-record limit is checked on the merged state.
+  offerCreation("objectives", "o", {}, ALIAS_LIMITS.objectives);
+  offerCreation("deadlines", "d", {}, ALIAS_LIMITS.deadlines);
   const sortedReplacements = [...replacements].sort((a, b) => b[0].length - a[0].length);
   const rewriteText = text => {
     let result = String(text ?? "");
@@ -83,6 +87,8 @@ export function encodeModelState(state, registry) {
     if (kind === "relationships") { output.fromId = registry.aliasFor("characters", input.fromId); output.toId = registry.aliasFor("characters", input.toId); }
     if (kind === "objectives") output.ownerId = registry.aliasFor("characters", input.ownerId);
     delete output.sourceMessageId;
+    delete output.readingSourceMessageId;
+    delete output.elapsedSinceReading;
   }
   if (result.world) delete result.world.sourceMessageId;
   return result;
@@ -111,7 +117,9 @@ export function modelAliasCatalog(registry, { allowedUpdateIds } = {}) {
     creationRule: "A creation alias is an available slot, not an established character. Declare its character record with action update and a name from the story before referencing it. For the user, User is an acceptable neutral label when no name is established. Omitted character facts become Unknown; never invent a biography or user thoughts." }, registry.rewriteText);
 }
 
-export function aliasOutputSchema(registry, { allowedUpdateIds, patches = false } = {}) {
+const openingEvidenceFields = { dateEvidence: "date", timeEvidence: "time", weatherEvidence: "weather" };
+
+export function aliasOutputSchema(registry, { allowedUpdateIds, patches = false, refreshOpening = false } = {}) {
   const schema = structuredClone(TRACKER_OUTPUT_JSON_SCHEMA);
   const idsFor = (kind, selectedOnly = false) => [...registry.reverse].filter(([, record]) => record.kind === kind
     && (!selectedOnly || !allowedUpdateIds || allowedUpdateIds[kind]?.has(record.id))).map(([alias]) => alias)
@@ -126,13 +134,13 @@ export function aliasOutputSchema(registry, { allowedUpdateIds, patches = false 
     if (kind === "objectives") properties.ownerId = { type: "string", enum: idsFor("characters") };
   }
   if (patches) {
-    schema.properties.world = trackerPatchRecordSchema("world");
+    schema.properties.world = trackerPatchRecordSchema("world", undefined, refreshOpening ? Object.keys(openingEvidenceFields) : []);
     for (const kind of TRACKER_COLLECTIONS) schema.properties[kind].items = trackerPatchRecordSchema(kind, schema.properties[kind].items.properties.id);
   }
   return schema;
 }
 
-function prepareDeadline(proposal, entry, prior, startClock) {
+function prepareDeadline(proposal, entry, prior, startClock, independentClock) {
   const { scheduleChange, ...deadline } = entry;
   if (scheduleChange !== undefined && !["reschedule", "resolve"].includes(scheduleChange)) {
     throw Object.assign(new Error("Use reschedule for an explicit schedule change or resolve to date an unresolved original deadline"), { field: "scheduleChange" });
@@ -155,8 +163,8 @@ function prepareDeadline(proposal, entry, prior, startClock) {
   }
   if (rescheduled && !fields.has("dueAt") && (fields.has("timing") || reading !== null)) deadline.dueAt = UNKNOWN;
   if (prior && !rescheduled) {
-    const previousRemaining = deadlineRemainingSeconds(prior.dueAt, startClock, prior.remaining);
-    if (prior.status !== "active" || previousRemaining !== null && reading !== null && countdownSeconds(reading) > previousRemaining) reading = null;
+    const previousRemaining = countdownValue(prior, startClock).remainingSeconds;
+    if (prior.status !== "active" || !(independentClock && prior.dueAt !== UNKNOWN) && previousRemaining !== null && reading !== null && countdownSeconds(reading) > previousRemaining) reading = null;
   }
   deadline.remaining = reading ?? (rescheduled ? UNKNOWN : prior?.remaining ?? UNKNOWN);
   return { deadline, prior, fields, canSchedule, rescheduled, reading };
@@ -201,13 +209,13 @@ function advanceFromCountdownReadings(world, previousWorld, changes) {
 }
 
 export function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline", requireInitialScene = false, initialWorldDefaults = null,
-  startClock = registry.previousState?.world, trackElapsed = Boolean(startClock) && !requireInitialScene, unavailableEndClock = false } = {}) {
+  startClock = registry.previousState?.world, trackElapsed = Boolean(startClock) && !requireInitialScene, unavailableEndClock = false,
+  countdownUpdate, allowClockInference = true, fixedOpening = null } = {}) {
   if (!output || typeof output !== "object" || Array.isArray(output)) throw new Error("Tracker must return a JSON object");
   if (output.schemaVersion !== TRACKER_SCHEMA_VERSION) throw new Error(`Tracker object must have schemaVersion ${TRACKER_SCHEMA_VERSION}`);
   if (Object.keys(output).some(key => !["schemaVersion", "world", ...TRACKER_COLLECTIONS].includes(key))) throw new Error("Tracker object has unexpected root fields");
   const decoded = structuredClone(withDeadlines(output)), declaredNew = new Set(), resolved = new Map(), issues = [], deadlineChanges = [];
   let independentClockChange = false;
-  const deadlineNames = new Map((registry.previousState?.deadlines ?? []).map(entry => [normalizedAliasName(entry.name), entry.id]));
   const issue = (kind, index, alias, path, error, code = "invalid_record") => issues.push({ kind, index, recordId: alias, path: error.path ?? (error.field ? `${path}.${error.field}` : path),
     code: error.code ?? code, message: String(error.message ?? error).slice(0, 1000) });
   const modelPrior = (kind, record) => {
@@ -225,16 +233,21 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
     }
     if (elapsed !== undefined && trackElapsed) {
       const advanced = advanceStoryClock(startClock, elapsed);
-      if (advanced) Object.assign(decoded.world, advanced);
+      if (advanced && !(clockSource === "explicit" && storyClockInstant(world))) {
+        if (!storyClockInstant(startClock) && world.date !== startClock?.date) delete advanced.date;
+        Object.assign(decoded.world, advanced);
+      }
+      if (countdownUpdate) countdownUpdate.elapsed = countdownSeconds(elapsed);
     }
     independentClockChange = elapsed !== undefined && elapsed !== UNKNOWN
       || clockSource === "explicit" && storyClockInstant(decoded.world) !== null;
     if (requireInitialScene && initialWorldDefaults) decoded.world = applyInitialWorldDefaults(decoded.world, initialWorldDefaults);
+    if (fixedOpening) Object.assign(decoded.world, fixedOpening, { action: "update" });
     decoded.world = validateTrackerRecord(decoded.world, "world", "world");
   } catch (error) { issue("world", 0, "world", "world", error); }
   // Validate identities first. A creation reference must have its own declared record.
   for (const kind of Object.keys(ALIAS_LIMITS)) {
-    if (!Array.isArray(decoded[kind]) || decoded[kind].length > ALIAS_LIMITS[kind]) {
+    if (!Array.isArray(decoded[kind]) || decoded[kind].length > TRACKER_OUTPUT_JSON_SCHEMA.properties[kind].maxItems) {
       issue(kind, -1, null, kind, `${kind} exceeds its list limit or must be an array`); continue;
     }
     const seen = new Set();
@@ -260,15 +273,9 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
           ...(kind === "characters" ? { name: record.name ?? UNKNOWN, role: record.role, controller: record.controller } : {}),
           ...(kind === "deadlines" ? { status: "active", visibility: "private" } : {}), id: alias,
         });
-        const change = kind === "deadlines" && entry.action === "update" ? prepareDeadline(proposal, entry, record.prior, startClock) : null;
+        const change = kind === "deadlines" && entry.action === "update" ? prepareDeadline(proposal, entry, record.prior, startClock, independentClockChange || !allowClockInference) : null;
         entry = validateTrackerRecord(change?.deadline ?? entry, kind, path);
-        if (kind === "deadlines") {
-          const name = normalizedAliasName(entry.name), existing = deadlineNames.get(name);
-          if (name === "unknown" || existing && existing !== record.id) {
-            throw Object.assign(new Error("Supply a distinct deadline name or reuse the alias for the existing deadline"), { field: "name", code: "deadline_identity" });
-          }
-          deadlineNames.set(name, record.id);
-        }
+        if (kind === "deadlines" && normalizedAliasName(entry.name) === "unknown") throw Object.assign(new Error("Supply a distinct deadline name"), { field: "name", code: "deadline_identity" });
         if (kind === "characters" && !record.prior && entry.name.toLowerCase() === "unknown") throw new Error("A new character declaration requires an established name or the neutral user label User");
         if (kind === "characters" && (entry.role !== record.role || entry.controller !== record.controller)) throw new Error("Character alias role/controller does not match its backend identity");
         if (kind === "characters" && registry.reverse.has(alias) && entry.action === "update" && normalizedAliasName(entry.name) !== normalizedAliasName(record.name)) {
@@ -284,7 +291,16 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
     }
   }
   const clockUnavailable = unavailableEndClock || issues.some(issue => issue.kind === "world");
-  if (trackElapsed && !independentClockChange && !clockUnavailable && deadlineChanges.length) {
+  const changedIds = new Set(deadlineChanges.map(change => change.deadline.id));
+  const activeNames = new Set((registry.previousState?.deadlines ?? []).filter(entry => entry.status === "active" && !changedIds.has(entry.id))
+    .map(entry => normalizedAliasName(entry.name)));
+  for (const change of deadlineChanges) {
+    if (change.deadline.status !== "active") continue;
+    const name = normalizedAliasName(change.deadline.name);
+    if (activeNames.has(name)) issue("deadlines", change.index, change.alias, `${change.path}.name`, "Reuse the alias of the existing active deadline or supply a distinct name", "deadline_identity");
+    activeNames.add(name);
+  }
+  if (trackElapsed && allowClockInference && !independentClockChange && !clockUnavailable && deadlineChanges.length) {
     advanceFromCountdownReadings(decoded.world, registry.previousState?.world, deadlineChanges);
   }
   for (const change of deadlineChanges) {
@@ -335,6 +351,10 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
     error.preview = partialTrackerPreview(decoded, issues, registry.previousState, sourceMessageId);
     throw error;
   }
+  if (countdownUpdate) {
+    countdownUpdate.changes = new Map(deadlineChanges.map(change => [change.deadline.id, change]));
+    if (clockUnavailable) countdownUpdate.elapsed = null;
+  }
   // Descriptive text uses names; the persistent record must not depend on ephemeral aliases.
   const proseLabels = new Map([...new Map([...registry.reverse, ...resolved])].filter(([, record]) => record.kind === "characters" || record.kind === "places")
     .map(([alias, record]) => [alias, record.name]).filter(([, name]) => typeof name === "string" && name));
@@ -345,4 +365,50 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
     for (const key of Object.keys(entry)) if (!["id", "fromId", "toId", "ownerId", "role", "controller", "action", "name"].includes(key)) entry[key] = rewriteAliasValues(entry[key], proseRewrite);
   }
   return decoded;
+}
+
+export function materializeModelResponse(output, registry, options) {
+  const countdownUpdate = {};
+  let fixedOpening;
+  if (options.refreshOpening && output?.world) {
+    const world = { ...output.world };
+    fixedOpening = { ...options.refreshOpening };
+    // A changed card can replace starting conditions only with a quote from a changed factual field.
+    const applyEvidence = (field, quote) => {
+      if (typeof quote === "string" && quote.trim() && options.refreshSourceTexts?.some(text => text.includes(quote.trim()))) {
+        delete fixedOpening[openingEvidenceFields[field]];
+      }
+    };
+    if (Array.isArray(world.changes)) world.changes = world.changes.filter(change => {
+      if (!Object.hasOwn(openingEvidenceFields, change?.field)) return true;
+      applyEvidence(change.field, change.value);
+      return false;
+    });
+    for (const field of Object.keys(openingEvidenceFields)) {
+      applyEvidence(field, world[field]);
+      delete world[field];
+    }
+    output = { ...output, world };
+  }
+  const decoded = decodeModelOutput(output, registry, { ...options, countdownUpdate, fixedOpening });
+  const previous = registry.previousState, source = options.sourceMessageId;
+  const state = materializeTrackerOutput(decoded, previous, source, options);
+  const previousDeadlines = new Map((previous?.deadlines ?? []).map(entry => [entry.id, entry]));
+  for (const entry of state.deadlines) {
+    const change = countdownUpdate.changes.get(entry.id);
+    const prior = previousDeadlines.get(entry.id);
+    if (change?.rescheduled || change?.reading) {
+      delete entry.elapsedSinceReading;
+      delete entry.readingSourceMessageId;
+      if (change.reading) entry.readingSourceMessageId = source;
+    } else if (entry.status === "active" && entry.remaining !== UNKNOWN && countdownUpdate.elapsed > 0
+      && entry.readingSourceMessageId !== source && prior) {
+      const elapsed = (countdownSeconds(entry.elapsedSinceReading) ?? 0) + countdownUpdate.elapsed;
+      entry.elapsedSinceReading = `${elapsed}s`;
+    }
+    if (entry.readingSourceMessageId !== prior?.readingSourceMessageId || entry.elapsedSinceReading !== prior?.elapsedSinceReading) {
+      entry.sourceMessageId = source;
+    }
+  }
+  return validateState(state, { allowedSourceMessageIds: [...stateSourceIds(previous), source] });
 }

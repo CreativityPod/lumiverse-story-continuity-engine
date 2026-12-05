@@ -1,7 +1,7 @@
 import { STATE_COLLECTIONS, TRACKER_OUTPUT_JSON_SCHEMA } from "./schemas.js";
 import { normalizeStoryClockValue } from "./clock.js";
 
-export const TRACKER_CONTRACT_VERSION = 13;
+export const TRACKER_CONTRACT_VERSION = 14;
 export const TRACKER_COLLECTIONS = STATE_COLLECTIONS;
 
 export class TrackerValidationError extends Error {
@@ -40,8 +40,10 @@ export function trackerFieldPaths(kind) {
 
 // A fixed, provider-friendly shape: absent changes preserve saved facts. No
 // optional-property/nullable-schema extensions or copied profile bodies needed.
-export function trackerPatchRecordSchema(kind, idSchema) {
-  const fields = trackerFields(kind), textFields = [...fields].filter(([, field]) => !field.enum).map(([path]) => path);
+export function trackerPatchRecordSchema(kind, idSchema, extraTextFields = []) {
+  const fields = trackerFields(kind);
+  for (const field of extraTextFields) fields.set(field, { type: "string" });
+  const textFields = [...fields].filter(([, field]) => !field.enum).map(([path]) => path);
   const changeSchema = (names, value) => ({ type: "object", additionalProperties: false,
     properties: { field: { type: "string", enum: names }, value }, required: ["field", "value"] });
   const branches = [changeSchema(textFields, { type: "string" }), ...[...fields].filter(([, field]) => field.enum)

@@ -1,6 +1,6 @@
 import { TRACKER_SCHEMA_VERSION, TRACKER_OUTPUT_JSON_SCHEMA, TRACKER_TEXT_LIMITS, TrackerScopeError, materializeTrackerOutput, trackerStateForLlm } from "./schemas.js";
 import { buildRoutineTrackerContext } from "./context.js";
-import { createAliasRegistry, encodeModelState, encodeModelSources, encodeModelReferences, modelAliasCatalog, aliasOutputSchema, decodeModelOutput } from "./aliases.js";
+import { createAliasRegistry, encodeModelState, encodeModelSources, encodeModelReferences, modelAliasCatalog, aliasOutputSchema, materializeModelResponse, decodeModelOutput } from "./aliases.js";
 import { TRACKER_CONTRACT_VERSION, TRACKER_COLLECTIONS, TrackerValidationError, trackerFieldPaths } from "./protocol.js";
 import { recoverPartialTrackerOutput, scopePartialRetry, acceptedTrackerUpdates } from "./partial.js";
 import { normalizeTrackerDiagnostics } from "./diagnostics.js";
@@ -31,7 +31,7 @@ Track each model character's mood, immediate intent, knowledge, beliefs, and con
 visible contains only established observable appearance, clothing/layers, physical condition, position, activity, and items. Do not include secret affiliations, motives, thoughts, private history, or hidden knowledge in visible fields, public relationship status, place descriptions, or world context. Outside the explicit initialization policy, unknown clothing stays Unknown. Preserve item ownership, layering, injuries, contact, and positions until changed by a canonical cause.
 world.date and world.time are the fictional narrative clock, never wall-clock time. Ignore message timestamps, real response delay, and generation latency. When an exact Gregorian date including its year is established, record YYYY-MM-DD; record an exact local time as 24-hour HH:mm (include seconds only when established and relevant). Preserve approximate or partial values such as late afternoon, October 13, Day 2 or a fictional calendar; never invent a missing year, calendar, timezone, minute or second outside the explicit initialization policy. Retain established descriptions of the season or time of day alongside a supported exact value in parentheses, for example 2031-10-17 (Fall) or 14:54 (Late afternoon). A description alone remains valid when no exact date/time is known. Keep descriptions consistent as the narrative advances; never infer a season or hemisphere merely from a month, or daylight from a clock. The drawer and labeled scene text present month/day without a year and 12-hour AM/PM times; the private tracker retains calendar precision for rollovers.
 Advance narrative time by durations explicitly stated or conservatively implied by completed public dialogue and action. Ordinary conversation, walking, eating and other completed activities can consume time without a stated clock value; a small plausible advance is a supported clock change. Estimate only the portion actually completed, using its narrated scope and pace. A brief gesture or short reply can leave the displayed minute unchanged; never add a fixed minute per turn. Do not finish an in-progress activity, count its planned full duration, or introduce a time skip without narrative support. Keep approximate clocks approximate, and do not add finer precision than the saved clock supports. Use conservative estimates for implied passage rather than claiming an exact measured duration. Resolve supported elapsed durations against the saved clock, carrying midnight, month and year rollovers into world.date in the same update. For example, 2031-12-31 at 23:50 plus an explicitly elapsed 20 minutes becomes 2032-01-01 at 00:10. Preserve uncertainty when a duration or starting instant is approximate. A new date alone does not imply a new time; a new time alone must not silently reset the date. On initialization or a selected opening, record the starting clock without advancing it again. Observation, analysis and real waiting do not advance time. Weather changes only when the narrative supports it; preserve established temperature, precipitation and wind until a supported change, without inventing a forecast or off-screen weather event.
-When a completed exchange explicitly establishes elapsed time from an exact saved Gregorian date/time, report the total that actually passed in world.elapsed as a duration such as 20m, 1h 15m, or 30s. The backend adds it to the saved clock, including calendar rollovers. Omit elapsed for estimates, planned actions, reminders of time remaining, setup, and observation. If the exchange independently establishes an exact arrival, use world.date and world.time for that arrival instead. For a partial, approximate or fictional-calendar clock, continue recording supported progression in world.date and world.time with the established precision.
+When a completed exchange explicitly establishes elapsed time, including on a partial or fictional calendar, report the total that actually passed in world.elapsed as a duration such as 20m, 1h 15m, or 30s. The backend adds it to the saved clock, including calendar rollovers. Omit elapsed for estimates, planned actions, reminders of time remaining, setup, and observation. If the exchange independently establishes an exact arrival, use world.date and world.time for that arrival instead. For a partial, approximate or fictional-calendar clock, continue recording supported progression in world.date and world.time with the established precision.
 Track established countdowns and deadlines in deadlines, including those with no character owner. Use the supplied d alias for an existing deadline and an available new_d alias for a genuinely new one. Give each deadline a short distinct name. For an exact due date/time use dueAt in local YYYY-MM-DDTHH:mm with seconds only when established and relevant. For a relative timer send its exact duration and the instant it started: start+30m for a timer starting at the saved start of this turn, end+30m for one starting at the new end-of-turn clock, or 2031-12-31T23:50+30m for an independently established trigger instant. During native setup, start and end both refer to the established opening clock. The backend calculates and stores the fixed dueAt. With no exact supported anchor or duration, retain the original wording in timing. Keep it concise and do not invent dates, times or consequences.
 A current countdown reading belongs in deadlines.remaining, independently of dueAt and timing. Record the newest exact amount still remaining at the end of the exchange, even if the deadline already exists, its dueAt is Unknown, or the scene clock is approximate. For example, a 48-hour alarm starting at 48:00 has remaining 48h; when the same alarm is stated or shown with 47 hours left, update its existing d alias with remaining 47h only. A duration on a countdown display is never world.time. Do not mistake the original allowance, a recap, an estimate, or a stale display for a current reading. A reading does not restart a countdown or move an established dueAt. If the countdown itself is the only exact source of clock progression, let the backend infer world.date and world.time from the fixed dueAt and reading. When an exact scene timestamp is independently stated and a countdown reading is also recorded, include world.clockSource=explicit with the stated clock changes; omit clockSource for estimates. Record explicit elapsed durations normally. An unset dueAt can be calculated from a current reading and an exact current scene clock.
 Use scheduleChange=reschedule for an explicit reset, extension, postponement, or correction, or scheduleChange=resolve to date an unresolved original deadline using its original supported anchor. For time added to an existing exact deadline, send due+15m or the supported duration. Close a deadline with status completed or cancelled only on a supported event. Reaching zero alone does not complete or cancel a deadline. Set visibility public only if the deadline is established openly in the story; otherwise use private.
@@ -186,6 +186,22 @@ function mergeTrackerRepair(original, repaired, plan, registry, { partial = fals
   return merged;
 }
 
+function initialProfileWarnings(sources, state, registry) {
+  const issues = [];
+  const populated = value => typeof value === "string" && value.trim() && !/^(unknown|none|n\/a)\.?$/i.test(value.trim());
+  for (const card of sources.cards) {
+    const index = state.characters.findIndex(char => char.id === `char:${card.id}`);
+    const char = state.characters[index];
+    if (!char) continue;
+    const warn = field => issues.push({ kind: "characters", id: char.id, alias: registry.aliasFor("characters", char.id),
+      path: `characters[${index}].${field}`, fields: [field], code: "review_source_section" });
+    if (populated(card.personality) && !populated(char.profile.personality)) warn("profile.personality");
+    if (populated(card.description) && !Object.entries(char.profile).some(([key, value]) => key !== "personality" && populated(value))
+      && !Object.values(char.appearance).some(populated)) warn("profile.identity");
+  }
+  return issues;
+}
+
 export async function runTracker(api, input, rawConfig, userId) {
   await input.onProgress?.({ stage: "generating", attempt: 1 });
   const config = normalizeConfig(rawConfig);
@@ -217,7 +233,7 @@ export async function runTracker(api, input, rawConfig, userId) {
   const routine = input.initialize ? null : input.retryPartial
     ? { state: trackerStateForLlm(input.previousState), references: [], allowedUpdateIds: undefined } : buildRoutineTrackerContext({ ...input, retrievedIds: retrieval?.retrievedIds });
   const scope = { allowedUpdateIds: routine?.allowedUpdateIds };
-  const registry = createAliasRegistry(input.sources, input.previousState), schema = aliasOutputSchema(registry, { ...scope, patches: true });
+  const registry = createAliasRegistry(input.sources, input.previousState), schema = aliasOutputSchema(registry, { ...scope, patches: true, refreshOpening: Boolean(input.refreshOpening) });
   const retryTargets = input.retryPartial?.issues.map(issue => ({ kind: issue.kind,
     alias: issue.kind === "world" ? "world" : registry.forward[issue.kind]?.get(issue.id) ?? issue.alias,
     fields: issue.fields, code: issue.code }));
@@ -236,15 +252,22 @@ export async function runTracker(api, input, rawConfig, userId) {
       : `INITIALIZE FROM CARD SOURCES. Extract the stable profiles, appearance, initial internal state, recurring characters, and opening scene. Include every card character with its supplied c alias. Do not invent a user profile.\n${JSON.stringify(encodeModelSources(input.sources, registry))}`
     : `PREVIOUS SELECTED PRIVATE STATE (includes extracted stable profiles; omitted entities remain saved)\n${JSON.stringify(encodeModelState(routine.state, registry))}\nTARGETED ORIGINAL SOURCE REFERENCES (only relevant facts not covered by extracted profiles; current state takes precedence)\n${JSON.stringify(encodeModelReferences(routine.references, registry))}\nCOMPLETED USER TURN\n${registry.rewriteText(input.userText || "[none]")}\nCOMPLETED ASSISTANT TURN${input.isOpening ? " (selected opening; do not advance its starting clock again)" : ""}\n${registry.rewriteText(input.assistantText)}`;
   const scenePolicy = input.initialize && !input.refreshProfiles && !input.retryPartial ? initialScenePolicy(input.fillMissingSceneDetails === true) : "";
-  const initialWorldDefaults = scenePolicy ? normalizeInitialWorldDefaults(input.initialWorldDefaults) ?? createInitialWorldDefaults() : null;
+  const savedOpeningValues = input.refreshOpening && Object.fromEntries(["date", "time", "weather"]
+    .filter(field => input.refreshOpening[field] && !/^unknown\.?$/i.test(input.refreshOpening[field]))
+    .map(field => [field, input.refreshOpening[field]]));
+  const initialWorldDefaults = scenePolicy ? { ...(normalizeInitialWorldDefaults(input.initialWorldDefaults) ?? createInitialWorldDefaults()), ...savedOpeningValues } : null;
   const clockOptions = { startClock: input.initialize ? null : input.startClock ?? input.previousState?.world,
+    allowClockInference: !input.retryPartial || retryTargets.some(target => target.kind === "world" && (!target.fields || target.fields.some(field => ["date", "time", "elapsed", "clockSource"].includes(field)))),
+    refreshOpening: savedOpeningValues, refreshSourceTexts: input.refreshSourceTexts,
     trackElapsed: !input.initialize && !input.isOpening };
   const retryClock = input.retryPartial && input.startClock && retryTargets.some(target => target.kind === "deadlines" || target.kind === "world")
     ? `\nORIGINAL START-OF-TURN CLOCK\n${JSON.stringify({ date: input.startClock.date, time: input.startClock.time })}\nUse this anchor for relative deadlines and unresolved elapsed time from the original exchange.`
     : "";
   const setupChecklist = scenePolicy ? `\nINITIAL SETUP OUTPUT CHECKLIST: This is initialization, not a routine delta. Extract source-established world.date, world.time and world.weather first; preserve partial/approximate values, fictional calendars and explicit absence of ordinary weather. Choose only wholly missing fields together as coherent starting conditions under INITIAL SCENE DEFAULTS, with concise contextual weather, and return them explicitly. Saved fictional anchors and last-resort backend defaults: ${JSON.stringify(initialWorldDefaults)}. Use the saved date/time when unconstrained; adapt only missing fields to source constraints rather than resampling arbitrary alternatives. Include a non-Unknown visible.dressAndLayers for every model-controlled character you declare, preserving source clothing or choosing a compatible missing starting outfit under INITIAL SCENE DEFAULTS. The optional scene-details checkbox controls only grooming, mild mood and extra atmosphere; it does not disable starting conditions or outfits. Never choose user-controlled clothing or internal state. Include all supported profile and appearance facts as well. Required card records: ${JSON.stringify((input.sources.cards ?? []).map(card => ({ id: registry.aliasFor("characters", `char:${card.id}`), name: card.name, requiredChanges: ["visible.dressAndLayers"] })))}. Declare any referenced new user/NPC in characters in this same response.` : "";
   const choices = "CONTROLLED VALUES: world sceneStatus must be active or ended (active for an ongoing/opening scene; ended only when the scene explicitly ends). Objective status must be active, completed or abandoned. Never use Unknown or a description for these status fields; omit an unsupported change instead. Character role/controller come from the supplied identity.";
-  const messages = [{ role: "system", content: `${TRACKER_SYSTEM_PROMPT}\n${choices}${scenePolicy ? `\n${scenePolicy}` : ""}\nRETURN SCHEMA\n${JSON.stringify(schema)}` }, { role: "user", content: `${content}${retryClock}${pendingGuidance}\n${catalog}${setupChecklist}` }];
+  const speaker = registry.forward.characters.get(input.focusCharacterId) ?? registry.forward.characters.get(`char:${input.focusCharacterId}`);
+  const refreshGuidance = input.refreshOpening ? "\nThe supplied opening anchors are the saved starting conditions. Preserve each of them unless an updated source explicitly establishes a different value for that field. For a change to date, time, or weather, include the corresponding dateEvidence, timeEvidence, or weatherEvidence change containing a verbatim excerpt of the updated factual source establishing that value. Otherwise the backend retains the saved field." : "";
+  const messages = [{ role: "system", content: `${TRACKER_SYSTEM_PROMPT}\n${choices}${scenePolicy ? `\n${scenePolicy}` : ""}\nRETURN SCHEMA\n${JSON.stringify(schema)}` }, { role: "user", content: `${content}${retryClock}${pendingGuidance}\n${catalog}${setupChecklist}${refreshGuidance}${speaker ? `\nSpeaker of the completed assistant turn: ${speaker}` : ""}` }];
   // One shared deadline covers both the original attempt and its single repair.
   const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
   const request = attempt => {
@@ -262,6 +285,7 @@ export async function runTracker(api, input, rawConfig, userId) {
       const scoped = input.retryPartial ? scopePartialRetry(candidate, input.retryPartial, registry) : { output: candidate, pendingIssues: [] };
       const recovered = recoverPartialTrackerOutput(scoped.output, registry, { ...scope, ...clockOptions, sourceMessageId: input.sourceMessageId, requireInitialScene: Boolean(scenePolicy), initialWorldDefaults, pendingIssues: scoped.pendingIssues });
       if (!recovered || input.sources.cards.some(card => !recovered.state.characters.some(char => char.id === `char:${card.id}` && char.role === "main"))) continue;
+      if (scenePolicy) recovered.partial.issues.push(...initialProfileWarnings(input.sources, recovered.state, registry));
       diagnostics.unresolved = recovered.partial;
       await input.onPartial?.(recovered.partial); await input.onAccepted?.(recovered.acceptedUpdates); await report("partial");
       return recovered.state;
@@ -293,9 +317,19 @@ export async function runTracker(api, input, rawConfig, userId) {
       const retry = input.retryPartial ? scopePartialRetry(parsed, input.retryPartial, registry) : { output: parsed, pendingIssues: [] };
       parsed = retry.output;
       if (retry.pendingIssues.length) throw new Error("Retry omitted unresolved fields or records; their previous values were retained");
-      const state = materializeTrackerOutput(decodeModelOutput(parsed, registry, { ...clockOptions, sourceMessageId: input.sourceMessageId, requireInitialScene: Boolean(scenePolicy), initialWorldDefaults }), input.previousState, input.sourceMessageId, scope);
+      const state = materializeModelResponse(parsed, registry, { ...scope, ...clockOptions, sourceMessageId: input.sourceMessageId, requireInitialScene: Boolean(scenePolicy), initialWorldDefaults });
       candidateState = state;
       for (const card of input.sources.cards) if (!state.characters.some(char => char.id === `char:${card.id}` && char.role === "main")) throw new Error("Every card character must be recorded with its exact id and main role");
+      if (scenePolicy) {
+        const issues = initialProfileWarnings(input.sources, state, registry);
+        if (issues.length) {
+          const partial = { sourceMessageId: input.sourceMessageId, issues };
+          diagnostics.unresolved = partial;
+          await input.onPartial?.(partial);
+          await report("partial");
+          return state;
+        }
+      }
       detail.category = "valid";
       await input.onAccepted?.(acceptedTrackerUpdates(parsed, registry, state, scope));
       await report(attempt ? "repaired" : "first_pass");
