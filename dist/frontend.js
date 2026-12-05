@@ -554,8 +554,10 @@ export function setup(ctx) {
     record("World and current scene", { ...snapshot.world, date: formatStoryClockValue("date", snapshot.world.date), time: formatStoryClockValue("time", snapshot.world.time) });
     for (const { name, dueAt, timing, remainingSeconds, remainingIsReading } of snapshot.deadlines ?? []) {
       const unresolved = !dueAt || dueAt === "Unknown";
+      const [date, time] = unresolved ? [] : dueAt.split("T");
+      const due = unresolved ? "Unresolved" : `${formatStoryClockValue("date", date)} at ${formatStoryClockValue("time", time)}`;
       const countdown = formatDeadlineRemaining(remainingSeconds);
-      record(name, { "Due at": unresolved ? "Unresolved" : dueAt.replace("T", " "),
+      record(name, { "Due at": due,
         ...(unresolved ? { Timing: timing } : {}), Countdown: countdown && remainingIsReading ? `${countdown} (last reported)` : countdown });
     }
     for (const char of snapshot.characters ?? []) record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`, { age: char.age, gender: char.gender, ...char.appearance, ...char.visible });

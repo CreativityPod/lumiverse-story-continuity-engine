@@ -100,7 +100,7 @@ test("drawer dates omit years and exact times show AM/PM with narrative descript
   } finally { h.restore(); }
 });
 
-test("the deadline drawer shows both the due date and the latest countdown reading", () => {
+test("the deadline drawer uses the scene's date and time format and shows the latest countdown reading", () => {
   const h = mountHarness();
   try {
     const state = fixtureState();
@@ -112,9 +112,12 @@ test("the deadline drawer shows both the due date and the latest countdown readi
     assert.match(rows(), /Countdown47 hours remaining \(last reported\)/);
     Object.assign(state.world, { date: "2031-12-31", time: "23:50" });
     state.deadlines[0].dueAt = "2032-01-02T22:50";
-    h.status({ snapshot: publicTrackerSnapshot(state) });
-    assert.match(rows(), /Due at2032-01-02 22:50/);
+    const snapshot = publicTrackerSnapshot(state);
+    h.status({ snapshot });
+    assert.match(rows(), /Due atJanuary 2 at 10:50 PM \(Night\)/);
+    assert.doesNotMatch(rows(), /2032|22:50/);
     assert.match(rows(), /Countdown47 hours remaining$/);
+    assert.equal(snapshot.deadlines[0].dueAt, "2032-01-02T22:50");
   } finally { h.restore(); }
 });
 
