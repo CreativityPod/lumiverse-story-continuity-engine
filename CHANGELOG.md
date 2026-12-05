@@ -1,3 +1,8 @@
+# 1.8.4
+
+- Save named deadlines against the fictional clock. Calculate remaining time and expiry across scenes and calendar rollovers, and show public deadlines in the drawer.
+- Dim and disable Action buttons while their requests are pending. Restore each button when its request finishes or fails.
+
 # 1.8.3
 
 - Use schema 3 for saved state and setup imports. The engine still reads v1.8.2 chats and setup exports.

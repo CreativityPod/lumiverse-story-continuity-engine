@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.8.3** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.8.4** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.8.3.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.8.4.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode, then select **Save Settings**. Without a selection, the host's default connection is used.
@@ -16,6 +16,8 @@ Built entries are included; installation does not require npm or the development
 1. **Set up the chat.** Choose **Create From Character Card** to build a starting snapshot from the cards, selected opening, and enabled constant lore entries when permitted, or choose **Import Saved Setup** to reuse one. When creating from a card, the engine preserves established details and fills gaps in the starting date, time, weather, and outfits for model-controlled characters. **Fill missing scene details** also allows minor grooming, mood, and atmosphere. Unspecified profile facts such as age and gender stay `Unknown`.
 2. **Track the story.** After each eligible assistant turn, a background model call updates character profiles and appearance, outfits and items, relationships, places, objectives, and the fictional clock. The tracker preserves established facts until the story changes them. You retain control of your character’s actions and internal state.
 3. **Carry continuity forward.** The engine saves validated changes as a checkpoint and adds relevant saved details to the next roleplay prompt. If a tracker response is partly invalid, the engine can save valid changes and flag unresolved fields in the drawer.
+
+Named deadlines are saved against the fictional clock. The engine uses an established exact date and time to calculate how much time remains and keeps approximate timing in the story's own words. Public deadlines appear in the drawer, and active deadlines carry across scene changes in the roleplay prompt. Previously saved turns gain deadline records when the relevant events are tracked again.
 
 For image generation, use `{{getchatvar::story_continuity.visual_text_v1}}` to supply observable scene details. See the [ImageGen setup guide](IMGGEN.md) and [tracking architecture](ARCHITECTURE.md) for more detail.
 
@@ -40,6 +42,7 @@ Deleting a chat automatically removes its tracking profile, including saved stat
 - **Retry Incomplete Tracking** corrects unresolved components in the earliest partial checkpoint, preserving its accepted values before replaying later turns as needed.
 - **Refresh Card Profiles** rebuilds a native baseline from the edited card and reconciles selected history. For an imported setup, it fills missing stable profile fields from that setup's saved sources while preserving its recorded scene and existing facts. Card edits are flagged before this action; opening edits/swipes rebuild native baselines automatically.
 - **Clean Unused Tracking Files** scans only this extension's files, requires a second click to delete, and verifies candidates again. Malformed or unprovable files are retained.
+- Action buttons dim and disable while their request is pending. They become available again when the request finishes, subject to the current chat's tracking and generation status.
 - When **Show Widget** is enabled, the draggable, edge-snapping floating icon appears in an eligible chat as soon as its settings are available, including before a snapshot exists. It opens the drawer and reflects waiting for setup, generation, readiness or attention. It follows chat navigation, disappears on Home, respects reduced-motion preferences, and defers specialized cards to Date Simulator. Missing UI panels permission does not prevent tracking.
 - The widget matches Image Browser's **48 × 48** footprint and **32 × 32** artwork. A purple/indigo/cyan book with a gold bookmark stays colorful in every state; its small indicator is amber for setup, cyan while processing, green when ready and rose with an exclamation mark for attention. Keyboard focus remains visible and reduced-motion settings disable the indicator pulse and hover transition.
 

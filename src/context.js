@@ -1,4 +1,4 @@
-import { compactPromptState, trackerStateForLlm } from "./schemas.js";
+import { STATE_COLLECTIONS, compactPromptState, trackerStateForLlm } from "./schemas.js";
 import { createAliasRegistry, encodeModelState } from "./aliases.js";
 import { renderContinuityContext, hasPromptValue } from "./render.js";
 
@@ -46,7 +46,7 @@ export function selectRelevantState(state, text = "", { focusCharacterId, retrie
   const positionedPlaces = new Set(characters.flatMap(char => placesAtLocation(state.places, char.visible.position)));
   const places = state.places.filter(place => currentPlaces.includes(place) || positionedPlaces.has(place) || phraseMentioned(text, place.name) || phraseMentioned(text, place.id) || retrieved.places.has(place.id));
   const objectives = state.objectives.filter(objective => ids.has(objective.ownerId) && (objective.status === "active" || phraseMentioned(text, objective.id) || retrieved.objectives.has(objective.id)));
-  return { schemaVersion: state.schemaVersion, world: state.world, characters, relationships, places, objectives };
+  return { schemaVersion: state.schemaVersion, world: state.world, characters, relationships, places, objectives, deadlines: state.deadlines ?? [] };
 }
 
 // Whole values are admitted or omitted; neither profiles nor current state are truncated.
@@ -57,7 +57,7 @@ export function buildRoleplayContext(state, text = "", options = {}) {
   const limit = Math.max(1200, Math.min(64000, options.maxChars ?? ROLEPLAY_CONTEXT_CHARS));
   const projection = { omittedCharacters: state.characters.length - selected.characters.length,
     omittedPlaces: state.places.length - selected.places.length, omittedFields: false };
-  const result = { schemaVersion: state.schemaVersion, world: {}, characters: [], relationships: [], places: [], objectives: [], projection };
+  const result = { schemaVersion: state.schemaVersion, world: {}, characters: [], relationships: [], places: [], objectives: [], deadlines: [], projection };
   const visualOnly = options.visualOnly === true;
   // Reserve the longest omission notice so a later omission cannot exceed the cap.
   const fits = () => renderContinuityContext({ ...result, projection: {
@@ -74,7 +74,13 @@ export function buildRoleplayContext(state, text = "", options = {}) {
     result.characters.push(record);
     if (!fits()) { result.characters.pop(); projection.omittedCharacters++; }
   }
-  for (const key of ["date", "time", "location", "sceneStatus", "immediateContext", "proximityAndContact", "weather"]) add(result.world, key, compact.world[key]);
+  for (const key of ["date", "time"]) add(result.world, key, compact.world[key]);
+  if (!visualOnly) for (const deadline of compact.deadlines ?? []) {
+    if (deadline.status !== "active") continue;
+    result.deadlines.push(deadline);
+    if (!fits()) { result.deadlines.pop(); projection.omittedFields = true; }
+  }
+  for (const key of ["location", "sceneStatus", "immediateContext", "proximityAndContact", "weather"]) add(result.world, key, compact.world[key]);
   // Fill each priority across the selected cast before spending space on history.
   const characterFields = (section, fields) => {
     for (const record of result.characters) {
@@ -192,5 +198,5 @@ export function buildRoutineTrackerContext(input) {
   return { state: trackerStateForLlm(selected), references,
     identities: { characters: input.previousState.characters.map(char => ({ id: char.id, name: char.name, role: char.role, controller: char.controller })),
       places: input.previousState.places.map(place => ({ id: place.id, name: place.name })) },
-    allowedUpdateIds: Object.fromEntries(["characters", "relationships", "places", "objectives"].map(key => [key, new Set(selected[key].map(entry => entry.id))])) };
+    allowedUpdateIds: Object.fromEntries(STATE_COLLECTIONS.map(key => [key, new Set(selected[key].map(entry => entry.id))])) };
 }

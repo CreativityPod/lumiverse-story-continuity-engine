@@ -93,3 +93,91 @@ export function normalizeStoryClockValue(field, value) {
   }
   return value;
 }
+
+// UTC is only an arithmetic representation for the fictional local calendar.
+// Never use the machine's current time, timezone or daylight saving rules.
+export function storyClockInstant(world) {
+  if (typeof world?.date !== "string" || typeof world.time !== "string") return null;
+  const { value: date, description: dateDescription } = clockParts(normalizeStoryClockValue("date", world.date));
+  const { value: time, description: timeDescription } = clockParts(normalizeStoryClockValue("time", world.time));
+  if (/\b(?:approx\.?|approximate(?:ly)?|around|roughly|estimated)\b/i.test(`${dateDescription} ${timeDescription}`)) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}(?::\d{2})?$/.test(time)) return null;
+  return { millis: Date.parse(`${date}T${time}Z`), seconds: time.length === 8 };
+}
+
+function deadlineInstant(value) {
+  if (typeof value !== "string") return null;
+  const match = value.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2})?)$/);
+  if (!match) return null;
+  try { return storyClockInstant({ date: match[1], time: match[2] }); }
+  catch { return null; }
+}
+
+export const isStoryDeadline = value => typeof value === "string" && (value === "Unknown" || deadlineInstant(value) !== null);
+
+function storyDuration(value) {
+  if (typeof value !== "string" || !/^\d+[wdhms](?: +\d+[wdhms])*$/.test(value.trim())) return null;
+  const units = { w: 604800, d: 86400, h: 3600, m: 60, s: 1 };
+  let seconds = 0;
+  for (const [, amount, unit] of value.matchAll(/(\d+)([wdhms])/g)) seconds += Number(amount) * units[unit];
+  if (!Number.isSafeInteger(seconds)) return null;
+  return { seconds, precise: /s(?: |$)/.test(value.trim()) };
+}
+
+function addStoryDuration(instant, duration) {
+  const date = new Date(instant.millis + duration.seconds * 1000);
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() > 9999) return null;
+  return date.toISOString().slice(0, instant.seconds || duration.precise ? 19 : 16);
+}
+
+export function advanceStoryClock(previous, elapsed) {
+  if (elapsed === "Unknown") return null;
+  const duration = storyDuration(elapsed);
+  if (!duration) throw Object.assign(new Error("Use an explicitly elapsed duration such as 20m or 1h 15m"), { field: "elapsed", code: "invalid_elapsed" });
+  let start;
+  try { start = storyClockInstant(previous); } catch { return null; }
+  if (!start || !duration.seconds) return null;
+  const result = addStoryDuration(start, duration);
+  if (!result) throw Object.assign(new Error("Elapsed time is outside the supported fictional calendar"), { field: "elapsed", code: "invalid_elapsed" });
+  const [date, time] = result.split("T");
+  const oldDate = clockParts(previous.date);
+  return { date: date === normalizeStoryClockValue("date", oldDate.value) ? previous.date : withClockDescription(date, oldDate.description), time };
+}
+
+export function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt) {
+  if (isStoryDeadline(value)) return value;
+  const match = value.match(/^(.+?)\+(\d+[wdhms](?: +\d+[wdhms])*)$/);
+  const invalid = () => Object.assign(new Error("Use a valid local date/time (YYYY-MM-DDTHH:mm or YYYY-MM-DDTHH:mm:ss), an anchor plus duration (such as start+30m), or Unknown"), { field: "dueAt", code: "invalid_deadline" });
+  if (!match) throw invalid();
+  const [, anchor, amount] = match, duration = storyDuration(amount);
+  if (!duration) throw invalid();
+  let instant;
+  if (["start", "end"].includes(anchor)) {
+    try { instant = storyClockInstant(anchor === "start" ? startWorld : endWorld); } catch { /* The saved clock has no usable exact anchor. */ }
+    if (!instant) return "Unknown";
+  } else instant = deadlineInstant(anchor === "due" ? previousDueAt : anchor);
+  const dueAt = instant && addStoryDuration(instant, duration);
+  if (!dueAt) throw invalid();
+  return dueAt;
+}
+
+export function deadlineRemainingSeconds(dueAt, world) {
+  const due = deadlineInstant(dueAt);
+  if (!due) return null;
+  try {
+    const current = storyClockInstant(world);
+    return current ? Math.max(0, (due.millis - current.millis) / 1000) : null;
+  } catch { return null; }
+}
+
+export function formatDeadlineRemaining(seconds) {
+  if (!Number.isFinite(seconds)) return "";
+  if (seconds === 0) return "Expired";
+  const parts = [];
+  for (const [unit, size] of [["day", 86400], ["hour", 3600], ["minute", 60], ["second", 1]]) {
+    const count = Math.floor(seconds / size);
+    if (count) parts.push(`${count} ${unit}${count === 1 ? "" : "s"}`);
+    seconds %= size;
+  }
+  return `${parts.join(" ")} remaining`;
+}

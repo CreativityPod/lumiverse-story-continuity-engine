@@ -70,6 +70,67 @@ test("tracker defaults reach generation and catch-up shares the 300-second recon
   assert.equal((await h.engine.loadStore("chat")).lastTrackedMessageId, "a2");
 });
 
+test("named deadlines persist across turns and replay with a countdown driven by the fictional clock", async () => {
+  const h = harness(), baseline = fixtureState();
+  Object.assign(baseline.world, { date: "2031-12-31", time: "23:50" });
+  const patch = fields => ({ action: "update", changes: Object.entries(fields).map(([field, value]) => ({ field, value })) });
+  const deadline = (id, fields) => ({ id, ...patch(fields) });
+  const turn = (world, deadlines = []) => ({ schemaVersion: 3, world: patch(world), characters: [], relationships: [], places: [], objectives: [], deadlines });
+  h.setResponse(async () => ({ content: JSON.stringify(modelOutput(baseline, { initialize: true })) }));
+  await h.select();
+  const responses = [
+    turn({ elapsed: "5m" }, [
+      deadline("new_d1", { name: "Deliver the notice", dueAt: "start+30m", visibility: "public" }),
+      deadline("new_d2", { name: "Silent alarm", dueAt: "end+15m" }),
+    ]),
+    turn({ elapsed: "15m" }, [deadline("d1", { dueAt: "end+30m" })]),
+    turn({ elapsed: "10m" }),
+    turn({}, [deadline("d1", { scheduleChange: "reschedule", dueAt: "due+15m" })]),
+  ];
+  h.setResponse(async () => ({ content: JSON.stringify(responses.shift()) }));
+  h.addTurn("A thirty-minute deadline begins. Five minutes pass. A silent alarm starts a fifteen-minute timer.", "a1");
+  await h.engine.schedule("chat", {}, "owner");
+  const first = (await h.engine.loadStore("chat")).current;
+  assert.equal(first.world.time, "23:55");
+  assert.equal(first.deadlines[0].dueAt, "2032-01-01T00:20");
+  assert.equal(first.deadlines[1].dueAt, "2032-01-01T00:10");
+  assert.equal(first.deadlines[0].sourceMessageId, "a1");
+
+  h.addTurn("Fifteen minutes pass. Ada reminds us that we were given thirty minutes.", "a2");
+  await h.engine.schedule("chat", {}, "owner");
+  const restarted = createStoryEngine(h.api);
+  const status = await restarted.status("chat", "owner", true);
+  assert.equal(status.snapshot.world.date, "2032-01-01");
+  assert.equal(status.snapshot.world.time, "00:10");
+  assert.equal(status.snapshot.deadlines.length, 1);
+  assert.equal(status.snapshot.deadlines[0].remainingSeconds, 600);
+  assert.deepEqual(status.privateState.deadlines, first.deadlines);
+  const injected = await restarted.intercept([{ role: "user", content: "We cut to a different location." }], { chatId: "chat", userId: "owner" });
+  assert.match(injected.messages[0].content, /Deliver the notice \| due 2032-01-01 00:20 \| 10 minutes remaining/);
+  assert.match(injected.messages[0].content, /Silent alarm \| due 2032-01-01 00:10 \| Expired \| private/);
+
+  h.addTurn("Another ten minutes pass.", "a3");
+  await restarted.schedule("chat", {}, "owner");
+  assert.equal((await restarted.status("chat", "owner")).snapshot.deadlines[0].remainingSeconds, 0);
+  h.messages.set("chat", h.messages.get("chat").filter(message => !["a3", "u-a3"].includes(message.id)));
+  await restarted.schedule("chat", {}, "owner");
+  assert.equal((await restarted.status("chat", "owner")).snapshot.deadlines[0].remainingSeconds, 600);
+
+  h.addTurn("They explicitly add fifteen minutes to the delivery deadline.", "extension");
+  await restarted.schedule("chat", {}, "owner");
+  const revised = (await restarted.loadStore("chat")).current.deadlines[0];
+  assert.equal(revised.id, first.deadlines[0].id);
+  assert.equal(revised.dueAt, "2032-01-01T00:35");
+  assert.equal(revised.sourceMessageId, "extension");
+  responses.push(turn({}, [deadline("d1", { scheduleChange: "reschedule", dueAt: "due+15m" })]));
+  await restarted.handleFrontend({ type: "story_reprocess", chatId: "chat", requestId: "redo-extension" }, "owner");
+  const result = h.sent.findLast(({ payload }) => payload.type === "story_action_result")?.payload;
+  assert.equal(result.requestId, "redo-extension");
+  assert.equal(result.ok, true);
+  assert.deepEqual((await restarted.loadStore("chat")).current.deadlines[0], revised);
+  assert.equal(responses.length, 0);
+});
+
 test("failed response evidence stays private, persists across restart, and exposes pending/last tracked turns", async () => {
   const h = harness(); await h.select(); const previous = (await h.engine.loadStore("chat")).current;
   h.addTurn("Ada nods."); h.setResponse(async () => ({ content: "PRIVATE_RESPONSE_EXCERPT", finish_reason: "length", usage: { completion_tokens: 30 } }));

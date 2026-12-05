@@ -1,4 +1,4 @@
-import { formatStoryClockValue } from "./clock.js";
+import { formatDeadlineRemaining, formatStoryClockValue } from "./clock.js";
 
 const STORY_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4z"/><path d="M20 4h-4a3 3 0 0 0-3 3v14a4 4 0 0 1 4-3h3z"/><path d="M7 8h3M7 12h3M16 8h1M16 12h1"/></svg>';
 const STORY_WIDGET_ICON = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 64 64" fill="none" aria-hidden="true" focusable="false">
@@ -21,6 +21,7 @@ const SETUP_STAGE_TEXT = { setup: "Preparing setup", reading: "Reading character
 
 export function setup(ctx) {
   const cleanups = [], mounts = [];
+  const pendingActions = new Map();
   let activeChatId, latestStatus = null, showPrivate = false, disposed = false, dirty = false, widget = null, widgetButton = null;
   let connectionOptions = [{ value: "", label: "Active default connection" }], pendingSetup = null, downloadText = null, cleanupToken = null;
   let retrievalConnectionOptions = [{ value: "", label: "Default Decision connection" }];
@@ -38,7 +39,7 @@ export function setup(ctx) {
     .sce-hint{font-size:.73rem;line-height:1.5;color:var(--lumiverse-text-muted);overflow-wrap:anywhere}
     .sce-field{display:grid;gap:6px}.sce-field>label{font-size:.78rem;font-weight:500}.sce-actions{display:flex;gap:8px;flex-wrap:wrap}
     .sce-button{border:1px solid var(--lumiverse-border);border-radius:8px;background:var(--lumiverse-bg-elevated,var(--lumiverse-bg));color:var(--lumiverse-text);padding:8px 10px;cursor:pointer;font:inherit;font-size:.76rem}
-    .sce-button:hover{border-color:var(--lumiverse-primary)}.sce-button:disabled{opacity:.45;cursor:default}.sce-primary{background:var(--lumiverse-primary);color:var(--lumiverse-text-on-primary,#fff)}
+    .sce-button:hover:not(:disabled){border-color:var(--lumiverse-primary)}.sce-button:disabled{opacity:.45;cursor:default}.sce-button[aria-busy="true"]{cursor:wait}.sce-primary{background:var(--lumiverse-primary);color:var(--lumiverse-text-on-primary,#fff)}
     .sce-control{box-sizing:border-box;width:100%;background:var(--lumiverse-bg);border:1px solid var(--lumiverse-border);border-radius:7px;color:var(--lumiverse-text);padding:8px;font:inherit}
     .sce-details>summary{cursor:pointer;font-weight:500;font-size:.8rem}.sce-details-body{display:grid;gap:12px;padding-top:12px}
     .sce-check{display:flex;align-items:center;gap:8px}.sce-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px}.sce-record{border:1px solid var(--lumiverse-border);border-radius:9px;padding:12px;display:grid;gap:7px}
@@ -190,15 +191,38 @@ export function setup(ctx) {
     privateText.textContent = showPrivate ? "Loading private state…" : "Private state is hidden."; requestStatus();
   }); privateBody.append(privateText, diagnosticDetails);
   const button = (root, text, action, primary = false) => { const btn = element("button", `sce-button${primary ? " sce-primary" : ""}`, text); btn.type = "button"; btn.addEventListener("click", action); root.append(btn); return btn; };
-  button(actions, "Save Settings", () => { dirty = false; send({ type: "story_save_config", config: { enabled: enabled.get(), showStatusWidget: widgetPreference.get(), connectionId: connection.get(), outputMode: output.get(), maxTokens: tokens.get(), timeoutMs: Number(timeout.get()) * 1000,
-    retrievalMode: retrievalMode.get(), retrievalConnectionId: retrievalConnection.get() } }); }, true);
-  button(actions, "Refresh Connections", () => { send({ type: "story_get_connections" }); send({ type: "story_get_retrieval_connections" }); });
-  const reprocess = button(actions, "Reprocess Latest Turn", () => { feedback.textContent = "Reprocessing latest turn…"; send({ type: "story_reprocess", includePrivate: showPrivate }); });
-  const retryPartial = button(actions, "Retry Incomplete Tracking", () => { feedback.textContent = "Retrying incomplete tracking; later turns may be replayed…"; send({ type: "story_retry_partial", includePrivate: showPrivate }); });
+  const actionReply = { story_save_config: "story_config_saved", story_get_connections: "story_connections",
+    story_get_retrieval_connections: "story_retrieval_connections", story_scan_cleanup: "story_cleanup_scan" };
+  function actionButton(label, pendingText, buildRequests, { primary = false, chatScoped = false } = {}) {
+    const control = button(actions, label, () => {
+      if (control.disabled) return;
+      const id = requestId(), requests = buildRequests();
+      pendingActions.set(id, { control, chatId: chatScoped ? activeChatId : undefined,
+        replies: new Set(requests.map(request => actionReply[request.type] ?? "story_action_result")) });
+      feedback.textContent = pendingText; updateButtons();
+      try { for (const request of requests) send({ ...request, requestId: id }); }
+      catch (error) { pendingActions.delete(id); feedback.textContent = error.message; updateButtons(); }
+    }, primary);
+    return control;
+  }
+  const trackingAction = (label, pendingText, type) => actionButton(label, pendingText, () => [{ type, includePrivate: showPrivate }], { chatScoped: true });
+  actionButton("Save Settings", "Saving settings…", () => {
+    dirty = false;
+    return [{ type: "story_save_config", config: { enabled: enabled.get(), showStatusWidget: widgetPreference.get(), connectionId: connection.get(), outputMode: output.get(), maxTokens: tokens.get(), timeoutMs: Number(timeout.get()) * 1000,
+      retrievalMode: retrievalMode.get(), retrievalConnectionId: retrievalConnection.get() } }];
+  }, { primary: true });
+  actionButton("Refresh Connections", "Refreshing connections…", () => [{ type: "story_get_connections" }, { type: "story_get_retrieval_connections" }]);
+  const reprocess = trackingAction("Reprocess Latest Turn", "Reprocessing latest turn…", "story_reprocess");
+  const retryPartial = trackingAction("Retry Incomplete Tracking", "Retrying incomplete tracking; later turns may be replayed…", "story_retry_partial");
   retryPartial.hidden = true;
-  const refreshCards = button(actions, "Refresh Card Profiles", () => { feedback.textContent = "Refreshing profiles and reconciling selected history…"; send({ type: "story_refresh_cards", includePrivate: showPrivate }); });
-  const fillIdentity = button(actions, "Fill Missing Age / Gender", () => { feedback.textContent = "Extracting missing age and gender from saved cards…"; send({ type: "story_fill_identity", includePrivate: showPrivate }); });
-  const cleanupButton = button(actions, "Clean Unused Tracking Files", () => { send(cleanupToken ? { type: "story_cleanup_unused", token: cleanupToken } : { type: "story_scan_cleanup" }); cleanupToken = null; cleanupButton.textContent = "Clean Unused Tracking Files"; });
+  const refreshCards = trackingAction("Refresh Card Profiles", "Refreshing profiles and reconciling selected history…", "story_refresh_cards");
+  const fillIdentity = trackingAction("Fill Missing Age / Gender", "Extracting missing age and gender from saved cards…", "story_fill_identity");
+  const cleanupLabel = "Clean Unused Tracking Files";
+  const cleanupButton = actionButton(cleanupLabel, "Checking unused tracking files…", () => {
+    const request = cleanupToken ? { type: "story_cleanup_unused", token: cleanupToken } : { type: "story_scan_cleanup" };
+    cleanupToken = null; cleanupButton.textContent = cleanupLabel;
+    return [request];
+  });
   const download = button(setupSection, "Download JSON File", () => {
     if (!downloadText) return;
     const url = URL.createObjectURL(new Blob([downloadText], { type: "application/json" }));
@@ -218,14 +242,14 @@ export function setup(ctx) {
     return { root, input };
   }
   const drawerSceneOptions = sceneOptions(); setupSection.insertBefore(drawerSceneOptions.root, setupFeedback);
-  function setupRequestId() {
+  function requestId() {
     if (ctx.uuid?.v4) return ctx.uuid.v4();
     // Older hosts only need an opaque ID to match the backend reply.
     return crypto.getRandomValues(new Uint32Array(4)).join("-");
   }
   function createFromCard() {
     if (pendingSetup || !latestStatus?.canCreate || generationBusy) return;
-    pendingSetup = { id: setupRequestId(), kind: "create", chatId: activeChatId, route: routeGeneration };
+    pendingSetup = { id: requestId(), kind: "create", chatId: activeChatId, route: routeGeneration };
     startupFeedback = setupFeedback.textContent = "Generating initial profiles and story state…";
     updateButtons();
     send({ type: "story_create_setup", requestId: pendingSetup.id, includePrivate: showPrivate, fillMissingSceneDetails });
@@ -233,7 +257,7 @@ export function setup(ctx) {
   async function chooseImport() {
     if (pendingSetup || !latestStatus?.canImport || generationBusy) return;
     const route = routeGeneration, chatId = activeChatId;
-    const operation = { id: setupRequestId(), kind: "import", chatId, route };
+    const operation = { id: requestId(), kind: "import", chatId, route };
     pendingSetup = operation;
     startupFeedback = setupFeedback.textContent = "Choose a saved story setup…"; updateButtons();
     try {
@@ -261,7 +285,7 @@ export function setup(ctx) {
       picker = window.showSaveFilePicker({ suggestedName: "story-continuity-initial-setup.json", types: [{ description: "Story setup", accept: { "application/json": [".json"] } }] });
       picker.catch(() => undefined);
     }
-    pendingSetup = { id: setupRequestId(), chatId: activeChatId, route: routeGeneration, picker };
+    pendingSetup = { id: requestId(), chatId: activeChatId, route: routeGeneration, picker };
     send({ type: "story_export_setup", requestId: pendingSetup.id }); setupFeedback.textContent = "Preparing original starting state…"; updateButtons();
   });
   const beginButton = button(setupActions, "Begin Story", () => send({ type: "story_begin" }), true); beginButton.hidden = true;
@@ -277,8 +301,15 @@ export function setup(ctx) {
     beginButton.hidden = !latestStatus?.canBegin;
     beginButton.disabled = Boolean(pendingSetup) || generationBusy;
     retryPartial.hidden = !latestStatus?.partialUpdates?.length;
-    retryPartial.disabled = !activeChatId || latestStatus?.processing || generationBusy;
-    reprocess.disabled = refreshCards.disabled = fillIdentity.disabled = !activeChatId || !latestStatus?.snapshot || latestStatus.processing || generationBusy;
+    const activeActions = [...pendingActions.values()].filter(pending => pending.chatId === undefined || pending.chatId === activeChatId);
+    const busyActions = new Set(activeActions.map(pending => pending.control));
+    const chatBusy = !activeChatId || latestStatus?.processing || generationBusy || activeActions.some(pending => pending.chatId === activeChatId);
+    for (const control of actions.querySelectorAll("button")) {
+      const busy = busyActions.has(control);
+      control.disabled = busy || (control === retryPartial ? chatBusy
+        : [reprocess, refreshCards, fillIdentity].includes(control) && (chatBusy || !latestStatus?.snapshot));
+      if (busy) control.setAttribute("aria-busy", "true"); else control.removeAttribute("aria-busy");
+    }
     if (inlineSetup) {
       inlineSetup.create.textContent = createButton.textContent;
       inlineSetup.create.disabled = createButton.disabled; inlineSetup.import.disabled = importButton.disabled;
@@ -329,6 +360,9 @@ export function setup(ctx) {
       snapshotContent.append(root);
     };
     record("World and current scene", { ...snapshot.world, date: formatStoryClockValue("date", snapshot.world.date), time: formatStoryClockValue("time", snapshot.world.time) });
+    for (const { name, dueAt, timing, remainingSeconds } of snapshot.deadlines ?? []) {
+      record(name, { Deadline: dueAt === "Unknown" ? timing : dueAt?.replace("T", " "), Countdown: formatDeadlineRemaining(remainingSeconds) });
+    }
     for (const char of snapshot.characters ?? []) record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`, { age: char.age, gender: char.gender, ...char.appearance, ...char.visible });
     const names = new Map((snapshot.characters ?? []).map(char => [char.id, char.name]));
     for (const rel of snapshot.relationships ?? []) record(`${names.get(rel.fromId) ?? rel.fromId} → ${names.get(rel.toId) ?? rel.toId}`, { Relationship: rel.publicStatus });
@@ -432,6 +466,7 @@ export function setup(ctx) {
     stopProgressTimer(); drawerProgress.root.hidden = true; drawerProgress.details.open = false; drawerProgress.error.textContent = "";
     activeChatId = chatId; routeGeneration++; latestStatus = null; pendingSetup = null; downloadText = null; download.hidden = true; startupFeedback = "";
     generationBusy = false; dirty = false; lastPrivateRevision = -1; cleanupToken = null; fillMissingSceneDetails = false; sceneChoiceDirty = false;
+    cleanupButton.textContent = cleanupLabel; feedback.textContent = "";
     privateText.textContent = showPrivate ? "Loading private state…" : "Private state is hidden.";
     diagnosticText.textContent = ""; diagnosticDetails.hidden = true; diagnosticDetails.open = false; privateDiagnosticKey = ""; effectiveMode.textContent = trackingHint.textContent = "";
     statusText.textContent = chatId ? "Loading chat continuity…" : "Open a character chat to begin.";
@@ -442,6 +477,15 @@ export function setup(ctx) {
     updateButtons(); requestStatus();
   }
   cleanups.push(ctx.onBackendMessage(payload => {
+    const pending = pendingActions.get(payload?.requestId);
+    const actionFailed = payload?.type === "story_action_result" && payload.ok === false;
+    const actionReplyReceived = pending && (!payload.chatId || pending.chatId === undefined || payload.chatId === pending.chatId)
+      && (pending.replies.delete(payload.type) || actionFailed);
+    const showActionReply = !payload?.requestId || actionReplyReceived && (pending.chatId === undefined || pending.chatId === activeChatId);
+    if (actionReplyReceived && (!pending.replies.size || actionFailed)) {
+      pendingActions.delete(payload.requestId); updateButtons();
+      if (showActionReply) feedback.textContent = payload.message ?? (payload.type === "story_config_saved" ? "Settings saved." : "Connections refreshed.");
+    }
     if (payload?.type === "story_chat_deleted" && payload.chatId === activeChatId) changeChat(null);
     if (payload?.type === "story_status") renderStatus(payload);
     if (payload?.type === "story_connections") {
@@ -454,9 +498,9 @@ export function setup(ctx) {
       retrievalHint.textContent = payload.error || "Choose a Decision connection in Lumiverse, then enable Jev-assisted selection and save.";
     }
     if (payload?.type === "story_setup_result") handleSetupResult(payload);
-    if (payload?.type === "story_config_saved") { dirty = false; requestStatus(); }
-    if (payload?.type === "story_cleanup_scan") { feedback.textContent = payload.message; cleanupToken = payload.count ? payload.token : null; cleanupButton.textContent = cleanupToken ? `Delete ${payload.count} Unused Files` : "Clean Unused Tracking Files"; }
-    if (payload?.type === "story_action_result" && (!payload.chatId || payload.chatId === activeChatId)) { feedback.textContent = payload.message; requestStatus(); }
+    if (payload?.type === "story_config_saved") requestStatus();
+    if (payload?.type === "story_cleanup_scan" && showActionReply) { feedback.textContent = payload.message; cleanupToken = payload.count ? payload.token : null; cleanupButton.textContent = cleanupToken ? `Delete ${payload.count} Unused Files` : cleanupLabel; }
+    if (payload?.type === "story_action_result" && showActionReply && (!payload.chatId || payload.chatId === activeChatId)) { feedback.textContent = payload.message; requestStatus(); }
   }));
   cleanups.push(ctx.events.on("CHAT_SWITCHED", payload => changeChat(typeof payload?.chatId === "string" ? payload.chatId : null)));
   cleanups.push(ctx.events.on("CHAT_DELETED", payload => { if ((payload?.id ?? payload?.chatId) === activeChatId) changeChat(null); }));

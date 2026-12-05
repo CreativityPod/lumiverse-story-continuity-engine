@@ -123,7 +123,7 @@ export function createStoryEngine(api) {
       const record = store.current?.[issue.kind]?.find(entry => entry.id === issue.id);
       const name = id => store.current?.characters.find(char => char.id === id)?.name ?? "Character";
       return issue.kind === "relationships" && record ? `${name(record.fromId)} → ${name(record.toId)}`
-        : record?.name ?? ({ characters: "Character", relationships: "Relationship", places: "Place", objectives: "Objective" }[issue.kind]);
+        : record?.name ?? ({ characters: "Character", relationships: "Relationship", places: "Place", objectives: "Objective", deadlines: "Deadline" }[issue.kind]);
     };
     const code = !chatId ? "idle" : missing.length ? "permissions" : !config.enabled ? "disabled" : store.blocked ? "specialized" : busy ? "processing" : store.lastError || setupProgress?.status === "failed" ? "degraded" : store.awaitingSetup ? "setup" : partialUpdates.length ? "partial" : store.current ? "active" : "ready";
     const text = { idle: "Open a character chat to begin.", permissions: `Grant required permissions: ${missing.join(", ")}.`, disabled: "Story continuity tracking is disabled.",
@@ -318,6 +318,7 @@ export function createStoryEngine(api) {
           const turn = retryIndex >= 0 ? turns[retryIndex] : null;
           const corrected = await runTracker(api, { initialize: Boolean(baselineRetry), retryPartial: pending,
             sources: store.sources, previousState: baselineRetry ? store.baseline : checkpoint.state,
+            startClock: (retryIndex > 0 ? reusable.checkpoints[turns[retryIndex - 1].key]?.state : store.baseline)?.world,
             userText: contentToText(turn?.user?.content), assistantText: contentToText(turn?.assistant?.content),
             sourceMessageId: baselineRetry ? "card-baseline" : String(turn.assistant.id),
             remainingMs: Math.max(1000, deadline - Date.now()),
@@ -612,22 +613,28 @@ export function createStoryEngine(api) {
     const type = payload?.type;
     if (!type?.startsWith("story_")) return;
     if (type === "story_get_connections") {
-      try { send({ type: "story_connections", connections: has("generation") ? await api.connections.list(userId) : [], error: has("generation") ? "" : "Generation permission is required." }, userId); }
-      catch (error) { send({ type: "story_connections", connections: [], error: error.message }, userId); }
+      try { send({ type: "story_connections", requestId: payload.requestId, connections: has("generation") ? await api.connections.list(userId) : [], error: has("generation") ? "" : "Generation permission is required." }, userId); }
+      catch (error) { send({ type: "story_connections", requestId: payload.requestId, connections: [], error: error.message }, userId); }
       return;
     }
     if (type === "story_get_retrieval_connections") {
       const availability = decisionRetrievalAvailability(api);
-      try { send({ type: "story_retrieval_connections", connections: availability.available ? await api.decisions.listConnections({ userId }) : [],
+      try { send({ type: "story_retrieval_connections", requestId: payload.requestId, connections: availability.available ? await api.decisions.listConnections({ userId }) : [],
         error: availability.reason }, userId); }
-      catch { send({ type: "story_retrieval_connections", connections: [], error: "Decision connections are unavailable. Refresh after configuring a Decision connection in Lumiverse." }, userId); }
+      catch { send({ type: "story_retrieval_connections", requestId: payload.requestId, connections: [], error: "Decision connections are unavailable. Refresh after configuring a Decision connection in Lumiverse." }, userId); }
       return;
     }
     if (type === "story_save_config" || type === "story_set_widget_visibility") {
-      const config = normalizeConfig(type === "story_save_config" ? payload.config : { ...await loadConfig(), showStatusWidget: payload.showStatusWidget });
-      await api.storage.setJson("config.json", config, { indent: 2 });
+      let config;
+      try {
+        config = normalizeConfig(type === "story_save_config" ? payload.config : { ...await loadConfig(), showStatusWidget: payload.showStatusWidget });
+        await api.storage.setJson("config.json", config, { indent: 2 });
+      } catch (error) {
+        send({ type: "story_action_result", requestId: payload.requestId, ok: false, message: String(error?.message ?? error) }, userId);
+        return;
+      }
       clearRetrievalCache(api); roleplayRetrieval.clear();
-      send({ type: "story_config_saved", config }, userId);
+      send({ type: "story_config_saved", requestId: payload.requestId, config }, userId);
       const chatId = requestChat(payload, userId);
       if (chatId) await schedule(chatId, {}, userId); else await publish(null, userId);
       return;
@@ -637,7 +644,7 @@ export function createStoryEngine(api) {
         const candidates = await scanUnusedStores(userId), key = userKey(userId);
         if (type === "story_scan_cleanup") {
           const token = crypto.randomUUID(); cleanupTokens.set(key, { token, expires: Date.now() + 120000, paths: candidates });
-          send({ type: "story_cleanup_scan", count: candidates.length, token, message: candidates.length ? `Found ${candidates.length} unused tracking files. Click Delete to confirm.` : "No unused tracking files found." }, userId);
+          send({ type: "story_cleanup_scan", requestId: payload.requestId, count: candidates.length, token, message: candidates.length ? `Found ${candidates.length} unused tracking files. Click Delete to confirm.` : "No unused tracking files found." }, userId);
         } else {
           const confirmation = cleanupTokens.get(key); cleanupTokens.delete(key);
           if (!confirmation || confirmation.token !== payload.token || confirmation.expires < Date.now()) throw new Error("Cleanup confirmation expired; scan again.");
@@ -651,9 +658,9 @@ export function createStoryEngine(api) {
               if (inert || has("chats") && await api.chats.get(fresh.chatId, userId) === null) { await api.storage.delete(path); removed++; }
             });
           }
-          send({ type: "story_action_result", ok: true, message: `Deleted ${removed} unused tracking files.` }, userId);
+          send({ type: "story_action_result", requestId: payload.requestId, ok: true, message: `Deleted ${removed} unused tracking files.` }, userId);
         }
-      } catch (error) { send({ type: "story_action_result", ok: false, message: error.message }, userId); }
+      } catch (error) { send({ type: "story_action_result", requestId: payload.requestId, ok: false, message: error.message }, userId); }
       return;
     }
     const chatId = requestChat(payload, userId);
@@ -685,12 +692,12 @@ export function createStoryEngine(api) {
         send({ type: "story_setup_result", chatId, requestId: payload.requestId, ok: true, message: "Initial profiles and story state are ready." }, userId);
       } else if (type === "story_fill_identity") {
         const message = await fillMissingIdentity(chatId, userId, payload.includePrivate);
-        send({ type: "story_action_result", chatId, ok: true, message }, userId);
+        send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message }, userId);
       } else if (type === "story_reprocess" || type === "story_retry_partial" || type === "story_refresh_cards") {
         await schedule(chatId, { reprocess: type === "story_reprocess", retryPartial: type === "story_retry_partial", refreshCards: type === "story_refresh_cards", includePrivate: payload.includePrivate }, userId);
         const store = await loadStore(chatId);
         if (store.lastError || store.blocked) throw new Error(store.lastError || store.blocked);
-        send({ type: "story_action_result", chatId, ok: true, message: type === "story_retry_partial" ? "Incomplete tracking retried; later turns reconciled where needed." : type === "story_reprocess" ? "Latest turn reprocessed." : "Card profiles refreshed and selected history reconciled." }, userId);
+        send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message: type === "story_retry_partial" ? "Incomplete tracking retried; later turns reconciled where needed." : type === "story_reprocess" ? "Latest turn reprocessed." : "Card profiles refreshed and selected history reconciled." }, userId);
       } else if (type === "story_export_setup") {
         await enqueue(chatId, async () => {
           const messages = await api.chat.getMessages(chatId), store = await loadStore(chatId);

@@ -234,8 +234,44 @@ test("cleanup sends the confirmation token returned by the scan", () => {
   const h = mountHarness();
   try {
     h.status(); h.button("Clean Unused Tracking Files").click(); assert.equal(h.sent.at(-1).type, "story_scan_cleanup");
-    h.backend({ type: "story_cleanup_scan", count: 3, token: "confirm", message: "Found 3 unused files" }); h.button("Delete 3 Unused Files").click();
+    const requestId = h.sent.at(-1).requestId;
+    assert.equal(h.button("Clean Unused Tracking Files").disabled, true);
+    h.backend({ type: "story_cleanup_scan", requestId, count: 3, token: "confirm", message: "Found 3 unused files" }); h.button("Delete 3 Unused Files").click();
     assert.equal(h.sent.at(-1).token, "confirm"); assert.equal(h.sent.at(-1).type, "story_cleanup_unused");
+  } finally { h.restore(); }
+});
+
+test("Actions wait for their matching replies and prevent duplicate clicks", () => {
+  const h = mountHarness();
+  try {
+    h.status();
+    const reprocess = h.button("Reprocess Latest Turn");
+    reprocess.click(); const request = h.sent.at(-1);
+    assert.equal(reprocess.disabled, true);
+    assert.equal(reprocess.getAttribute("aria-busy"), "true");
+    assert.equal(window.getComputedStyle(reprocess).opacity, "0.45");
+    h.status({ processing: false });
+    reprocess.click();
+    assert.equal(h.sent.filter(payload => payload.type === "story_reprocess").length, 1);
+    h.backend({ type: "story_action_result", requestId: "stale", chatId: "chat", ok: true, message: "Old result" });
+    assert.equal(reprocess.disabled, true);
+    h.backend({ type: "story_action_result", requestId: request.requestId, chatId: "chat", ok: true, message: "Latest turn reprocessed." });
+    assert.equal(reprocess.disabled, false);
+    assert.equal(reprocess.hasAttribute("aria-busy"), false);
+    assert.notEqual(window.getComputedStyle(reprocess).opacity, "0.45");
+
+    reprocess.click();
+    h.backend({ type: "story_action_result", requestId: h.sent.at(-1).requestId, chatId: "chat", ok: false, message: "Tracker failed" });
+    assert.equal(reprocess.disabled, false);
+    assert.match(document.body.textContent, /Tracker failed/);
+
+    const connections = h.button("Refresh Connections");
+    connections.click();
+    const refreshId = h.sent.at(-1).requestId;
+    h.backend({ type: "story_connections", requestId: refreshId, connections: [] });
+    assert.equal(connections.disabled, true);
+    h.backend({ type: "story_retrieval_connections", requestId: refreshId, connections: [] });
+    assert.equal(connections.disabled, false);
   } finally { h.restore(); }
 });
 

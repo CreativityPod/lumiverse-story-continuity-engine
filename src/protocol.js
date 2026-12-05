@@ -1,8 +1,8 @@
-import { TRACKER_OUTPUT_JSON_SCHEMA } from "./schemas.js";
+import { STATE_COLLECTIONS, TRACKER_OUTPUT_JSON_SCHEMA } from "./schemas.js";
 import { normalizeStoryClockValue } from "./clock.js";
 
-export const TRACKER_CONTRACT_VERSION = 11;
-export const TRACKER_COLLECTIONS = ["characters", "relationships", "places", "objectives"];
+export const TRACKER_CONTRACT_VERSION = 12;
+export const TRACKER_COLLECTIONS = STATE_COLLECTIONS;
 
 export class TrackerValidationError extends Error {
   constructor(issues) {
@@ -26,6 +26,8 @@ function trackerFields(kind) {
     }
   };
   visit(recordSchema(kind));
+  if (kind === "world") fields.set("elapsed", { type: "string" });
+  if (kind === "deadlines") fields.set("scheduleChange", { type: "string", enum: ["reschedule", "resolve"] });
   return fields;
 }
 
@@ -102,7 +104,9 @@ export function expandTrackerRecord(candidate, kind, prior, identity = {}) {
         else target[key] = normalizeChoice(structuredClone(value), node.properties[key], path, target[key]);
       }
     };
-    merge(result, candidate, schema);
+    const properties = { ...schema.properties };
+    if (kind === "world" || kind === "deadlines") for (const [path, field] of trackerFields(kind)) properties[path] ??= field;
+    merge(result, candidate, { properties });
   }
   if (kind !== "world") result.id = candidate.id;
   return result;

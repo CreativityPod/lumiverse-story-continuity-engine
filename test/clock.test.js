@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeStoryClockValue, formatStoryClockValue, createInitialWorldDefaults, normalizeInitialWorldDefaults, applyInitialWorldDefaults, INITIAL_WEATHER_CHOICES } from "../src/clock.js";
+import { normalizeStoryClockValue, formatStoryClockValue, createInitialWorldDefaults, normalizeInitialWorldDefaults, applyInitialWorldDefaults,
+  advanceStoryClock, resolveStoryDeadline, deadlineRemainingSeconds, INITIAL_WEATHER_CHOICES } from "../src/clock.js";
 import { expandTrackerRecord } from "../src/protocol.js";
 import { fixtureState } from "./fixtures.js";
 
@@ -56,4 +57,17 @@ test("compact and legacy tracker clock proposals normalize while preserve and om
   assert.equal(expandTrackerRecord({ action: "preserve", changes: [] }, "world", world).time, "Midnight");
   assert.equal(expandTrackerRecord({ action: "update", changes: [{ field: "weather", value: "Clear" }] }, "world", world).time, "Midnight");
   assert.equal(expandTrackerRecord({ action: "update", changes: [{ field: "time", value: "00:00" }] }, "world", world).time, "Midnight");
+});
+
+test("deadline arithmetic retains seconds across leap day and preserves uncertainty", () => {
+  const start = { date: "2032-02-28", time: "23:59:50" };
+  const end = advanceStoryClock(start, "15s");
+  assert.deepEqual(end, { date: "2032-02-29", time: "00:00:05" });
+  const dueAt = resolveStoryDeadline("start+20s", start, end);
+  assert.equal(dueAt, "2032-02-29T00:00:10");
+  assert.equal(deadlineRemainingSeconds(dueAt, end), 5);
+  assert.equal(deadlineRemainingSeconds(dueAt, { ...end, time: "00:00:15" }), 0);
+  assert.equal(deadlineRemainingSeconds(dueAt, { ...end, time: "00:00 (approximate)" }), null);
+  assert.equal(resolveStoryDeadline("start+20m", { date: "Day 2", time: "Around noon" }, end), "Unknown");
+  assert.throws(() => resolveStoryDeadline("2031-02-29T00:00", start, end), { code: "invalid_deadline" });
 });

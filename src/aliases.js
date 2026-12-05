@@ -1,8 +1,8 @@
-import { TRACKER_SCHEMA_VERSION, TRACKER_OUTPUT_JSON_SCHEMA, validateTrackerRecord, cloneEmptyState, partialTrackerPreview } from "./schemas.js";
+import { TRACKER_SCHEMA_VERSION, TRACKER_OUTPUT_JSON_SCHEMA, MAX_STORY_DEADLINES, UNKNOWN, validateTrackerRecord, cloneEmptyState, partialTrackerPreview, withDeadlines } from "./schemas.js";
 import { TRACKER_COLLECTIONS, TrackerValidationError, expandTrackerRecord, trackerPatchRecordSchema } from "./protocol.js";
-import { applyInitialWorldDefaults } from "./clock.js";
+import { advanceStoryClock, applyInitialWorldDefaults, resolveStoryDeadline } from "./clock.js";
 
-const ALIAS_LIMITS = { characters: 24, places: 32, relationships: 48, objectives: 12 };
+const ALIAS_LIMITS = { characters: 24, places: 32, relationships: 48, objectives: 12, deadlines: MAX_STORY_DEADLINES };
 const opaqueId = value => /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(value) || value.length >= 16 && /\d/.test(value) && !/\s/.test(value);
 const aliasRegexEscape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const normalizedAliasName = value => String(value ?? "").normalize("NFKC").trim().toLowerCase();
@@ -11,7 +11,7 @@ const normalizedAliasName = value => String(value ?? "").normalize("NFKC").trim(
 export function createAliasRegistry(sources = {}, state = null, { allocateId = () => crypto.randomUUID() } = {}) {
   const forward = Object.fromEntries([...Object.keys(ALIAS_LIMITS), "lore"].map(key => [key, new Map()]));
   const reverse = new Map(), creation = new Map(), allocated = new Map(), replacements = new Map();
-  const counters = { c: 0, n: 0, u: 0, p: 0, r: 0, o: 0, l: 0 };
+  const counters = { c: 0, n: 0, u: 0, p: 0, r: 0, o: 0, d: 0, l: 0 };
   const register = (kind, id, prefix, details = {}) => {
     if (forward[kind].has(id)) return forward[kind].get(id);
     const alias = `${prefix}${++counters[prefix]}`;
@@ -29,6 +29,7 @@ export function createAliasRegistry(sources = {}, state = null, { allocateId = (
   for (const place of state?.places ?? []) register("places", place.id, "p", { name: place.name, prior: place });
   for (const relationship of state?.relationships ?? []) register("relationships", relationship.id, "r", { prior: relationship });
   for (const objective of state?.objectives ?? []) register("objectives", objective.id, "o", { prior: objective });
+  for (const deadline of state?.deadlines ?? []) register("deadlines", deadline.id, "d", { name: deadline.name, prior: deadline });
   for (const lore of sources.lore ?? []) {
     const alias = register("lore", `lore:${lore.id}`, "l");
     if (opaqueId(lore.id)) replacements.set(lore.id, alias);
@@ -38,7 +39,7 @@ export function createAliasRegistry(sources = {}, state = null, { allocateId = (
   };
   offerCreation("characters", "n", { role: "npc", controller: "model" });
   if (!previousCharacters.some(char => char.controller === "user") && !forward.characters.has("user") && forward.characters.size < 24) offerCreation("characters", "u", { role: "user", controller: "user" }, 1);
-  offerCreation("places", "p"); offerCreation("relationships", "r"); offerCreation("objectives", "o");
+  offerCreation("places", "p"); offerCreation("relationships", "r"); offerCreation("objectives", "o"); offerCreation("deadlines", "d");
   const sortedReplacements = [...replacements].sort((a, b) => b[0].length - a[0].length);
   const rewriteText = text => {
     let result = String(text ?? "");
@@ -53,7 +54,7 @@ export function createAliasRegistry(sources = {}, state = null, { allocateId = (
   const allocate = alias => {
     if (allocated.has(alias)) return allocated.get(alias);
     const entry = creation.get(alias);
-    const prefix = { characters: entry?.role === "user" ? "user" : "npc", places: "place", relationships: "rel", objectives: "objective" }[entry?.kind];
+    const prefix = { characters: entry?.role === "user" ? "user" : "npc", places: "place", relationships: "rel", objectives: "objective", deadlines: "deadline" }[entry?.kind];
     if (!prefix) throw new Error("Unknown creation alias");
     let id = prefix === "user" ? "user" : `${prefix}:${allocateId()}`;
     let attempts = 0;
@@ -131,11 +132,13 @@ export function aliasOutputSchema(registry, { allowedUpdateIds, patches = false 
   return schema;
 }
 
-export function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline", requireInitialScene = false, initialWorldDefaults = null } = {}) {
+export function decodeModelOutput(output, registry, { sourceMessageId = "card-baseline", requireInitialScene = false, initialWorldDefaults = null,
+  startClock = registry.previousState?.world, trackElapsed = Boolean(startClock) && !requireInitialScene, unavailableEndClock = false } = {}) {
   if (!output || typeof output !== "object" || Array.isArray(output)) throw new Error("Tracker must return a JSON object");
   if (output.schemaVersion !== TRACKER_SCHEMA_VERSION) throw new Error(`Tracker object must have schemaVersion ${TRACKER_SCHEMA_VERSION}`);
   if (Object.keys(output).some(key => !["schemaVersion", "world", ...TRACKER_COLLECTIONS].includes(key))) throw new Error("Tracker object has unexpected root fields");
-  const decoded = structuredClone(output), declaredNew = new Set(), resolved = new Map(), issues = [];
+  const decoded = structuredClone(withDeadlines(output)), declaredNew = new Set(), resolved = new Map(), issues = [];
+  const deadlineNames = new Map((registry.previousState?.deadlines ?? []).map(entry => [normalizedAliasName(entry.name), entry.id]));
   const issue = (kind, index, alias, path, error, code = "invalid_record") => issues.push({ kind, index, recordId: alias, path: error.path ?? (error.field ? `${path}.${error.field}` : path),
     code: error.code ?? code, message: String(error.message ?? error).slice(0, 1000) });
   const modelPrior = (kind, record) => {
@@ -146,6 +149,12 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
     if (!decoded.world || typeof decoded.world !== "object" || Array.isArray(decoded.world)) throw new Error("world must be an object");
     const { sourceMessageId: ignored, ...priorWorld } = registry.previousState?.world ?? cloneEmptyState().world;
     decoded.world = expandTrackerRecord(decoded.world, "world", priorWorld);
+    const { elapsed, ...world } = decoded.world;
+    decoded.world = world;
+    if (elapsed !== undefined && trackElapsed) {
+      const advanced = advanceStoryClock(startClock, elapsed);
+      if (advanced) Object.assign(decoded.world, advanced);
+    }
     if (requireInitialScene && initialWorldDefaults) decoded.world = applyInitialWorldDefaults(decoded.world, initialWorldDefaults);
     decoded.world = validateTrackerRecord(decoded.world, "world", "world");
   } catch (error) { issue("world", 0, "world", "world", error); }
@@ -172,10 +181,48 @@ export function decodeModelOutput(output, registry, { sourceMessageId = "card-ba
         }
         if (record.kind !== kind) throw new Error(`${kind}.id belongs to a different entity type`);
         if (kind === "characters" && entry.action === "preserve" && ["role", "controller"].some(key => entry[key] !== undefined && entry[key] !== record[key])) throw new Error("Character alias role/controller does not match its backend identity");
-        entry = expandTrackerRecord({ ...entry, id: alias }, kind, modelPrior(kind, record), {
-          ...(kind === "characters" ? { name: record.name ?? "Unknown", role: record.role, controller: record.controller } : {}), id: alias,
+        const proposal = { ...entry, id: alias };
+        entry = expandTrackerRecord(proposal, kind, modelPrior(kind, record), {
+          ...(kind === "characters" ? { name: record.name ?? UNKNOWN, role: record.role, controller: record.controller } : {}),
+          ...(kind === "deadlines" ? { status: "active", visibility: "private" } : {}), id: alias,
         });
+        if (kind === "deadlines" && entry.action === "update") {
+          const { scheduleChange, ...deadline } = entry;
+          const proposalFields = new Set(Array.isArray(proposal.changes)
+            ? proposal.changes.map(change => change.field) : Object.keys(proposal));
+          entry = deadline;
+          const prior = record.prior;
+          if (scheduleChange !== undefined && !["reschedule", "resolve"].includes(scheduleChange)) {
+            throw Object.assign(new Error("Use reschedule for an explicit schedule change or resolve to date an unresolved original deadline"), { field: "scheduleChange" });
+          }
+          const canSchedule = !prior || scheduleChange === "reschedule" || scheduleChange === "resolve" && prior.dueAt === UNKNOWN;
+          if (!canSchedule) {
+            entry.dueAt = prior.dueAt;
+            entry.timing = prior.timing;
+          } else {
+            if (scheduleChange === "reschedule" && proposalFields.has("timing") && !proposalFields.has("dueAt")) entry.dueAt = UNKNOWN;
+            if (typeof entry.dueAt !== "string") throw Object.assign(new Error("dueAt must be text"), { field: "dueAt" });
+            const dueProposal = entry.dueAt.trim();
+            if (dueProposal.startsWith("end+") && (unavailableEndClock || issues.some(issue => issue.kind === "world"))) {
+              throw Object.assign(new Error("Resolve the end-of-turn clock before dating this deadline"), { field: "dueAt", code: "dependent_clock" });
+            }
+            entry.dueAt = resolveStoryDeadline(dueProposal, startClock ?? decoded.world, decoded.world, prior?.dueAt);
+            if (entry.dueAt !== UNKNOWN && entry.dueAt !== prior?.dueAt && !proposalFields.has("timing")) entry.timing = UNKNOWN;
+            if (entry.dueAt === UNKNOWN && entry.timing === UNKNOWN && dueProposal !== UNKNOWN) {
+              entry.timing = `${dueProposal.split("+").at(-1)} from when the timer started`;
+            }
+            if (entry.dueAt === UNKNOWN && entry.timing === UNKNOWN) throw Object.assign(new Error("Supply a dueAt or preserve the unresolved timing in words"), { field: "dueAt" });
+          }
+          if (prior && prior.status !== "active") entry.status = prior.status;
+        }
         entry = validateTrackerRecord(entry, kind, path);
+        if (kind === "deadlines") {
+          const name = normalizedAliasName(entry.name), existing = deadlineNames.get(name);
+          if (name === "unknown" || existing && existing !== record.id) {
+            throw Object.assign(new Error("Supply a distinct deadline name or reuse the alias for the existing deadline"), { field: "name", code: "deadline_identity" });
+          }
+          deadlineNames.set(name, record.id);
+        }
         if (kind === "characters" && !record.prior && entry.name.toLowerCase() === "unknown") throw new Error("A new character declaration requires an established name or the neutral user label User");
         if (kind === "characters" && (entry.role !== record.role || entry.controller !== record.controller)) throw new Error("Character alias role/controller does not match its backend identity");
         if (kind === "characters" && registry.reverse.has(alias) && entry.action === "update" && normalizedAliasName(entry.name) !== normalizedAliasName(record.name)) {

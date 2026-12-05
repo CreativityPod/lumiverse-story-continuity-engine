@@ -1,4 +1,4 @@
-import { formatStoryClockValue } from "./clock.js";
+import { deadlineRemainingSeconds, formatDeadlineRemaining, formatStoryClockValue } from "./clock.js";
 
 // Prompt-only presentation. Canonical state and the tracker protocol stay JSON.
 export const IDENTITY_LABELS = { age: "AGE", gender: "GENDER" };
@@ -16,6 +16,14 @@ export function renderContinuityContext(context, { visualOnly = false } = {}) {
   const lines = ["CURRENT SCENE"];
   const when = ["date", "time"].filter(key => hasPromptValue(world[key])).map(key => promptValue(formatStoryClockValue(key, world[key]))).join("; ");
   if (when) lines.push(`WHEN: ${when}`);
+  if (!visualOnly && context.deadlines?.length) {
+    lines.push("STORY DEADLINES");
+    for (const deadline of context.deadlines) {
+      const due = deadline.dueAt ? `due ${deadline.dueAt.replace("T", " ")}` : promptValue(deadline.timing);
+      const remaining = formatDeadlineRemaining(deadlineRemainingSeconds(deadline.dueAt, world));
+      lines.push([promptValue(deadline.name), due, remaining, deadline.visibility === "private" ? "private" : ""].filter(Boolean).join(" | "));
+    }
+  }
   for (const [key, label] of Object.entries({ sceneStatus: "LIFECYCLE", weather: "WEATHER", location: "LOCATION", immediateContext: "CONTEXT", proximityAndContact: "PROXIMITY & CONTACT" })) {
     if (hasPromptValue(world[key])) lines.push(`${label}: ${promptValue(world[key])}`);
   }

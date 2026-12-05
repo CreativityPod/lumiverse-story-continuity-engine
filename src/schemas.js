@@ -1,4 +1,8 @@
+import { deadlineRemainingSeconds, isStoryDeadline } from "./clock.js";
+
 export const TRACKER_SCHEMA_VERSION = 3;
+export const STATE_COLLECTIONS = ["characters", "relationships", "places", "objectives", "deadlines"];
+export const MAX_STORY_DEADLINES = 12;
 export const MAX_STATE_CHARS = 64000;
 export const TRACKER_TEXT_LIMITS = Object.freeze({ text: 1600, name: 160, id: 180 });
 export const UNKNOWN = "Unknown";
@@ -35,6 +39,10 @@ const objectiveProperties = {
   id: stringSchema(), ownerId: stringSchema(), objective: stringSchema(),
   status: enumSchema(["active", "completed", "abandoned"]), timing: stringSchema(), action: actionSchema(),
 };
+const deadlineProperties = {
+  id: stringSchema(), name: stringSchema(), dueAt: stringSchema(), timing: stringSchema(),
+  status: enumSchema(["active", "completed", "cancelled"]), visibility: enumSchema(["public", "private"]), action: actionSchema(),
+};
 
 // Structural, regex-free provider schema; exact limits and provenance are enforced locally.
 export const TRACKER_OUTPUT_JSON_SCHEMA = objectSchema({
@@ -43,6 +51,7 @@ export const TRACKER_OUTPUT_JSON_SCHEMA = objectSchema({
   relationships: listSchema(objectSchema(relationshipProperties), 48),
   places: listSchema(objectSchema(placeProperties), 32),
   objectives: listSchema(objectSchema(objectiveProperties), 12),
+  deadlines: listSchema(objectSchema(deadlineProperties), MAX_STORY_DEADLINES),
 });
 const canonicalSection = properties => objectSchema({ ...Object.fromEntries(Object.entries(properties).filter(([key]) => key !== "action")), sourceMessageId: stringSchema() });
 export const CANONICAL_STATE_SCHEMA = objectSchema({
@@ -51,12 +60,13 @@ export const CANONICAL_STATE_SCHEMA = objectSchema({
   relationships: listSchema(canonicalSection(relationshipProperties), 48),
   places: listSchema(canonicalSection(placeProperties), 32),
   objectives: listSchema(canonicalSection(objectiveProperties), 12),
+  deadlines: listSchema(canonicalSection(deadlineProperties), MAX_STORY_DEADLINES),
 });
 
 export function cloneEmptyState() {
   return { schemaVersion: TRACKER_SCHEMA_VERSION, world: { date: UNKNOWN, time: UNKNOWN, weather: UNKNOWN,
     location: UNKNOWN, immediateContext: UNKNOWN, proximityAndContact: UNKNOWN, sceneStatus: "active", sourceMessageId: "card-baseline" },
-    characters: [], relationships: [], places: [], objectives: [] };
+    characters: [], relationships: [], places: [], objectives: [], deadlines: [] };
 }
 
 function validateNode(value, schema, path) {
@@ -100,7 +110,7 @@ export function partialTrackerPreview(decoded, issues, previousState, sourceMess
     catch { root.world[key] = previous.world[key]; unavailableFields.push(`world.${key}`); }
     if (issues.some(issue => issue.code === "missing_initial_value" && issue.path === `world.${key}`) && !unavailableFields.includes(`world.${key}`)) unavailableFields.push(`world.${key}`);
   }
-  for (const kind of ["characters", "relationships", "places", "objectives"]) root[kind] = (Array.isArray(decoded[kind]) ? decoded[kind] : [])
+  for (const kind of STATE_COLLECTIONS) root[kind] = (Array.isArray(decoded[kind]) ? decoded[kind] : [])
     .filter((entry, index) => !issues.some(issue => issue.code !== "missing_initial_value" && issue.kind === kind && (issue.index === index || issue.index === -1)));
   const characters = new Set([...previous.characters, ...root.characters].map(entry => entry.id));
   root.relationships = root.relationships.filter(entry => characters.has(entry.fromId) && characters.has(entry.toId) && entry.fromId !== entry.toId);
@@ -112,7 +122,7 @@ export function partialTrackerPreview(decoded, issues, previousState, sourceMess
 }
 
 function checkReferences(state, allowedSources) {
-  for (const key of ["characters", "relationships", "places", "objectives"]) {
+  for (const key of STATE_COLLECTIONS) {
     const ids = new Set();
     for (const entry of state[key]) {
       if (!/^[a-zA-Z0-9_.:-]{1,180}$/.test(entry.id) || ids.has(entry.id)) throw new Error(`${key} has an invalid or duplicate id`);
@@ -126,16 +136,31 @@ function checkReferences(state, allowedSources) {
     if ((char.role === "user") !== (char.controller === "user")) throw new Error("User characters require the user role and controller");
     if (char.controller === "user" && Object.values(char.internal).some(value => value !== UNKNOWN)) throw new Error("User internal state must remain Unknown");
   }
-  if (allowedSources) for (const section of [state.world, ...state.characters, ...state.relationships, ...state.places, ...state.objectives]) {
+  for (const deadline of state.deadlines) {
+    if (deadline.name.toLowerCase() === "unknown" || !isStoryDeadline(deadline.dueAt)
+      || deadline.dueAt === UNKNOWN && deadline.timing === UNKNOWN) throw new Error("Deadline requires a name and a valid fictional dueAt or unresolved timing");
+  }
+  if (allowedSources) for (const section of stateSections(state)) {
     if (!allowedSources.has(section.sourceMessageId)) throw new Error("State provenance does not belong to this branch");
   }
   if (JSON.stringify(state).length > MAX_STATE_CHARS) throw new Error("State exceeds the serialized size limit");
 }
 
 export function validateState(value, { allowedSourceMessageIds } = {}) {
-  const state = validateNode(value, CANONICAL_STATE_SCHEMA, "state");
+  const state = validateNode(withDeadlines(value), CANONICAL_STATE_SCHEMA, "state");
   checkReferences(state, allowedSourceMessageIds ? new Set(allowedSourceMessageIds) : null);
   return state;
+}
+
+// State schema 3 setups and checkpoints written before deadline tracking can
+// still be loaded and retain their original facts and provenance.
+export function withDeadlines(value) {
+  return value && typeof value === "object" && !Array.isArray(value) && !Object.hasOwn(value, "deadlines")
+    ? { ...value, deadlines: [] } : value;
+}
+
+function stateSections(state) {
+  return [state.world, ...STATE_COLLECTIONS.flatMap(kind => state[kind] ?? [])];
 }
 
 export class TrackerScopeError extends Error {
@@ -149,11 +174,11 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
   // Preserved payload fields have no authority. Restore from saved state before
   // validating fields that the model may have unnecessarily copied or invented.
   previousState = previousState ? validateState(previousState) : null;
-  const restored = structuredClone(value);
+  const restored = structuredClone(withDeadlines(value));
   if (previousState && restored && typeof restored === "object") {
     if (restored.world?.action === "preserve") restored.world = { ...previousState.world, action: "preserve" };
     if (restored.world) delete restored.world.sourceMessageId;
-    for (const kind of ["characters", "relationships", "places", "objectives"]) if (Array.isArray(restored[kind])) restored[kind] = restored[kind].map(candidate => {
+    for (const kind of STATE_COLLECTIONS) if (Array.isArray(restored[kind])) restored[kind] = restored[kind].map(candidate => {
       const prior = previousState[kind].find(entry => entry.id === candidate?.id);
       if (candidate?.action !== "preserve" || !prior) return candidate;
       if (kind === "characters" && ["role", "controller"].some(key => candidate[key] !== undefined && candidate[key] !== prior[key])) throw new Error("An established character's role and controller cannot be changed");
@@ -162,17 +187,17 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
     });
   }
   const output = validateNode(restored, TRACKER_OUTPUT_JSON_SCHEMA, "output");
-  for (const key of ["characters", "relationships", "places", "objectives"]) {
+  for (const key of STATE_COLLECTIONS) {
     if (new Set(output[key].map(entry => entry.id)).size !== output[key].length) throw new Error(`${key} contains duplicate ids`);
   }
   const previous = previousState ?? cloneEmptyState();
   const unchanged = (candidate, prior) => prior && Object.keys(prior).every(key => key === "sourceMessageId" || JSON.stringify(candidate[key]) === JSON.stringify(prior[key]));
   const violations = [];
-  if (allowedUpdateIds) for (const kind of ["characters", "relationships", "places", "objectives"]) {
+  if (allowedUpdateIds) for (const kind of STATE_COLLECTIONS) {
     const saved = new Map(previous[kind].map(entry => [entry.id, entry]));
     for (const candidate of output[kind]) {
       const prior = saved.get(candidate.id);
-      if (prior && !allowedUpdateIds[kind].has(candidate.id) && candidate.action !== "preserve" && !unchanged(candidate, prior)) {
+      if (prior && !allowedUpdateIds[kind]?.has(candidate.id) && candidate.action !== "preserve" && !unchanged(candidate, prior)) {
         violations.push({ kind, id: prior.id, ...(prior.name ? { name: prior.name } : {}) });
       }
     }
@@ -188,7 +213,7 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
     return { ...data, sourceMessageId };
   };
   const state = { schemaVersion: TRACKER_SCHEMA_VERSION, world: materialize(output.world, previous.world) };
-  for (const key of ["characters", "relationships", "places", "objectives"]) {
+  for (const key of STATE_COLLECTIONS) {
     const merged = new Map(previous[key].map(entry => [entry.id, structuredClone(entry)]));
     for (const candidate of output[key]) {
       const prior = merged.get(candidate.id);
@@ -202,13 +227,13 @@ export function materializeTrackerOutput(value, previousState, sourceMessageId, 
 
 export function stateSourceIds(state) {
   if (!state) return [];
-  return [...new Set([state.world, ...state.characters, ...state.relationships, ...state.places, ...state.objectives].map(entry => entry.sourceMessageId))];
+  return [...new Set(stateSections(state).map(entry => entry.sourceMessageId))];
 }
 
 export function trackerStateForLlm(state) {
   if (!state) return null;
   const strip = section => ({ ...structuredClone(Object.fromEntries(Object.entries(section).filter(([key]) => key !== "sourceMessageId"))), action: "preserve" });
-  return { schemaVersion: TRACKER_SCHEMA_VERSION, world: strip(state.world), ...Object.fromEntries(["characters", "relationships", "places", "objectives"].map(key => [key, state[key].map(strip)])) };
+  return { schemaVersion: TRACKER_SCHEMA_VERSION, world: strip(state.world), ...Object.fromEntries(STATE_COLLECTIONS.map(key => [key, (state[key] ?? []).map(strip)])) };
 }
 
 export function publicTrackerSnapshot(state) {
@@ -216,12 +241,14 @@ export function publicTrackerSnapshot(state) {
   const { sourceMessageId, ...world } = state.world;
   return { world, characters: state.characters.map(char => ({ id: char.id, name: char.name, role: char.role, age: char.profile.age, gender: char.profile.gender, appearance: char.appearance, visible: char.visible })),
     relationships: state.relationships.map(rel => ({ fromId: rel.fromId, toId: rel.toId, publicStatus: rel.publicStatus })),
-    places: state.places.map(place => ({ id: place.id, name: place.name, description: place.description, currentState: place.currentState, connections: place.connections })) };
+    places: state.places.map(place => ({ id: place.id, name: place.name, description: place.description, currentState: place.currentState, connections: place.connections })),
+    deadlines: (state.deadlines ?? []).filter(entry => entry.status === "active" && entry.visibility === "public")
+      .map(({ id, name, dueAt, timing }) => ({ id, name, dueAt, timing, remainingSeconds: deadlineRemainingSeconds(dueAt, world) })) };
 }
 
 export function remapStateSources(state, messageMap, fallback) {
   const remapped = structuredClone(state);
-  for (const section of [remapped.world, ...remapped.characters, ...remapped.relationships, ...remapped.places, ...remapped.objectives]) {
+  for (const section of stateSections(remapped)) {
     const id = section.sourceMessageId;
     if (fallback) section.sourceMessageId = fallback;
     else if (id !== "card-baseline") {
