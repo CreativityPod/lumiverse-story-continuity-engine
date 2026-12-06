@@ -17,6 +17,9 @@ new Script(backend, { filename: manifest.entry_backend }).runInNewContext({ spin
   onFrontendMessage: handler => { backendHandler = handler; }, on() {},
 } });
 assert.equal(typeof backendHandler, "function", "Built backend must register its frontend handler");
-const frontend = await import(new URL(manifest.entry_frontend, root));
+const frontendPath = new URL(manifest.entry_frontend, root);
+const frontendSource = await readFile(frontendPath, "utf8");
+assert.doesNotMatch(frontendSource, /\bcrypto\s*(?:\?\.|\.)\s*randomUUID\b/, "Spindle frontend UUIDs must use ctx.uuid for HTTP/LAN compatibility");
+const frontend = await import(frontendPath);
 assert.equal(typeof frontend.setup, "function", "Built frontend must export setup");
 console.log("Package validation passed.");

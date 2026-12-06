@@ -536,13 +536,11 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
 }
 
 
-function createCastVoicesUI(ctx, section, { element, control, button, requestStatus }) {
+function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId }) {
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
-  let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '', requestNumber = 0;
+  let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
   let catalogRequest, connectionsRequest, playbackNotice, disposed = false, voiceLimit = 60;
   const pendingSaves = new Map(), messageRequests = new Map(), profileRows = [];
-  const sessionId = ctx.frontendSessionId || globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
-  const nextRequest = purpose => `cast-${purpose}-${sessionId}-${++requestNumber}`;
   const supported = typeof ctx.tts?.stop === 'function' && typeof ctx.connections?.list === 'function'
     && typeof ctx.messages?.getContent === 'function' && typeof ctx.messages?.getRecent === 'function' && typeof ctx.dom.getMessageId === 'function';
   const activeConnection = () => connections.find(connection => connection.id === settings.connectionId);
@@ -589,7 +587,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       const attachment = current.extra?.attachments?.find?.(entry => entry?.type === 'audio' && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
       return Promise.resolve({ id: messageId, content: current.content, swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null });
     }
-    const requestId = nextRequest('message');
+    const requestId = newRequestId();
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
     return new Promise((resolve, reject) => {
       const finish = (value, error) => {
@@ -685,7 +683,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   }
 
   function save() {
-    const requestId = nextRequest('save');
+    const requestId = newRequestId();
     pendingSaves.set(chatId, { requestId, settings });
     try { ctx.sendToBackend({ type: 'story_save_cast_voices', chatId, requestId, settings }); }
     catch (error) {
@@ -1073,7 +1071,7 @@ export function setup(ctx) {
   if (native) { badge = ctx.components.mountBadge(badgeSlot, { text: "Checking", color: "neutral", size: "pill" }); mounts.push(badge); }
   else { const text = element("span", "sce-hint", "Checking"); badgeSlot.append(text); badge = { update: props => { text.textContent = props.text; } }; }
 
-  const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus });
+  const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus, requestId });
   cleanups.push(() => castVoices.destroy());
   const snapshotSection = section("Continuity snapshot"), snapshotContent = element("div", "sce-field"), previewNotice = element("div", "sce-hint");
   previewNotice.hidden = true; snapshotSection.append(previewNotice, snapshotContent);

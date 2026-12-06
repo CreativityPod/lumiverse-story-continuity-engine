@@ -1,13 +1,11 @@
 import { castVoiceDefaults, normalizeCastVoices } from './cast-voices.js';
 import { castVoiceRequest, createCastVoicePlayback } from './cast-voice-playback.js';
 
-export function createCastVoicesUI(ctx, section, { element, control, button, requestStatus }) {
+export function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId }) {
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
-  let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '', requestNumber = 0;
+  let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
   let catalogRequest, connectionsRequest, playbackNotice, disposed = false, voiceLimit = 60;
   const pendingSaves = new Map(), messageRequests = new Map(), profileRows = [];
-  const sessionId = ctx.frontendSessionId || globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
-  const nextRequest = purpose => `cast-${purpose}-${sessionId}-${++requestNumber}`;
   const supported = typeof ctx.tts?.stop === 'function' && typeof ctx.connections?.list === 'function'
     && typeof ctx.messages?.getContent === 'function' && typeof ctx.messages?.getRecent === 'function' && typeof ctx.dom.getMessageId === 'function';
   const activeConnection = () => connections.find(connection => connection.id === settings.connectionId);
@@ -54,7 +52,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       const attachment = current.extra?.attachments?.find?.(entry => entry?.type === 'audio' && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
       return Promise.resolve({ id: messageId, content: current.content, swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null });
     }
-    const requestId = nextRequest('message');
+    const requestId = newRequestId();
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
     return new Promise((resolve, reject) => {
       const finish = (value, error) => {
@@ -150,7 +148,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   }
 
   function save() {
-    const requestId = nextRequest('save');
+    const requestId = newRequestId();
     pendingSaves.set(chatId, { requestId, settings });
     try { ctx.sendToBackend({ type: 'story_save_cast_voices', chatId, requestId, settings }); }
     catch (error) {

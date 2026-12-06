@@ -157,12 +157,14 @@ test('a voice catalog can populate and accept assignments before a connection ha
   const h = mountHarness(false, {
     connections: { list: async () => [{ id: 'cloud', name: 'Cloud', provider: 'elevenlabs', model: 'v2', voice: '' }] },
     messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+    uuid: { v4: () => 'host-cast-request-id' },
   });
   try {
     h.status({ castVoices: { enabled: true, connectionId: 'cloud' }, canUseCastVoices: true });
     for (let i = 0; i < 30 && !document.querySelector('[aria-label="Enable Voice B"]'); i++) await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/voices']);
     document.querySelector('[aria-label="Enable Voice B"]').click();
+    assert.equal(h.sent.at(-1).requestId, 'host-cast-request-id');
     assert.equal(h.sent.at(-1).settings.profiles[0].connectionId, 'cloud');
     assert.deepEqual(h.sent.at(-1).settings.profiles[0].enabled, ['custom-b']);
     assert.match(document.querySelector('[aria-label="Voice for Ada"]').closest('.sce-record').textContent, /Inherited · Voice B/);
