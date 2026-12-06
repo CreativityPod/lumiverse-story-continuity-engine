@@ -1,17 +1,18 @@
 import { normalizePartialUpdate, normalizeAcceptedUpdates, activePartialUpdates } from "./partial.js";
 import { validateState, publicTrackerSnapshot, remapStateSources } from "./schemas.js";
-import { CHAT_KEYS, RETIRED_CHAT_KEYS, IMPORT_LOADED_TEXT, isInitializationNotice, stripInitializationNotices, cardSources, fingerprint, isSpecializedCard, contentToText,
+import { CHAT_KEYS, RETIRED_CHAT_KEYS, IMPORT_LOADED_TEXT, isInitializationNotice, stripInitializationNotices, isHiddenMessage, isNarrativeMessage, speakerId, cardSources, changedSetupTexts, fingerprint, isSpecializedCard, contentToText,
   transcriptContext, listEligibleTurns, prefixFingerprint, createStore, normalizeStore, validCheckpointPrefix,
   validateSetupFile, importedSetupForMessage, exportInitialSetup, injectContinuity } from "./state.js";
 import { DEFAULT_CONFIG, normalizeConfig, runTracker, recoverSetupPreview } from "./tracker.js";
 import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
 import { buildVisualContext } from "./context.js";
-import { createInitialWorldDefaults } from "./clock.js";
+import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
 
 export function createStoryEngine(api) {
   const queues = new Map(), selected = new Map(), users = new Map(), processing = new Set(), deleted = new Set(), generating = new Set(), beginning = new Set(), cleanupTokens = new Map(), noticeIds = new Map(), roleplayRetrieval = new Map();
   const cleanedMirrors = new Set();
+  const generationTargets = new Map();
   let registered = false;
   const userKey = userId => userId || "default";
   const safeToken = chatId => `${String(chatId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 150)}-${fingerprint(String(chatId))}`;
@@ -77,7 +78,7 @@ export function createStoryEngine(api) {
         } while (true);
       }
     }
-    return { chat, cards, sources: cardSources(cards, messages, lore) };
+    return { chat, cards, sources: cardSources(cards, messages, lore, chat) };
   }
   async function mirror(store) {
     if (!has("chat_mutation") || deleted.has(store.chatId)) return;
@@ -121,9 +122,10 @@ export function createStoryEngine(api) {
     const componentLabel = issue => {
       if (issue.kind === "world") return "Scene";
       const record = store.current?.[issue.kind]?.find(entry => entry.id === issue.id);
+      if (issue.kind === "deadlines" && (record?.visibility !== "public" || record.status !== "active")) return "Deadline";
       const name = id => store.current?.characters.find(char => char.id === id)?.name ?? "Character";
       return issue.kind === "relationships" && record ? `${name(record.fromId)} → ${name(record.toId)}`
-        : record?.name ?? ({ characters: "Character", relationships: "Relationship", places: "Place", objectives: "Objective" }[issue.kind]);
+        : record?.name ?? ({ characters: "Character", relationships: "Relationship", places: "Place", objectives: "Objective", deadlines: "Deadline" }[issue.kind]);
     };
     const code = !chatId ? "idle" : missing.length ? "permissions" : !config.enabled ? "disabled" : store.blocked ? "specialized" : busy ? "processing" : store.lastError || setupProgress?.status === "failed" ? "degraded" : store.awaitingSetup ? "setup" : partialUpdates.length ? "partial" : store.current ? "active" : "ready";
     const text = { idle: "Open a character chat to begin.", permissions: `Grant required permissions: ${missing.join(", ")}.`, disabled: "Story continuity tracking is disabled.",
@@ -134,7 +136,7 @@ export function createStoryEngine(api) {
       partialUpdateCount: partialUpdates.length, partialUpdates: partialUpdates.slice(0, 32).map(update => ({ sourceMessageId: update.sourceMessageId,
         fields: [...new Set(update.issues.map(issue => issue.path))].slice(0, 24),
         components: update.issues.slice(0, 24).flatMap(issue => (issue.fields ?? ["record"]).map(field => ({ label: componentLabel(issue), field,
-          shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
+          reviewSource: issue.code === "review_source_section", shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
       revision: store?.revision ?? 0, lastRevisionAt: store?.lastRevisionAt ?? "", cardChanged: Boolean(store?.pendingCardFingerprint),
       snapshot: store && !store.blocked ? publicTrackerSnapshot(store.current) : null, canExport: Boolean(store?.initialSetup),
       setupPreview: !store?.blocked && !store?.current && store?.setupDraft ? {
@@ -154,6 +156,29 @@ export function createStoryEngine(api) {
     if (includePrivate && store && !store.blocked) {
       payload.privateState = store.current; payload.setupPreviewState = !store.current && store.setupDraft ? previewForDrawer(store.setupDraft, true) : null;
       payload.trackerDiagnostics = store.trackerDiagnostics; payload.trackerMetrics = store.trackerMetrics;
+      if (store.current) {
+        const world = store.current.world;
+        let clockTurn = store.baseline?.world.sourceMessageId, prior = store.baseline?.world;
+        let clockBasis = "Opening clock";
+        for (const [key, checkpoint] of Object.entries(store.checkpoints)) {
+          const current = checkpoint.state?.world;
+          if (!current) continue;
+          const fields = checkpoint.acceptedUpdates?.find(entry => entry.kind === "world")?.fields ?? [];
+          if (current.date !== prior?.date || current.time !== prior?.time || fields.includes("clockSource")) {
+            clockTurn = key.slice(0, key.lastIndexOf("::"));
+            clockBasis = fields.includes("clockSource") ? "Explicit scene clock" : fields.includes("elapsed") ? "Elapsed story time" : "Tracked scene clock";
+          }
+          prior = current;
+        }
+        payload.countdownDiagnostics = store.current.deadlines.filter(entry => entry.status === "active").map(entry => {
+          const { remainingSeconds, remainingIsReading } = countdownValue(entry, world);
+          const absolute = deadlineRemainingSeconds(entry.dueAt, world) !== null;
+          return { name: entry.name, lastReported: entry.remaining, readingTurn: entry.readingSourceMessageId ?? null,
+            calculatedSeconds: remainingIsReading ? null : remainingSeconds, dueAt: entry.dueAt,
+            clockEvidence: absolute ? { date: world.date, time: world.time, source: clockBasis, turn: clockTurn }
+              : { elapsedSinceReading: entry.elapsedSinceReading ?? null } };
+        });
+      }
     }
     return payload;
   }
@@ -210,6 +235,13 @@ export function createStoryEngine(api) {
     const config = await loadConfig();
     if (!config.enabled || required.some(permission => !has(permission))) return publish(chatId, userId, options.includePrivate);
     let store = await loadStore(chatId);
+    // Refresh builds an isolated candidate. Other readers keep seeing the committed store.
+    const saved = options.refreshCards && store.baseline ? structuredClone(store) : null;
+    const persist = async () => { if (!saved) await saveStore(store); };
+    const publishMirrors = async () => { if (!saved) await mirror(store); };
+    const stage = async (name, details) => {
+      if (!saved) await setupStage(store, name, userId, details);
+    };
     const captureDiagnostics = async diagnostics => {
       store.trackerDiagnostics = diagnostics;
       const metric = { first_pass: "firstPass", repaired: "repaired", partial: "partial", failed: "failed" }[diagnostics.outcome];
@@ -224,31 +256,35 @@ export function createStoryEngine(api) {
     let initializationNotice = null, trackerAttempt = null, setupRun = false;
     try {
       const messages = await api.chat.getMessages(chatId);
+      // A selected empty swipe is a host staging row, not a changed greeting or a story turn.
+      if (messages.some(message => message.role === "assistant" && message.swipe_id > 0 && !contentToText(message.content).trim()
+        && generationTargets.get(chatId)?.some(target => target.targetMessageId === message.id))) return;
       rememberNotices(chatId, messages);
       initializationNotice = messages.find(isInitializationNotice) ?? null;
       if (initializationNotice) { store.setupNoticeId = initializationNotice.id; store.setupNoticeShown = true; }
       else store.setupNoticeId = null;
-      const context = transcriptContext(messages), turns = listEligibleTurns(messages, context);
+      const context = transcriptContext(messages);
       if (!context.anchor) {
         if (store.setupProgress?.status === "running") {
           store.lastError = interruptedSetupError;
-          await setupStage(store, store.setupProgress.stage, userId, { error: store.lastError, interrupted: true });
+          await stage(store.setupProgress.stage, { error: store.lastError, interrupted: true });
         } else if (!store.baseline && store.initializationMode === "create" && store.lastError && !store.setupProgress
           && !store.lastError.startsWith("Invalid saved state was discarded")) {
-          await setupStage(store, "setup", userId, { error: store.lastError, unknownStart: true });
+          await stage("setup", { error: store.lastError, unknownStart: true });
         }
         if (store.setupProgress?.status === "failed" && !options.retrySetup) {
-          const narrative = messages.filter(message => ["assistant", "user"].includes(message.role) && !isInitializationNotice(message)
-            && !message.metadata?.story_continuity_setup && contentToText(message.content).trim());
+          const narrative = messages.filter(isNarrativeMessage);
           store.setupTargetMessageId = store.baseline ? null : (narrative.find(message => message.role === "assistant") ?? narrative[0])?.id ?? null;
-          store.importable = !messages.some(message => message.role === "user");
-          await saveStore(store); return;
+          store.importable = !messages.some(message => !isHiddenMessage(message) && message.role === "user");
+          await persist(); return;
         }
         if (options.retrySetup || !store.baseline && store.initializationMode === "create") {
-          setupRun = true; await setupStage(store, "reading", userId, { start: true, attempt: 0 });
+          setupRun = true; await stage("reading", { start: true, attempt: 0 });
         }
       }
       const { cards, sources } = await getSources(chatId, messages, userId);
+      // A successful user-scoped host lookup establishes ownership for cleanup.
+      if (userId) store.ownerId = userId;
       if (isSpecializedCard(cards, messages)) {
         store.blocked = "This Date Simulator/Storyteller chat belongs to Date Simulator Continuity Engine.";
         store.current = null; store.lastError = ""; store.setupTargetMessageId = null;
@@ -260,9 +296,9 @@ export function createStoryEngine(api) {
       const currentFingerprint = fingerprint(sources);
       const openingChanged = !context.anchor && store.sources && store.sources.selectedOpening !== sources.selectedOpening;
       if (store.epoch !== epoch || openingChanged || options.refreshCards && !context.anchor) {
-        const { revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown } = store;
+        const { ownerId, revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown } = store;
         const setupProgress = setupRun ? store.setupProgress : null;
-        store = { ...createStore(chatId), revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown };
+        store = { ...createStore(chatId), ownerId, revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown };
       }
       // A deleted import anchor must discard all imported state, including its baseline.
       if (context.anchor && (!store.baseline || store.sourceFingerprint !== context.anchor.fingerprint)) {
@@ -291,20 +327,20 @@ export function createStoryEngine(api) {
           store.checkpoints = {}; commitRevision(store);
         }
       }
-      store.importable = !context.anchor && !messages.some(message => message.role === "user");
-      store.canBegin = Boolean(context.anchor && !turns.length && !messages.some(message => message.role === "user" && /^\/story-begin\b/.test(contentToText(message.content))));
-      const narrative = messages.filter(message => ["assistant", "user"].includes(message.role) && !isInitializationNotice(message)
-        && !message.metadata?.story_continuity_setup && contentToText(message.content).trim());
+      const turns = listEligibleTurns(messages, context, store.sources);
+      store.importable = !context.anchor && !messages.some(message => !isHiddenMessage(message) && message.role === "user");
+      store.canBegin = Boolean(context.anchor && !turns.length && !messages.some(message => !isHiddenMessage(message) && message.role === "user" && /^\/story-begin\b/.test(contentToText(message.content))));
+      const narrative = messages.filter(isNarrativeMessage);
       // The opening is only a DOM target: setup controls never become chat content.
       store.setupTargetMessageId = store.baseline ? null : (narrative.find(message => message.role === "assistant") ?? narrative[0])?.id ?? null;
       if (!store.baseline && store.initializationMode !== "create") {
         store.awaitingSetup = true; store.current = null;
-        await saveStore(store); await mirror(store);
+        await persist(); await publishMirrors();
         return;
       }
       store.awaitingSetup = false;
       if (!context.anchor && !store.baseline && !setupRun) {
-        setupRun = true; await setupStage(store, "reading", userId, { start: true, attempt: 0 });
+        setupRun = true; await stage("reading", { start: true, attempt: 0 });
       }
       if (options.retryPartial) {
         const reusable = validCheckpointPrefix(store, turns);
@@ -317,8 +353,9 @@ export function createStoryEngine(api) {
           let remainingPartial = null, acceptedUpdates = [];
           const turn = retryIndex >= 0 ? turns[retryIndex] : null;
           const corrected = await runTracker(api, { initialize: Boolean(baselineRetry), retryPartial: pending,
-            sources: store.sources, previousState: baselineRetry ? store.baseline : checkpoint.state,
-            userText: contentToText(turn?.user?.content), assistantText: contentToText(turn?.assistant?.content),
+            focusCharacterId: speakerId(turn?.assistant), sources: store.sources, previousState: baselineRetry ? store.baseline : checkpoint.state,
+            startClock: (retryIndex > 0 ? reusable.checkpoints[turns[retryIndex - 1].key]?.state : store.baseline)?.world,
+            userText: turn?.userText ?? "", assistantText: contentToText(turn?.assistant?.content),
             sourceMessageId: baselineRetry ? "card-baseline" : String(turn.assistant.id),
             remainingMs: Math.max(1000, deadline - Date.now()),
             onPartial: value => { remainingPartial = value; }, onAccepted: value => { acceptedUpdates = value; }, onDiagnostic: captureDiagnostics }, config, userId);
@@ -342,33 +379,35 @@ export function createStoryEngine(api) {
       store.lastTrackedMessageId = prefix.count ? String(turns[prefix.count - 1].assistant.id) : store.baseline ? context.anchor?.id ?? "card-baseline" : "";
       store.checkpoints = prefix.checkpoints;
       store.lastError = "";
-      if (setupRun && store.baseline) await setupStage(store, "saving", userId);
-      await saveStore(store); await mirror(store); await publish(chatId, userId, options.includePrivate);
-      if (setupRun && store.baseline) await setupStage(store, "ready", userId);
+      if (setupRun && store.baseline) await stage("saving");
+      await persist(); await publishMirrors(); await publish(chatId, userId, options.includePrivate);
+      if (setupRun && store.baseline) await stage("ready");
       const remaining = () => { const ms = deadline - Date.now(); if (ms < 1000) throw new Error("Reconciliation reached its time budget; completed checkpoints are saved. Reprocess to continue."); return ms; };
       if (deleted.has(chatId)) return;
       if (!store.baseline) {
         if (store.initialWorldDefaults?.sourceFingerprint !== store.sourceFingerprint) {
-          store.initialWorldDefaults = { sourceFingerprint: store.sourceFingerprint, values: createInitialWorldDefaults() };
-          await saveStore(store);
+          store.initialWorldDefaults = { sourceFingerprint: store.sourceFingerprint, values: (!openingChanged && saved?.initialWorldDefaults?.values) || createInitialWorldDefaults() };
+          await persist();
         }
         let baselinePartial = null;
         const baseline = await runTracker(api, { initialize: true, sources: store.sources, fillMissingSceneDetails: store.fillMissingSceneDetails,
           initialWorldDefaults: store.initialWorldDefaults.values,
+          refreshOpening: saved && !openingChanged ? saved.baseline.world : null,
+          refreshSourceTexts: saved && !openingChanged ? changedSetupTexts(saved.sources, sources) : [],
           onPartial: value => { baselinePartial = value; },
           sourceMessageId: "card-baseline", remainingMs: remaining(), onDiagnostic: captureDiagnostics,
           onSetupPreview: async preview => {
             store.setupDraft = { ...preview, sourceFingerprint: store.sourceFingerprint, capturedAt: Date.now() };
-            await saveStore(store); await publish(chatId, userId, options.includePrivate);
-          }, onProgress: progress => setupStage(store, progress.stage, userId, progress) }, config, userId);
+            await persist(); await publish(chatId, userId, options.includePrivate);
+          }, onProgress: progress => stage(progress.stage, progress) }, config, userId);
         // Initialization must still refer to the same cards and selected opening.
         const freshMessages = await api.chat.getMessages(chatId);
         const fresh = await getSources(chatId, freshMessages, userId);
         if (fingerprint(fresh.sources) !== currentFingerprint || deleted.has(chatId)) throw new Error("Card or opening changed during initialization; retry on the selected state.");
-        await setupStage(store, "saving", userId);
+        await stage("saving");
         store.baseline = baseline; store.baselinePartial = baselinePartial; store.current = baseline; store.setupDraft = null; store.setupTargetMessageId = null; commitRevision(store);
-        await saveStore(store); await mirror(store);
-        await setupStage(store, "ready", userId);
+        await persist(); await publishMirrors();
+        await stage("ready");
       }
       let previousState = prefix.previousState ?? store.baseline;
       for (let index = prefix.count; index < turns.length; index++) {
@@ -378,18 +417,18 @@ export function createStoryEngine(api) {
         // After generation and repair both fail, do not repeat an unchanged request
         // on every background event. Keep the proven prefix across worker restarts.
         const signature = isOpening ? null : fingerprint({ contract: TRACKER_CONTRACT_VERSION, userId, epoch: store.epoch, sources: store.sourceFingerprint,
-          previousState, turn: turn.fingerprint, focusCharacterId: turn.assistant.character_id,
+          previousState, turn: turn.fingerprint, focusCharacterId: speakerId(turn.assistant),
           connectionId: config.connectionId, outputMode: config.outputMode, maxTokens: config.maxTokens, timeoutMs: config.timeoutMs,
           retrievalMode: config.retrievalMode, retrievalConnectionId: config.retrievalConnectionId });
         if (signature && store.rejectedTurn?.signature === signature && !options.reprocess && !options.refreshCards) {
           store.lastError = store.rejectedTurn.error + rejectionRetryHint;
-          await saveStore(store);
+          await persist();
           return;
         }
         store.rejectedTurn = null; trackerAttempt = signature;
         let partial = null, acceptedUpdates = [];
-        const state = isOpening ? previousState : await runTracker(api, { sources: store.sources, previousState, focusCharacterId: turn.assistant.character_id,
-          userText: contentToText(turn.user?.content), assistantText: contentToText(turn.assistant.content),
+        const state = isOpening ? previousState : await runTracker(api, { sources: store.sources, previousState, focusCharacterId: speakerId(turn.assistant),
+          userText: turn.userText, assistantText: contentToText(turn.assistant.content),
           sourceMessageId: String(turn.assistant.id), isOpening, pendingUpdates: activePartialUpdates(store), onPartial: value => { partial = value; },
           onAccepted: value => { acceptedUpdates = value; }, remainingMs: remaining(), onDiagnostic: captureDiagnostics }, config, userId);
         trackerAttempt = null;
@@ -397,22 +436,37 @@ export function createStoryEngine(api) {
         store.checkpoints[turn.key] = { fingerprint: turn.fingerprint, state, partial, acceptedUpdates, createdAt: new Date().toISOString() };
         store.current = state; previousState = state; store.lastTrackedMessageId = String(turn.assistant.id); commitRevision(store);
         if (!context.anchor && index === 0 && (!store.initialSetup || store.initialSetup.fingerprint !== turn.fingerprint)) store.initialSetup = { key: turn.key, fingerprint: turn.fingerprint, state: structuredClone(state) };
-        await saveStore(store); await mirror(store);
+        await persist(); await publishMirrors();
       }
       store.rejectedTurn = null;
       if (store.initialSetup?.key && !turns.some(turn => turn.key === store.initialSetup.key && turn.fingerprint === store.initialSetup.fingerprint)) store.initialSetup = null;
-      await saveStore(store);
+      if (saved) {
+        const freshMessages = await api.chat.getMessages(chatId);
+        const fresh = await getSources(chatId, freshMessages, userId);
+        if (fingerprint(fresh.sources) !== currentFingerprint || prefixFingerprint(freshMessages, freshMessages.length - 1) !== prefixFingerprint(messages, messages.length - 1)) throw new Error("The chat changed during profile refresh. Retry on the selected branch.");
+        if (activePartialUpdates(store).length) throw new Error("Refreshed profiles or replayed turns still require repair.");
+        if (deleted.has(chatId)) return;
+        await saveStore(store);
+        await mirror(store);
+      } else await persist();
     } catch (error) {
+      if (saved) {
+        saved.lastError = `Profile refresh failed. Previous setup retained. ${String(error.message ?? error)}`.slice(0, 600);
+        store = saved;
+        await saveStore(store);
+        await mirror(store);
+        return;
+      }
       store.lastError = String(error?.message ?? error).slice(0, 600);
-      if (setupRun && store.setupProgress?.status === "running") await setupStage(store, store.setupProgress.stage, userId, { error: store.lastError });
+      if (setupRun && store.setupProgress?.status === "running") await stage(store.setupProgress.stage, { error: store.lastError });
       if (trackerAttempt && error?.code === "TRACKER_STATE_REJECTED") {
         store.rejectedTurn = { signature: trackerAttempt, error: store.lastError.slice(0, 450), messageId: store.trackerDiagnostics?.sourceMessageId ?? "" };
         store.lastError = store.rejectedTurn.error + rejectionRetryHint;
       }
-      await saveStore(store);
+      await persist();
       api.log.warn(`Story continuity update failed: ${store.lastError}`);
     } finally {
-      if (initializationNotice) await removeInitializationNotices(store);
+      if (initializationNotice) await removeInitializationNotices(saved ? await loadStore(chatId) : store);
       processing.delete(chatId); await publish(chatId, userId, options.includePrivate);
     }
   }
@@ -433,7 +487,7 @@ export function createStoryEngine(api) {
     for (const [key, current] of selected) if (current === chatId) {
       selected.set(key, null); affectedUsers.add(key === "default" ? undefined : key);
     }
-    users.delete(chatId); noticeIds.delete(chatId); generating.delete(chatId); beginning.delete(chatId); roleplayRetrieval.delete(chatId);
+    users.delete(chatId); noticeIds.delete(chatId); generating.delete(chatId); generationTargets.delete(chatId); beginning.delete(chatId); roleplayRetrieval.delete(chatId);
     clearRetrievalCache(api);
     for (const affected of affectedUsers) send({ type: "story_chat_deleted", chatId }, affected);
     // Remove the saved profile immediately, even while a model request is pending.
@@ -457,7 +511,8 @@ export function createStoryEngine(api) {
       clean = stripNotices(clean, await api.chat.getMessages(chatId));
       if (isSpecializedCard([], clean)) return clean;
     }
-    await schedule(chatId, {}, context.userId ?? users.get(chatId));
+    const replacement = ["swipe", "regenerate"].includes(context.generationType);
+    if (!replacement) await schedule(chatId, {}, context.userId ?? users.get(chatId));
     const store = await loadStore(chatId);
     const selectedMessages = await api.chat.getMessages(chatId);
     clean = stripNotices(clean, selectedMessages);
@@ -467,12 +522,36 @@ export function createStoryEngine(api) {
     if (isSpecializedCard(fresh.cards, selectedMessages) || (!store.epoch.startsWith("import:") && store.sources.selectedOpening !== fresh.sources.selectedOpening)) return clean;
     const selectedContext = transcriptContext(selectedMessages);
     if ((selectedContext.anchor ? `import:${selectedContext.anchor.id}` : store.epoch.startsWith("import:") ? "removed-import" : store.epoch) !== store.epoch) return clean;
-    const prefix = validCheckpointPrefix(store, listEligibleTurns(selectedMessages, selectedContext));
-    const latestAssistant = selectedMessages.findLast(message => message.role === "assistant" && !message.metadata?.story_continuity_setup && !isInitializationNotice(message));
+    let history = selectedMessages;
+    const targets = (generationTargets.get(chatId) ?? []).filter(target => target.generationType === context.generationType
+      && (!context.generationId || context.generationId === target.generationId)
+      && (!context.frontendSessionId || context.frontendSessionId === target.frontendSessionId));
+    const target = targets.length === 1 && (!context.targetMessageId || targets[0].targetMessageId === context.targetMessageId) ? targets[0] : null;
+    let targetSpeaker = target?.characterId;
+    if (replacement) {
+      let targetId = context.targetMessageId ?? target?.targetMessageId;
+      // Older hosts can supply only projected history. The user row immediately before
+      // the final reply identifies that reply if it is the last source row in the prompt.
+      if (!targetId && !targets.length) {
+        const lastSource = clean.findLast(message => message.__isChatHistory && message.sourceMessageId);
+        const tail = history.filter(isNarrativeMessage).slice(-2);
+        if (lastSource?.role === "user" && tail[0]?.role === "user" && tail[0].id === lastSource.sourceMessageId && tail[1]?.role === "assistant") targetId = tail[1].id;
+      }
+      if (!targetId) return clean;
+      const index = history.findIndex(message => message.id === targetId);
+      if (index < selectedContext.startIndex || history[index].role !== "assistant") return clean;
+      targetSpeaker ??= speakerId(history[index]);
+      if (!selectedContext.anchor && history.find(isNarrativeMessage)?.id === targetId) return clean;
+      history = history.slice(0, index);
+      if (!selectedContext.anchor && !history.some(isNarrativeMessage)) return clean;
+    }
+    const prefix = validCheckpointPrefix(store, listEligibleTurns(history, selectedContext, store.sources));
+    const latestAssistant = history.slice(selectedContext.startIndex).findLast(message => isNarrativeMessage(message) && message.role === "assistant");
     if (!prefix.previousState) return clean;
-    const options = { focusCharacterId: context.characterId ?? context.targetCharacterId ?? latestAssistant?.character_id,
+    const options = { focusCharacterId: context.characterId ?? context.targetCharacterId ?? targetSpeaker ?? speakerId(latestAssistant),
       recentText: contentToText(latestAssistant?.content), sources: store.sources };
-    const latestUser = clean.findLast(message => message.role === "user");
+    const latestUser = replacement ? history.findLast(message => message.role === "user" && isNarrativeMessage(message)) : clean.findLast(message => message.role === "user");
+    if (replacement) options.userText = contentToText(latestUser?.content);
     const retrieval = await retrieveRelevantState(api, prefix.previousState,
       `${contentToText(latestUser?.content)}\n${options.recentText}`, config,
       { ...options, purpose: "roleplay", userText: contentToText(latestUser?.content), assistantText: options.recentText, userId: context.userId ?? users.get(chatId) });
@@ -508,7 +587,7 @@ export function createStoryEngine(api) {
     if (messages.length !== map.size || messages.some(message => !reverse.has(String(message.id)))) return false;
     const sourcePrefix = messages.map(message => ({ ...message, id: reverse.get(String(message.id)) }));
     const sourceContext = transcriptContext(sourcePrefix), context = transcriptContext(messages);
-    const originalTurns = listEligibleTurns(sourcePrefix, sourceContext), turns = listEligibleTurns(messages, context);
+    const originalTurns = listEligibleTurns(sourcePrefix, sourceContext, source.sources), turns = listEligibleTurns(messages, context, source.sources);
     const prefix = validCheckpointPrefix(source, originalTurns);
     const next = createStore(forkedChatId);
     next.fillMissingSceneDetails = source.fillMissingSceneDetails;
@@ -542,8 +621,7 @@ export function createStoryEngine(api) {
       try {
         const value = JSON.parse(await api.storage.read(`chats/${entry}`));
         if (value.schemaVersion !== 1 || !value.chatId || pathFor(value.chatId) !== `chats/${entry}` || processing.has(value.chatId) || queues.has(value.chatId)) continue;
-        if (!value.current && !value.baseline && !Object.keys(value.checkpoints ?? {}).length && !value.revision) candidates.push(`chats/${entry}`);
-        else if (has("chats") && await api.chats.get(value.chatId, userId) === null) candidates.push(`chats/${entry}`);
+        if (userId && value.ownerId === userId && has("chats") && await api.chats.get(value.chatId, userId) === null) candidates.push(`chats/${entry}`);
       } catch { /* retain any file whose ownership or orphan status cannot be proved */ }
     }
     return candidates;
@@ -556,7 +634,7 @@ export function createStoryEngine(api) {
       if (!store.baseline || !store.current || store.blocked) throw new Error("Create or import a valid setup first.");
       if (selection(userId) !== chatId || generating.has(chatId)) throw new Error("Open the intended chat and wait for its response to finish.");
       const messages = await api.chat.getMessages(chatId), context = transcriptContext(messages);
-      const turns = listEligibleTurns(messages, context), prefix = validCheckpointPrefix(store, turns);
+      const turns = listEligibleTurns(messages, context, store.sources), prefix = validCheckpointPrefix(store, turns);
       if (prefix.count !== turns.length || fingerprint(prefix.previousState) !== fingerprint(store.current)) throw new Error("Finish tracking the selected turns before filling missing age and gender.");
       const fresh = await getSources(chatId, messages, userId);
       if (isSpecializedCard(fresh.cards, messages)) throw new Error("Use Date Simulator Continuity Engine for this card.");
@@ -612,22 +690,28 @@ export function createStoryEngine(api) {
     const type = payload?.type;
     if (!type?.startsWith("story_")) return;
     if (type === "story_get_connections") {
-      try { send({ type: "story_connections", connections: has("generation") ? await api.connections.list(userId) : [], error: has("generation") ? "" : "Generation permission is required." }, userId); }
-      catch (error) { send({ type: "story_connections", connections: [], error: error.message }, userId); }
+      try { send({ type: "story_connections", requestId: payload.requestId, connections: has("generation") ? await api.connections.list(userId) : [], error: has("generation") ? "" : "Generation permission is required." }, userId); }
+      catch (error) { send({ type: "story_connections", requestId: payload.requestId, connections: [], error: error.message }, userId); }
       return;
     }
     if (type === "story_get_retrieval_connections") {
       const availability = decisionRetrievalAvailability(api);
-      try { send({ type: "story_retrieval_connections", connections: availability.available ? await api.decisions.listConnections({ userId }) : [],
+      try { send({ type: "story_retrieval_connections", requestId: payload.requestId, connections: availability.available ? await api.decisions.listConnections({ userId }) : [],
         error: availability.reason }, userId); }
-      catch { send({ type: "story_retrieval_connections", connections: [], error: "Decision connections are unavailable. Refresh after configuring a Decision connection in Lumiverse." }, userId); }
+      catch { send({ type: "story_retrieval_connections", requestId: payload.requestId, connections: [], error: "Decision connections are unavailable. Refresh after configuring a Decision connection in Lumiverse." }, userId); }
       return;
     }
     if (type === "story_save_config" || type === "story_set_widget_visibility") {
-      const config = normalizeConfig(type === "story_save_config" ? payload.config : { ...await loadConfig(), showStatusWidget: payload.showStatusWidget });
-      await api.storage.setJson("config.json", config, { indent: 2 });
+      let config;
+      try {
+        config = normalizeConfig(type === "story_save_config" ? payload.config : { ...await loadConfig(), showStatusWidget: payload.showStatusWidget });
+        await api.storage.setJson("config.json", config, { indent: 2 });
+      } catch (error) {
+        send({ type: "story_action_result", requestId: payload.requestId, ok: false, message: String(error?.message ?? error) }, userId);
+        return;
+      }
       clearRetrievalCache(api); roleplayRetrieval.clear();
-      send({ type: "story_config_saved", config }, userId);
+      send({ type: "story_config_saved", requestId: payload.requestId, config }, userId);
       const chatId = requestChat(payload, userId);
       if (chatId) await schedule(chatId, {}, userId); else await publish(null, userId);
       return;
@@ -637,7 +721,7 @@ export function createStoryEngine(api) {
         const candidates = await scanUnusedStores(userId), key = userKey(userId);
         if (type === "story_scan_cleanup") {
           const token = crypto.randomUUID(); cleanupTokens.set(key, { token, expires: Date.now() + 120000, paths: candidates });
-          send({ type: "story_cleanup_scan", count: candidates.length, token, message: candidates.length ? `Found ${candidates.length} unused tracking files. Click Delete to confirm.` : "No unused tracking files found." }, userId);
+          send({ type: "story_cleanup_scan", requestId: payload.requestId, count: candidates.length, token, message: candidates.length ? `Found ${candidates.length} unused tracking files. Click Delete to confirm.` : "No unused tracking files found." }, userId);
         } else {
           const confirmation = cleanupTokens.get(key); cleanupTokens.delete(key);
           if (!confirmation || confirmation.token !== payload.token || confirmation.expires < Date.now()) throw new Error("Cleanup confirmation expired; scan again.");
@@ -647,13 +731,12 @@ export function createStoryEngine(api) {
             await enqueue(value.chatId, async () => {
               const fresh = JSON.parse(await api.storage.read(path));
               if (fresh.chatId !== value.chatId || pathFor(fresh.chatId) !== path || processing.has(fresh.chatId)) return;
-              const inert = !fresh.current && !fresh.baseline && !Object.keys(fresh.checkpoints ?? {}).length && !fresh.revision;
-              if (inert || has("chats") && await api.chats.get(fresh.chatId, userId) === null) { await api.storage.delete(path); removed++; }
+              if (userId && fresh.ownerId === userId && has("chats") && await api.chats.get(fresh.chatId, userId) === null) { await api.storage.delete(path); removed++; }
             });
           }
-          send({ type: "story_action_result", ok: true, message: `Deleted ${removed} unused tracking files.` }, userId);
+          send({ type: "story_action_result", requestId: payload.requestId, ok: true, message: `Deleted ${removed} unused tracking files.` }, userId);
         }
-      } catch (error) { send({ type: "story_action_result", ok: false, message: error.message }, userId); }
+      } catch (error) { send({ type: "story_action_result", requestId: payload.requestId, ok: false, message: error.message }, userId); }
       return;
     }
     const chatId = requestChat(payload, userId);
@@ -685,18 +768,18 @@ export function createStoryEngine(api) {
         send({ type: "story_setup_result", chatId, requestId: payload.requestId, ok: true, message: "Initial profiles and story state are ready." }, userId);
       } else if (type === "story_fill_identity") {
         const message = await fillMissingIdentity(chatId, userId, payload.includePrivate);
-        send({ type: "story_action_result", chatId, ok: true, message }, userId);
+        send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message }, userId);
       } else if (type === "story_reprocess" || type === "story_retry_partial" || type === "story_refresh_cards") {
         await schedule(chatId, { reprocess: type === "story_reprocess", retryPartial: type === "story_retry_partial", refreshCards: type === "story_refresh_cards", includePrivate: payload.includePrivate }, userId);
         const store = await loadStore(chatId);
         if (store.lastError || store.blocked) throw new Error(store.lastError || store.blocked);
-        send({ type: "story_action_result", chatId, ok: true, message: type === "story_retry_partial" ? "Incomplete tracking retried; later turns reconciled where needed." : type === "story_reprocess" ? "Latest turn reprocessed." : "Card profiles refreshed and selected history reconciled." }, userId);
+        send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message: type === "story_retry_partial" ? "Incomplete tracking retried; later turns reconciled where needed." : type === "story_reprocess" ? "Latest turn reprocessed." : "Card profiles refreshed and selected history reconciled." }, userId);
       } else if (type === "story_export_setup") {
         await enqueue(chatId, async () => {
           const messages = await api.chat.getMessages(chatId), store = await loadStore(chatId);
           if (store.blocked) throw new Error(store.blocked);
           const context = transcriptContext(messages);
-          const setup = exportInitialSetup(store, listEligibleTurns(messages, context), context);
+          const setup = exportInitialSetup(store, listEligibleTurns(messages, context, store.sources), context);
           if (selection(userId) !== chatId) throw new Error("Chat changed while exporting.");
           send({ type: "story_setup_result", chatId, requestId: payload.requestId, ok: true, fileText: JSON.stringify(setup, null, 2), message: "Original starting state ready to save." }, userId);
         });
@@ -709,7 +792,7 @@ export function createStoryEngine(api) {
           const messages = await api.chat.getMessages(chatId), prefix = fingerprint(messages);
           const { cards } = await getSources(chatId, messages, userId);
           if (isSpecializedCard(cards, messages) || isSpecializedCard(setup.sources.cards)) throw new Error("Use Date Simulator Continuity Engine for specialized setups.");
-          if (messages.some(message => message.role === "user" || message.metadata?.story_continuity_setup) || generating.has(chatId)) throw new Error("Import requires a fresh chat with no user turns or response in progress.");
+          if (messages.some(message => !isHiddenMessage(message) && (message.role === "user" || message.metadata?.story_continuity_setup)) || generating.has(chatId)) throw new Error("Import requires a fresh chat with no user turns or response in progress.");
           if (selection(userId) !== chatId || fingerprint(await api.chat.getMessages(chatId)) !== prefix) throw new Error("Selected chat changed during import.");
           await api.chat.appendMessage(chatId, { role: "assistant", content: IMPORT_LOADED_TEXT, metadata: { story_continuity_setup: setup } });
           // The appended anchor is authority; reconstruction remains possible after sidecar loss.
@@ -721,7 +804,7 @@ export function createStoryEngine(api) {
         if (beginning.has(chatId) || required.some(permission => !has(permission)) || !(await loadConfig()).enabled) throw new Error("Begin Story is unavailable while another begin is running or required tracking permissions are missing.");
         const messages = await api.chat.getMessages(chatId), context = transcriptContext(messages);
         if (!context.anchor || listEligibleTurns(messages, context).length || generating.has(chatId)) throw new Error("Begin Story requires a loaded setup before play starts.");
-        if (messages.some(message => message.role === "user" && /^\/story-begin\b/.test(contentToText(message.content)))) throw new Error("The starting scene has already been presented.");
+        if (messages.some(message => !isHiddenMessage(message) && message.role === "user" && /^\/story-begin\b/.test(contentToText(message.content)))) throw new Error("The starting scene has already been presented.");
         // Begin invokes generation outside our queue; its interceptor can safely reconcile.
         beginning.add(chatId);
         try { await api.chat.appendMessage(chatId, { role: "user", content: "/story-begin\nPresent the current observable starting scene from saved continuity. Do not advance time, recast characters, or reveal private information.", metadata: { story_continuity_observation: true } }, { triggerGeneration: true }); }
@@ -752,8 +835,15 @@ export function createStoryEngine(api) {
   });
   for (const name of ["GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED"]) api.on(name, payload => {
     if (!payload?.chatId) return;
-    if (name === "GENERATION_STARTED") generating.add(payload.chatId);
+    if (name === "GENERATION_STARTED") {
+      generating.add(payload.chatId);
+      const targets = generationTargets.get(payload.chatId) ?? [];
+      generationTargets.set(payload.chatId, [...targets.filter(target => target.generationId !== payload.generationId), payload]);
+    }
     else {
+      const targets = (generationTargets.get(payload.chatId) ?? []).filter(target => target.generationId !== payload.generationId);
+      if (targets.length) { generationTargets.set(payload.chatId, targets); return; }
+      generationTargets.delete(payload.chatId);
       generating.delete(payload.chatId);
       if (!cleanedMirrors.has(payload.chatId) && !deleted.has(payload.chatId)) return enqueue(payload.chatId, () => cleanRetiredMirrors(payload.chatId));
     }

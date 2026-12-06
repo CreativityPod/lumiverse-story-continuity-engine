@@ -57,7 +57,8 @@ export async function retrieveRelevantState(api, state, text, config, options = 
     return finish("not_needed", "All saved records are already selected locally.");
 
   const registry = createAliasRegistry(options.sources, state);
-  const modelState = encodeModelState(trackerStateForLlm(state), registry);
+  const { deadlines: ignored, ...retrievalState } = trackerStateForLlm(state);
+  const modelState = encodeModelState(retrievalState, registry);
   const purpose = options.purpose === "tracking" ? "tracking" : "roleplay";
   const task = purpose === "tracking"
     ? "Select saved context needed to record supported changes from the completed user/assistant exchange."

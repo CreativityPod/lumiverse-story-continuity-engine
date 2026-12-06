@@ -93,3 +93,117 @@ export function normalizeStoryClockValue(field, value) {
   }
   return value;
 }
+
+// UTC is only an arithmetic representation for the fictional local calendar.
+// Never use the machine's current time, timezone or daylight saving rules.
+export function storyClockInstant(world) {
+  if (typeof world?.date !== "string" || typeof world.time !== "string") return null;
+  let dateParts, timeParts;
+  try {
+    dateParts = clockParts(normalizeStoryClockValue("date", world.date));
+    timeParts = clockParts(normalizeStoryClockValue("time", world.time));
+  } catch { return null; }
+  const { value: date, description: dateDescription } = dateParts;
+  const { value: time, description: timeDescription } = timeParts;
+  if (/\b(?:approx\.?|approximate(?:ly)?|around|roughly|estimated)\b/i.test(`${dateDescription} ${timeDescription}`)) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}(?::\d{2})?$/.test(time)) return null;
+  return { millis: Date.parse(`${date}T${time}Z`), seconds: time.length === 8 };
+}
+
+function deadlineInstant(value) {
+  if (typeof value !== "string") return null;
+  const match = value.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2})?)$/);
+  return match ? storyClockInstant({ date: match[1], time: match[2] }) : null;
+}
+
+export const isStoryDeadline = value => typeof value === "string" && (value === "Unknown" || deadlineInstant(value) !== null);
+
+function storyDuration(value) {
+  if (typeof value !== "string" || !/^\d+[wdhms](?: +\d+[wdhms])*$/.test(value.trim())) return null;
+  const units = { w: 604800, d: 86400, h: 3600, m: 60, s: 1 };
+  let seconds = 0;
+  for (const [, amount, unit] of value.matchAll(/(\d+)([wdhms])/g)) seconds += Number(amount) * units[unit];
+  if (!Number.isSafeInteger(seconds)) return null;
+  return { seconds, precise: /s(?: |$)/.test(value.trim()) };
+}
+
+export const countdownSeconds = value => storyDuration(value)?.seconds ?? null;
+
+function addStoryDuration(instant, duration) {
+  const date = new Date(instant.millis + duration.seconds * 1000);
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 0 || date.getUTCFullYear() > 9999) return null;
+  return date.toISOString().slice(0, instant.seconds || duration.precise ? 19 : 16);
+}
+
+export function advanceStoryClock(previous, elapsed) {
+  if (elapsed === "Unknown") return null;
+  const duration = storyDuration(elapsed);
+  if (!duration) throw Object.assign(new Error("Use an explicitly elapsed duration such as 20m or 1h 15m"), { field: "elapsed", code: "invalid_elapsed" });
+  const start = storyClockInstant(previous);
+  if (!duration.seconds) return null;
+  if (!start) {
+    const day = /^Day (\d+)$/i.exec(previous?.date ?? "");
+    const timeOnly = storyClockInstant({ date: "2000-01-01", time: previous?.time });
+    if (!timeOnly) return null;
+    const seconds = (timeOnly.millis - Date.UTC(2000, 0, 1)) / 1000 + duration.seconds;
+    const days = Math.floor(seconds / 86400);
+    if (days && !day) return null;
+    const time = new Date((seconds % 86400) * 1000).toISOString().slice(11, timeOnly.seconds || duration.precise ? 19 : 16);
+    return { date: days ? `Day ${Number(day[1]) + days}` : previous.date, time };
+  }
+  const result = addStoryDuration(start, duration);
+  if (!result) throw Object.assign(new Error("Elapsed time is outside the supported fictional calendar"), { field: "elapsed", code: "invalid_elapsed" });
+  const [date, time] = result.split("T");
+  const oldDate = clockParts(previous.date);
+  return { date: date === normalizeStoryClockValue("date", oldDate.value) ? previous.date : withClockDescription(date, oldDate.description), time };
+}
+
+export function resolveStoryDeadline(value, startWorld, endWorld, previousDueAt) {
+  if (isStoryDeadline(value)) return value;
+  const match = value.match(/^(.+?)\+(\d+[wdhms](?: +\d+[wdhms])*)$/);
+  const invalid = () => Object.assign(new Error("Use a valid local date/time (YYYY-MM-DDTHH:mm or YYYY-MM-DDTHH:mm:ss), an anchor plus duration (such as start+30m), or Unknown"), { field: "dueAt", code: "invalid_deadline" });
+  if (!match) throw invalid();
+  const [, anchor, amount] = match, duration = storyDuration(amount);
+  if (!duration) throw invalid();
+  let instant;
+  if (["start", "end"].includes(anchor)) {
+    instant = storyClockInstant(anchor === "start" ? startWorld : endWorld);
+    if (!instant) return "Unknown";
+  } else instant = deadlineInstant(anchor === "due" ? previousDueAt : anchor);
+  const dueAt = instant && addStoryDuration(instant, duration);
+  if (!dueAt) throw invalid();
+  return dueAt;
+}
+
+export function deadlineRemainingSeconds(dueAt, world, lastReading) {
+  const due = deadlineInstant(dueAt), current = due && storyClockInstant(world);
+  return current ? Math.max(0, (due.millis - current.millis) / 1000) : countdownSeconds(lastReading);
+}
+
+export function countdownValue(entry, world) {
+  const absolute = deadlineRemainingSeconds(entry.dueAt, world);
+  const reading = countdownSeconds(entry.remaining), elapsed = countdownSeconds(entry.elapsedSinceReading);
+  const relative = reading !== null && elapsed !== null ? Math.max(0, reading - elapsed) : null;
+  return { remainingSeconds: absolute ?? relative ?? reading, remainingIsReading: absolute === null && relative === null && reading !== null };
+}
+
+export function storyClockFromCountdown(dueAt, reading) {
+  const due = deadlineInstant(dueAt), duration = storyDuration(reading);
+  if (!due || !duration) return null;
+  const stamp = addStoryDuration(due, { ...duration, seconds: -duration.seconds });
+  if (!stamp) return null;
+  const [date, time] = stamp.split("T");
+  return { date, time };
+}
+
+export function formatDeadlineRemaining(seconds) {
+  if (!Number.isFinite(seconds)) return "";
+  if (seconds === 0) return "Expired";
+  const parts = [];
+  for (const [unit, size] of [["hour", 3600], ["minute", 60], ["second", 1]]) {
+    const count = Math.floor(seconds / size);
+    if (count) parts.push(`${count} ${unit}${count === 1 ? "" : "s"}`);
+    seconds %= size;
+  }
+  return `${parts.join(" ")} remaining`;
+}

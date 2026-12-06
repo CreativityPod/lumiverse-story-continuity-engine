@@ -1,6 +1,6 @@
-import { TRACKER_SCHEMA_VERSION, TRACKER_TEXT_LIMITS, TrackerScopeError, materializeTrackerOutput } from "./schemas.js";
+import { TRACKER_SCHEMA_VERSION, TRACKER_TEXT_LIMITS, TrackerScopeError } from "./schemas.js";
 import { TRACKER_COLLECTIONS, trackerFieldPaths } from "./protocol.js";
-import { decodeModelOutput } from "./aliases.js";
+import { materializeModelResponse } from "./aliases.js";
 
 const kinds = ["world", ...TRACKER_COLLECTIONS];
 const plain = value => value && typeof value === "object" && !Array.isArray(value);
@@ -162,14 +162,16 @@ export function recoverPartialTrackerOutput(output, registry, options = {}) {
     for (const record of candidate.places ?? []) if (plain(record)) changed = hold("places", record, ["currentState"], "dependent_change", `places.${record.id}.currentState`) || changed;
     return changed;
   };
+  if (!Object.hasOwn(candidate, "deadlines")) candidate.deadlines = [];
+  const clockFields = ["date", "time", "elapsed", "clockSource"];
   for (const kind of TRACKER_COLLECTIONS) if (!Array.isArray(candidate[kind])) {
     note(kind, "", null, "invalid_collection", kind); candidate[kind] = [];
   }
   if (!plain(candidate.world)) { note("world", "world", null, "invalid_record", "world"); candidate.world = { action: "preserve", changes: [] }; }
   for (let step = 0; step < 128; step++) {
     try {
-      const decoded = decodeModelOutput(candidate, registry, options);
-      const state = materializeTrackerOutput(decoded, registry.previousState, options.sourceMessageId, options);
+      const unavailableEndClock = issues.some(issue => issue.kind === "world" && issue.fields?.some(field => clockFields.includes(field)));
+      const state = materializeModelResponse(candidate, registry, { ...options, unavailableEndClock });
       const partial = normalizePartialUpdate({ sourceMessageId: options.sourceMessageId, issues: [...issues.map(issue => ({ ...issue, id: issue.kind !== "world" && !state[issue.kind].some(record => record.id === issue.id) ? "" : issue.id })), ...(options.pendingIssues ?? [])] });
       return partial ? { state, partial, acceptedUpdates: acceptedTrackerUpdates(candidate, registry, state,
         { ...options, excludedIssues: partial.issues }) } : null;
@@ -209,9 +211,9 @@ export function recoverPartialTrackerOutput(output, registry, options = {}) {
             changed = true; continue;
           }
         }
-        if (kind === "world" && ["date", "time"].includes(field)) {
-          changed = hold(kind, record, ["date", "time"], issue.code, issue.path) || changed;
-        } else if (kind === "relationships" && ["fromId", "toId"].includes(field) || kind === "objectives"
+        if (kind === "world" && clockFields.includes(field)) {
+          changed = hold(kind, record, clockFields, issue.code, issue.path) || changed;
+        } else if (kind === "relationships" && ["fromId", "toId"].includes(field) || ["objectives", "deadlines"].includes(kind)
           || !trackerFieldPaths(kind).includes(field)) {
           // Invalid identities/references are never reinterpreted as a different
           // owner or partner. Their whole proposed record remains pending.
@@ -237,7 +239,8 @@ export function scopePartialRetry(output, partial, registry) {
   const issues = normalizePartialUpdate(partial)?.issues ?? [], pendingIssues = [], accepted = new Map();
   const targetsFor = (kind, alias) => issues.filter(issue => issue.kind === kind && (kind === "world"
     || !issue.alias && issue.fields === null || issue.id && registry.forward[kind].get(issue.id) === alias || !issue.id && registry.creation.get(alias)?.kind === kind));
-  const scoped = { schemaVersion: TRACKER_SCHEMA_VERSION, world: { action: "preserve", changes: [] }, characters: [], relationships: [], places: [], objectives: [] };
+  const scoped = { schemaVersion: TRACKER_SCHEMA_VERSION, world: { action: "preserve", changes: [] },
+    ...Object.fromEntries(TRACKER_COLLECTIONS.map(kind => [kind, []])) };
   const take = (kind, record) => {
     if (!plain(record)) return;
     const targets = targetsFor(kind, aliasOf(record)), fields = offeredFields(record, kind);
@@ -262,7 +265,7 @@ export function scopePartialRetry(output, partial, registry) {
   for (const record of Array.isArray(output.characters) ? output.characters : []) if (references.has(record?.id) && !scoped.characters.some(entry => entry.id === record.id)) scoped.characters.push(structuredClone(record));
   // Coupled physical updates and clock rollovers must also stay together on retry.
   const coupled = [issues.filter(issue => issue.code === "dependent_change"),
-    issues.filter(issue => issue.kind === "world" && issue.fields?.some(field => ["date", "time"].includes(field)))];
+    issues.filter(issue => issue.kind === "world" && issue.fields?.some(field => ["date", "time", "elapsed", "clockSource"].includes(field)))];
   for (const group of coupled) if (group.some(issue => !accepted.has(issue))) for (const issue of group) {
     accepted.delete(issue);
     const records = issue.kind === "world" ? [scoped.world] : scoped[issue.kind];

@@ -70,6 +70,143 @@ test("tracker defaults reach generation and catch-up shares the 300-second recon
   assert.equal((await h.engine.loadStore("chat")).lastTrackedMessageId, "a2");
 });
 
+test("named deadlines persist across turns and replay with a countdown driven by the fictional clock", async () => {
+  const h = harness(), baseline = fixtureState();
+  Object.assign(baseline.world, { date: "2031-12-31", time: "23:50" });
+  const patch = fields => ({ action: "update", changes: Object.entries(fields).map(([field, value]) => ({ field, value })) });
+  const deadline = (id, fields) => ({ id, ...patch(fields) });
+  const turn = (world, deadlines = []) => ({ schemaVersion: 3, world: patch(world), characters: [], relationships: [], places: [], objectives: [], deadlines });
+  h.setResponse(async () => ({ content: JSON.stringify(modelOutput(baseline, { initialize: true })) }));
+  await h.select();
+  const responses = [
+    turn({ elapsed: "5m" }, [
+      deadline("new_d1", { name: "Deliver the notice", dueAt: "start+30m", visibility: "public" }),
+      deadline("new_d2", { name: "Silent alarm", dueAt: "end+15m" }),
+    ]),
+    turn({ elapsed: "15m" }, [deadline("d1", { dueAt: "end+30m" })]),
+    turn({ elapsed: "10m" }),
+    turn({}, [deadline("d1", { scheduleChange: "reschedule", dueAt: "due+15m" })]),
+  ];
+  h.setResponse(async () => ({ content: JSON.stringify(responses.shift()) }));
+  h.addTurn("A thirty-minute deadline begins. Five minutes pass. A silent alarm starts a fifteen-minute timer.", "a1");
+  await h.engine.schedule("chat", {}, "owner");
+  const first = (await h.engine.loadStore("chat")).current;
+  assert.equal(first.world.time, "23:55");
+  assert.equal(first.deadlines[0].dueAt, "2032-01-01T00:20");
+  assert.equal(first.deadlines[1].dueAt, "2032-01-01T00:10");
+  assert.equal(first.deadlines[0].sourceMessageId, "a1");
+
+  h.addTurn("Fifteen minutes pass. Ada reminds us that we were given thirty minutes.", "a2");
+  await h.engine.schedule("chat", {}, "owner");
+  const restarted = createStoryEngine(h.api);
+  const status = await restarted.status("chat", "owner", true);
+  assert.equal(status.snapshot.world.date, "2032-01-01");
+  assert.equal(status.snapshot.world.time, "00:10");
+  assert.equal(status.snapshot.deadlines.length, 1);
+  assert.equal(status.snapshot.deadlines[0].remainingSeconds, 600);
+  assert.deepEqual(status.privateState.deadlines, first.deadlines);
+  const injected = await restarted.intercept([{ role: "user", content: "We cut to a different location." }], { chatId: "chat", userId: "owner" });
+  assert.match(injected.messages[0].content, /Deliver the notice \| due 2032-01-01 00:20 \| 10 minutes remaining/);
+  assert.match(injected.messages[0].content, /Silent alarm \| due 2032-01-01 00:10 \| Expired \| private/);
+
+  h.addTurn("Another ten minutes pass.", "a3");
+  await restarted.schedule("chat", {}, "owner");
+  assert.equal((await restarted.status("chat", "owner")).snapshot.deadlines[0].remainingSeconds, 0);
+  h.messages.set("chat", h.messages.get("chat").filter(message => !["a3", "u-a3"].includes(message.id)));
+  await restarted.schedule("chat", {}, "owner");
+  assert.equal((await restarted.status("chat", "owner")).snapshot.deadlines[0].remainingSeconds, 600);
+
+  h.addTurn("They explicitly add fifteen minutes to the delivery deadline.", "extension");
+  await restarted.schedule("chat", {}, "owner");
+  const revised = (await restarted.loadStore("chat")).current.deadlines[0];
+  assert.equal(revised.id, first.deadlines[0].id);
+  assert.equal(revised.dueAt, "2032-01-01T00:35");
+  assert.equal(revised.sourceMessageId, "extension");
+  responses.push(turn({}, [deadline("d1", { scheduleChange: "reschedule", dueAt: "due+15m" })]));
+  await restarted.handleFrontend({ type: "story_reprocess", chatId: "chat", requestId: "redo-extension" }, "owner");
+  const result = h.sent.findLast(({ payload }) => payload.type === "story_action_result")?.payload;
+  assert.equal(result.requestId, "redo-extension");
+  assert.equal(result.ok, true);
+  assert.deepEqual((await restarted.loadStore("chat")).current.deadlines[0], revised);
+  assert.equal(responses.length, 0);
+});
+
+test("reprocessing an older 48-hour alarm saves its 47-hour reading and resolves the due time when the clock is exact", async () => {
+  const h = harness(), baseline = fixtureState(), label = "Alarm";
+  Object.assign(baseline.world, { date: "December 31", time: "Late at night" });
+  const opening = modelOutput(baseline, { initialize: true });
+  opening.deadlines = [{ id: "new_d1", name: label, dueAt: "Unknown", timing: "48 hours from when the alarm clock starts at 48:00",
+    status: "active", visibility: "public", action: "update" }];
+  const turn = (reading, fields = {}) => ({
+    schemaVersion: 3, world: { action: Object.keys(fields).length ? "update" : "preserve",
+      changes: Object.entries(fields).map(([field, value]) => ({ field, value })) },
+    characters: [], relationships: [], places: [], objectives: [],
+    deadlines: reading ? [{ id: "d1", action: "update", changes: [{ field: "remaining", value: reading }] }] : [],
+  });
+  h.setResponse(async () => ({ content: JSON.stringify(opening) }));
+  await h.select();
+  const initial = (await h.engine.loadStore("chat")).current.deadlines[0];
+  assert.equal(initial.remaining, "Unknown");
+  assert.equal(initial.dueAt, "Unknown");
+
+  h.addTurn("The alarm display is now down to 47 hours.", "alarm-reading");
+  h.setResponse(async () => ({ content: JSON.stringify(turn(null)) }));
+  await h.engine.schedule("chat", {}, "owner");
+  assert.equal((await h.engine.status("chat", "owner")).snapshot.deadlines[0].remainingSeconds, null);
+  h.setResponse(async request => {
+    assert.match(request.messages[0].content, /remaining 47h/);
+    assert.match(request.messages[1].content, /47 hours/);
+    return { content: JSON.stringify(turn("47h")) };
+  });
+  await h.engine.handleFrontend({ type: "story_reprocess", chatId: "chat", requestId: "retry-reading" }, "owner");
+  const reported = await h.engine.status("chat", "owner");
+  assert.deepEqual(reported.snapshot.deadlines[0], {
+    id: initial.id, name: label, timing: initial.timing, dueAt: "Unknown", remainingSeconds: 47 * 3600, remainingIsReading: true,
+  });
+  assert.equal(reported.snapshot.world.time, "Late at night");
+  const prompt = await h.engine.intercept([{ role: "user", content: "Keep going." }], { chatId: "chat", userId: "owner" });
+  assert.match(prompt.messages[0].content, /47 hours remaining \(last reported\)/);
+
+  h.addTurn("It is December 31, 2031 at 11:50 p.m. The alarm still shows exactly 47 hours.", "absolute-clock");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("47h", { date: "2031-12-31", time: "23:50" })) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const anchored = (await h.engine.status("chat", "owner")).snapshot.deadlines[0];
+  assert.equal(anchored.id, initial.id);
+  assert.equal(anchored.dueAt, "2032-01-02T22:50");
+  assert.equal(anchored.remainingIsReading, false);
+
+  h.addTurn("The alarm now reads 46 hours.", "later-reading");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("46h", { time: "23:55" })) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const later = (await h.engine.status("chat", "owner")).snapshot;
+  assert.equal(later.world.date, "2032-01-01");
+  assert.equal(later.world.time, "00:50");
+  assert.equal(later.deadlines[0].dueAt, anchored.dueAt);
+  assert.equal(later.deadlines[0].remainingSeconds, 46 * 3600);
+
+  h.addTurn("Ada remembers that they originally had 48 hours.", "old-allowance");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("48h")) }));
+  await h.engine.schedule("chat", {}, "owner");
+  assert.deepEqual((await h.engine.status("chat", "owner")).snapshot.deadlines[0], later.deadlines[0]);
+
+  h.addTurn("The station clock reads 1:20 a.m. The alarm says 42 hours.", "conflicting-clocks");
+  h.setResponse(async () => ({ content: JSON.stringify(turn("42h", { time: "01:20", clockSource: "explicit" })) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const explicit = (await h.engine.status("chat", "owner")).snapshot;
+  assert.equal(explicit.world.time, "01:20");
+  assert.equal(explicit.deadlines[0].dueAt, anchored.dueAt);
+  assert.equal(explicit.deadlines[0].remainingSeconds, 45.5 * 3600);
+
+  h.addTurn("Ada resets the alarm, and the display goes back to 48 hours.", "reset");
+  const reset = turn("48h");
+  reset.deadlines[0].changes.push({ field: "scheduleChange", value: "reschedule" });
+  h.setResponse(async () => ({ content: JSON.stringify(reset) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const restarted = (await h.engine.status("chat", "owner")).snapshot.deadlines[0];
+  assert.equal(restarted.dueAt, "2032-01-03T01:20");
+  assert.equal(restarted.remainingSeconds, 48 * 3600);
+});
+
 test("failed response evidence stays private, persists across restart, and exposes pending/last tracked turns", async () => {
   const h = harness(); await h.select(); const previous = (await h.engine.loadStore("chat")).current;
   h.addTurn("Ada nods."); h.setResponse(async () => ({ content: "PRIVATE_RESPONSE_EXCERPT", finish_reason: "length", usage: { completion_tokens: 30 } }));
@@ -1177,4 +1314,199 @@ test("Decision connection listing is permission scoped and optional settings per
   const config = h.files.get("config.json");
   assert.equal(config.retrievalMode, "jev"); assert.equal(config.retrievalConnectionId, "decision");
   assert.equal((await h.engine.status("chat", "owner")).code, "active");
+});
+
+test("failed native refresh leaves the published setup and replayed history intact", async () => {
+  const h = harness();
+  await h.select();
+  h.addTurn("Coat removed."); await h.engine.schedule("chat", {}, "owner");
+  const original = await h.engine.loadStore("chat");
+  const mirrors = new Map(h.variables);
+  let stage;
+  h.setResponse(async request => {
+    if (request.messages[1].content.startsWith("INITIALIZE") && stage === "replay") {
+      const candidate = modelOutput(undefined, { initialize: true });
+      candidate.characters[0].profile.identity = "Candidate profile";
+      return { content: JSON.stringify(candidate) };
+    }
+    assert.equal((await h.engine.status("chat", "owner")).snapshot.characters[0].visible.dressAndLayers,
+      original.current.characters[0].visible.dressAndLayers);
+    throw new Error("Provider offline");
+  });
+  for (stage of ["extraction", "replay"]) {
+    await h.engine.handleFrontend({ type: "story_refresh_cards", chatId: "chat", requestId: stage }, "owner");
+    const next = await createStoryEngine(h.api).loadStore("chat");
+    assert.match(next.lastError, /Previous setup retained/);
+    for (const field of ["current", "baseline", "initialSetup", "checkpoints", "revision"]) assert.deepEqual(next[field], original[field]);
+    assert.deepEqual(h.variables, mirrors);
+    assert.equal(h.sent.findLast(item => item.payload.requestId === stage).payload.ok, false);
+  }
+});
+
+test("a profile refresh keeps established starting conditions and accepts a changed sourced condition", async () => {
+  const h = harness(); await h.select();
+  const before = (await h.engine.loadStore("chat")).baseline;
+  h.cards.get("ada").description += " Ada now works at the depot.";
+  h.cards.get("ada").scenario = "The platform is covered in snow.";
+  h.setResponse(async () => {
+    const state = modelOutput(undefined, { initialize: true });
+    state.world = { action: "update", changes: [
+      { field: "date", value: "2039-10-10" }, { field: "time", value: "12:45" },
+      { field: "weather", value: "Snow" }, { field: "weatherEvidence", value: "The platform is covered in snow." },
+    ] };
+    return { content: JSON.stringify(state) };
+  });
+  await h.engine.schedule("chat", { refreshCards: true }, "owner");
+  const after = await h.engine.loadStore("chat");
+  assert.equal(after.lastError, "");
+  assert.equal(after.baseline.world.date, before.world.date);
+  assert.equal(after.baseline.world.time, before.world.time);
+  assert.equal(after.baseline.world.weather, "Snow");
+  assert.deepEqual(after.initialSetup.state.world, after.baseline.world);
+});
+
+test("cleanup keeps other owners and legacy files, checking ownership again at deletion", async () => {
+  const h = harness(); await h.select(); h.chats.delete("chat");
+  const path = h.engine.pathFor("chat");
+  assert.deepEqual(await h.engine.scanUnusedStores("visitor"), []);
+  const owned = h.files.get(path);
+  await h.engine.handleFrontend({ type: "story_scan_cleanup" }, "owner");
+  const scan = h.sent.at(-1).payload; assert.equal(scan.count, 1);
+  h.files.set(path, { ...owned, ownerId: "different-owner" });
+  await h.engine.handleFrontend({ type: "story_cleanup_unused", token: scan.token }, "owner");
+  assert.ok(h.files.has(path));
+  delete h.files.get(path).ownerId;
+  assert.deepEqual(await h.engine.scanUnusedStores("owner"), []);
+  h.chats.set("chat", { character_id: "ada" }); await h.engine.schedule("chat", {}, "owner");
+  assert.equal(h.files.get(path).ownerId, "owner");
+});
+
+test("a user-first opening, consecutive player messages, and hidden drafts use the host's narrative history", async () => {
+  const h = harness(), firstReply = "An hour passes and the alarm sounds.";
+  h.messages.set("chat", [
+    { id: "draft", role: "assistant", extra: { hidden: true }, content: "Secret rejected opening" },
+    { id: "u1", role: "user", content: "I take the key." }, { id: "u2", role: "user", content: "I sit down." },
+    { id: "a1", role: "assistant", content: firstReply },
+  ]);
+  await h.select(); assert.equal(h.requests.length, 2);
+  const [setup, update] = h.requests.map(request => request.messages[1].content);
+  assert.ok(!setup.includes(firstReply)); assert.ok(!setup.includes("Secret rejected opening"));
+  assert.ok(!setup.includes(CARD.first_mes)); assert.match(update, /I take the key\.\n\nI sit down\./);
+  assert.ok(update.includes(firstReply));
+  h.messages.get("chat")[0].content = "Edited hidden draft"; await h.engine.schedule("chat", {}, "owner");
+  assert.equal(h.requests.length, 2);
+});
+
+test("a background swipe sees the checkpoint before the replaced reply and keeps the selected state", async () => {
+  const h = harness(); await h.select();
+  h.addTurn("Door opened."); await h.engine.schedule("chat", {}, "owner");
+  const context = { chatId: "chat", userId: "owner", generationType: "swipe", frontendSessionId: "session" };
+  await h.events.get("GENERATION_STARTED")({ ...context, generationId: "gen", targetMessageId: "a1", backgroundSwipe: true });
+  const before = await h.engine.loadStore("chat");
+  const prompt = await h.engine.intercept([{ role: "user", content: "Try the door" }], context);
+  assert.match(prompt.messages[0].content, /Side door locked/);
+  assert.doesNotMatch(prompt.messages[0].content, /Side door open/);
+  assert.deepEqual((await h.engine.loadStore("chat")).checkpoints, before.checkpoints);
+  await h.events.get("GENERATION_ENDED")({ chatId: "chat", generationId: "gen" });
+  const projected = [{ role: "user", content: "Continue", __isChatHistory: true, sourceMessageId: "u-a1" }];
+  const fallback = await h.engine.intercept(projected, context);
+  assert.match(fallback.messages[0].content, /Side door locked/);
+  assert.doesNotMatch(fallback.messages[0].content, /Side door open/);
+  assert.ok(Array.isArray(await h.engine.intercept([], context)));
+});
+
+test("Day 2 alarm advances from elapsed time and preserves its original reading through replay and retry", async () => {
+  const h = harness();
+  const opening = modelOutput(undefined, { initialize: true });
+  Object.assign(opening.world, { date: "Day 2", time: "12:00" });
+  opening.deadlines = [{ id: "new_d1", name: "Alarm", remaining: "47h", timing: "Original 48-hour allowance",
+    dueAt: "Unknown", status: "active", visibility: "public", action: "update" }];
+  const turn = (fields, deadlines = []) => ({ schemaVersion: 3, world: { action: "update", changes: Object.entries(fields).map(([field, value]) => ({ field, value })) },
+    characters: [], places: [], objectives: [], relationships: [], deadlines });
+  h.setResponse(async () => ({ content: JSON.stringify(opening) })); await h.select();
+  h.addTurn("Exactly one hour passes.");
+  h.setResponse(async () => ({ content: JSON.stringify(turn({ elapsed: "1h" })) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const replay = createStoryEngine(h.api);
+  await replay.schedule("chat", { reprocess: true }, "owner");
+  const status = await replay.status("chat", "owner", true);
+  assert.equal(status.snapshot.world.time, "13:00");
+  assert.equal(status.snapshot.deadlines[0].remainingSeconds, 46 * 3600);
+  assert.equal(status.snapshot.deadlines[0].remainingIsReading, false);
+  assert.equal(status.snapshot.deadlines[0].dueAt, "Unknown");
+  assert.equal(status.countdownDiagnostics[0].lastReported, "47h");
+  assert.equal(status.countdownDiagnostics[0].readingTurn, "card-baseline");
+  assert.equal(status.countdownDiagnostics[0].clockEvidence.elapsedSinceReading, "3600s");
+  const prompt = await replay.intercept([{ role: "user", content: "Check the clock" }], { chatId: "chat", userId: "owner" });
+  assert.match(prompt.messages[0].content, /46 hours remaining/);
+  assert.doesNotMatch(prompt.messages[0].content, /47 hours remaining/);
+  const deadline = remaining => [{ id: "d1", action: "update", changes: [{ field: "remaining", value: remaining }] }];
+  h.addTurn("The date is now known. The alarm has three hours left.", "anchor");
+  h.setResponse(async () => ({ content: JSON.stringify(turn({ date: "2032-01-01", time: "14:00", clockSource: "explicit" }, deadline("3h"))) }));
+  await replay.schedule("chat", {}, "owner");
+  h.addTurn("The clock still reads 2 PM and the alarm says two hours.", "conflict");
+  h.setResponse(async () => ({ content: JSON.stringify(turn({ time: "14:00", clockSource: "explicit" }, deadline("bad"))) }));
+  await replay.schedule("chat", {}, "owner");
+  assert.equal((await replay.status("chat", "owner")).code, "partial");
+  h.setResponse(async () => ({ content: JSON.stringify(turn({}, deadline("2h"))) }));
+  await replay.schedule("chat", { retryPartial: true }, "owner");
+  const repaired = await replay.status("chat", "owner", true);
+  assert.equal(repaired.snapshot.world.time, "14:00");
+  assert.equal(repaired.snapshot.deadlines[0].remainingSeconds, 3 * 3600);
+  assert.equal(repaired.countdownDiagnostics[0].lastReported, "2h");
+  assert.equal(repaired.countdownDiagnostics[0].readingTurn, "conflict");
+  assert.equal(repaired.countdownDiagnostics[0].clockEvidence.source, "Explicit scene clock");
+  assert.equal(repaired.countdownDiagnostics[0].clockEvidence.turn, "conflict");
+});
+
+test("group turns use the host speaker, selected card variants and group scenario", async () => {
+  const h = harness(), ada = h.cards.get("ada");
+  ada.extensions = { alternate_fields: { description: [{ id: "pilot", content: "Ada is a pilot." }] } };
+  const bea = { ...structuredClone(CARD), id: "bea", name: "Bea", description: "Courier.", extensions: { alternate_fields: { personality: [{ id: "quiet", content: "Reserved." }] } } };
+  h.cards.set("bea", bea);
+  h.chats.get("chat").metadata = { group: true, character_ids: ["ada", "bea"],
+    alternate_field_selections: { description: "pilot" }, group_alternate_field_selections: { bea: { personality: "quiet" } },
+    group_scenario_override: { mode: "custom", content: "A dockside exchange." } };
+  const patched = (id, field, value) => ({ id, action: "update", changes: [{ field, value }] });
+  h.setResponse(async request => {
+    if (request.messages[1].content.startsWith("INITIALIZE")) {
+      const opening = modelOutput(undefined, { initialize: true });
+      const second = structuredClone(opening.characters[0]);
+      Object.assign(second, { name: "Bea", id: "c2" }); second.visible.position = "Unknown";
+      opening.characters.push(second); return { content: JSON.stringify(opening) };
+    }
+    return { content: JSON.stringify({ schemaVersion: 3, world: { action: "preserve", changes: [] }, characters: [patched("c2", "visible.activity", "Puts coat away")],
+      objectives: [], deadlines: [], relationships: [], places: [] }) };
+  });
+  await h.select(); const initial = await h.engine.loadStore("chat");
+  assert.equal(initial.sources.cards[0].description, "Ada is a pilot.");
+  assert.equal(initial.sources.cards[1].personality, "Reserved.");
+  assert.ok(initial.sources.cards.every(card => card.scenario === "A dockside exchange."));
+  h.addTurn("I put my coat away.");
+  const reply = h.messages.get("chat").at(-1); reply.extra = { character_id: "bea" };
+  await h.engine.schedule("chat", {}, "owner");
+  assert.match(h.requests.at(-1).messages[1].content, /Speaker of the completed assistant turn: c2/);
+  assert.equal((await h.engine.loadStore("chat")).current.characters[1].visible.activity, "Puts coat away");
+  const fingerprint = listEligibleTurns(h.messages.get("chat")).at(-1).fingerprint;
+  reply.extra.character_id = "ada";
+  assert.notEqual(listEligibleTurns(h.messages.get("chat")).at(-1).fingerprint, fingerprint);
+});
+
+test("setup flags missing source-backed profile sections and a private deadline warning hides its label", async () => {
+  const h = harness(), opening = modelOutput(undefined, { initialize: true });
+  opening.characters = [{ id: "c1", action: "update", changes: [{ field: "visible.dressAndLayers", value: "Blue coat" }] }];
+  opening.deadlines = [{ id: "new_d1", action: "update", name: "Hidden rendezvous", timing: "At dawn", dueAt: "Unknown",
+    status: "active", visibility: "private", remaining: "Unknown" }];
+  h.setResponse(async () => ({ content: JSON.stringify(opening) })); await h.select();
+  const status = await h.engine.status("chat", "owner");
+  assert.equal(status.code, "partial");
+  assert.deepEqual(status.partialUpdates[0].components.map(item => item.field).sort(), ["profile.identity", "profile.personality"]);
+  h.addTurn("The clock changes.");
+  h.setResponse(async () => ({ content: JSON.stringify({ schemaVersion: 3, world: { action: "preserve", changes: [] }, characters: [], places: [], objectives: [], relationships: [],
+    deadlines: [{ id: "d1", action: "update", changes: [{ field: "remaining", value: "broken" }] }] }) }));
+  await h.engine.schedule("chat", {}, "owner");
+  const drawer = await h.engine.status("chat", "owner");
+  assert.ok(!JSON.stringify(drawer).includes("Hidden rendezvous"));
+  assert.ok(drawer.partialUpdates.some(item => item.components.some(row => row.label === "Deadline")));
+  assert.equal((await h.engine.status("chat", "owner", true)).countdownDiagnostics[0].name, "Hidden rendezvous");
 });

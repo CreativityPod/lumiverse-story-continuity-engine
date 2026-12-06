@@ -100,6 +100,27 @@ test("drawer dates omit years and exact times show AM/PM with narrative descript
   } finally { h.restore(); }
 });
 
+test("the deadline drawer uses the scene's date and time format and shows the latest countdown reading", () => {
+  const h = mountHarness();
+  try {
+    const state = fixtureState();
+    state.deadlines = [{ id: "deadline:alarm", name: "Alarm", dueAt: "Unknown", timing: "48 hours from the start",
+      remaining: "47h", status: "active", visibility: "public", sourceMessageId: "card-baseline" }];
+    h.status({ snapshot: publicTrackerSnapshot(state) });
+    const rows = () => [...document.querySelectorAll(".sce-record")].find(record => record.querySelector("h4").textContent === "Alarm").textContent;
+    assert.match(rows(), /Due atUnresolved/);
+    assert.match(rows(), /Countdown47 hours remaining \(last reported\)/);
+    Object.assign(state.world, { date: "2031-12-31", time: "23:50" });
+    state.deadlines[0].dueAt = "2032-01-02T22:50";
+    const snapshot = publicTrackerSnapshot(state);
+    h.status({ snapshot });
+    assert.match(rows(), /Due atJanuary 2 at 10:50 PM \(Night\)/);
+    assert.doesNotMatch(rows(), /2032|22:50/);
+    assert.match(rows(), /Countdown47 hours remaining$/);
+    assert.equal(snapshot.deadlines[0].dueAt, "2032-01-02T22:50");
+  } finally { h.restore(); }
+});
+
 test("drawer displays age/gender and provides a scoped action for older chats", () => {
   const h = mountHarness();
   try {
@@ -234,8 +255,44 @@ test("cleanup sends the confirmation token returned by the scan", () => {
   const h = mountHarness();
   try {
     h.status(); h.button("Clean Unused Tracking Files").click(); assert.equal(h.sent.at(-1).type, "story_scan_cleanup");
-    h.backend({ type: "story_cleanup_scan", count: 3, token: "confirm", message: "Found 3 unused files" }); h.button("Delete 3 Unused Files").click();
+    const requestId = h.sent.at(-1).requestId;
+    assert.equal(h.button("Clean Unused Tracking Files").disabled, true);
+    h.backend({ type: "story_cleanup_scan", requestId, count: 3, token: "confirm", message: "Found 3 unused files" }); h.button("Delete 3 Unused Files").click();
     assert.equal(h.sent.at(-1).token, "confirm"); assert.equal(h.sent.at(-1).type, "story_cleanup_unused");
+  } finally { h.restore(); }
+});
+
+test("Actions wait for their matching replies and prevent duplicate clicks", () => {
+  const h = mountHarness();
+  try {
+    h.status();
+    const reprocess = h.button("Reprocess Latest Turn");
+    reprocess.click(); const request = h.sent.at(-1);
+    assert.equal(reprocess.disabled, true);
+    assert.equal(reprocess.getAttribute("aria-busy"), "true");
+    assert.equal(window.getComputedStyle(reprocess).opacity, "0.45");
+    h.status({ processing: false });
+    reprocess.click();
+    assert.equal(h.sent.filter(payload => payload.type === "story_reprocess").length, 1);
+    h.backend({ type: "story_action_result", requestId: "stale", chatId: "chat", ok: true, message: "Old result" });
+    assert.equal(reprocess.disabled, true);
+    h.backend({ type: "story_action_result", requestId: request.requestId, chatId: "chat", ok: true, message: "Latest turn reprocessed." });
+    assert.equal(reprocess.disabled, false);
+    assert.equal(reprocess.hasAttribute("aria-busy"), false);
+    assert.notEqual(window.getComputedStyle(reprocess).opacity, "0.45");
+
+    reprocess.click();
+    h.backend({ type: "story_action_result", requestId: h.sent.at(-1).requestId, chatId: "chat", ok: false, message: "Tracker failed" });
+    assert.equal(reprocess.disabled, false);
+    assert.match(document.body.textContent, /Tracker failed/);
+
+    const connections = h.button("Refresh Connections");
+    connections.click();
+    const refreshId = h.sent.at(-1).requestId;
+    h.backend({ type: "story_connections", requestId: refreshId, connections: [] });
+    assert.equal(connections.disabled, true);
+    h.backend({ type: "story_retrieval_connections", requestId: refreshId, connections: [] });
+    assert.equal(connections.disabled, false);
   } finally { h.restore(); }
 });
 

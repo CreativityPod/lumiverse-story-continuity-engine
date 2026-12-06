@@ -1,8 +1,8 @@
-import { TRACKER_OUTPUT_JSON_SCHEMA } from "./schemas.js";
+import { STATE_COLLECTIONS, TRACKER_OUTPUT_JSON_SCHEMA } from "./schemas.js";
 import { normalizeStoryClockValue } from "./clock.js";
 
-export const TRACKER_CONTRACT_VERSION = 11;
-export const TRACKER_COLLECTIONS = ["characters", "relationships", "places", "objectives"];
+export const TRACKER_CONTRACT_VERSION = 14;
+export const TRACKER_COLLECTIONS = STATE_COLLECTIONS;
 
 export class TrackerValidationError extends Error {
   constructor(issues) {
@@ -26,6 +26,11 @@ function trackerFields(kind) {
     }
   };
   visit(recordSchema(kind));
+  if (kind === "world") {
+    fields.set("elapsed", { type: "string" });
+    fields.set("clockSource", { type: "string", enum: ["explicit"] });
+  }
+  if (kind === "deadlines") fields.set("scheduleChange", { type: "string", enum: ["reschedule", "resolve"] });
   return fields;
 }
 
@@ -35,8 +40,10 @@ export function trackerFieldPaths(kind) {
 
 // A fixed, provider-friendly shape: absent changes preserve saved facts. No
 // optional-property/nullable-schema extensions or copied profile bodies needed.
-export function trackerPatchRecordSchema(kind, idSchema) {
-  const fields = trackerFields(kind), textFields = [...fields].filter(([, field]) => !field.enum).map(([path]) => path);
+export function trackerPatchRecordSchema(kind, idSchema, extraTextFields = []) {
+  const fields = trackerFields(kind);
+  for (const field of extraTextFields) fields.set(field, { type: "string" });
+  const textFields = [...fields].filter(([, field]) => !field.enum).map(([path]) => path);
   const changeSchema = (names, value) => ({ type: "object", additionalProperties: false,
     properties: { field: { type: "string", enum: names }, value }, required: ["field", "value"] });
   const branches = [changeSchema(textFields, { type: "string" }), ...[...fields].filter(([, field]) => field.enum)
@@ -102,7 +109,9 @@ export function expandTrackerRecord(candidate, kind, prior, identity = {}) {
         else target[key] = normalizeChoice(structuredClone(value), node.properties[key], path, target[key]);
       }
     };
-    merge(result, candidate, schema);
+    const properties = { ...schema.properties };
+    if (kind === "world" || kind === "deadlines") for (const [path, field] of trackerFields(kind)) properties[path] ??= field;
+    merge(result, candidate, { properties });
   }
   if (kind !== "world") result.id = candidate.id;
   return result;

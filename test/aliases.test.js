@@ -1,12 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAliasRegistry, encodeModelState, encodeModelSources, encodeModelReferences, modelAliasCatalog, aliasOutputSchema, decodeModelOutput } from "../src/aliases.js";
-import { trackerStateForLlm, materializeTrackerOutput, validateState } from "../src/schemas.js";
+import { createAliasRegistry, encodeModelState, encodeModelSources, encodeModelReferences, modelAliasCatalog, aliasOutputSchema, decodeModelOutput, materializeModelResponse } from "../src/aliases.js";
+import { trackerStateForLlm, materializeTrackerOutput, validateState, publicTrackerSnapshot, remapStateSources } from "../src/schemas.js";
 import { buildRoleplayContext, buildRoutineTrackerContext } from "../src/context.js";
 import { SOURCES, fixtureState, character, modelOutput } from "./fixtures.js";
 
 const GUID = "12345678-1234-4321-8765-123456789abc";
 const LORE_GUID = "abcdefgh-1234-4321-8765-123456789abc";
+test("relative countdowns cross midnight and retain portable evidence after expiry", () => {
+  const baseline = fixtureState();
+  Object.assign(baseline.world, { date: "Day 2", time: "23:30" });
+  baseline.deadlines = [{ id: "deadline:alarm", name: "Alarm", dueAt: "Unknown", remaining: "47h", timing: "48-hour allowance",
+    visibility: "public", status: "active", sourceMessageId: "card-baseline" }];
+  const apply = (state, turn, world, deadlines = []) => materializeModelResponse({ schemaVersion: 3, world,
+    characters: [], places: [], relationships: [], objectives: [], deadlines }, createAliasRegistry(SOURCES, state), { sourceMessageId: turn });
+  const observed = apply(baseline, "read", { action: "preserve", changes: [] },
+    [{ id: "d1", action: "update", changes: [{ field: "remaining", value: "47h" }] }]);
+  const after = apply(observed, "elapsed", { action: "update", changes: [{ field: "elapsed", value: "1h" }] });
+  assert.equal(after.world.date, "Day 3");
+  assert.equal(after.world.time, "00:30");
+  assert.equal(publicTrackerSnapshot(after).deadlines[0].remainingSeconds, 46 * 3600);
+  const expired = apply(after, "expiry", { action: "update", changes: [{ field: "elapsed", value: "49h" }] });
+  assert.equal(expired.deadlines[0].elapsedSinceReading, `${50 * 3600}s`);
+  assert.equal(publicTrackerSnapshot(expired).deadlines[0].remainingSeconds, 0);
+  const fork = remapStateSources(expired, new Map([["read", "fork-read"], ["expiry", "fork-expiry"]]));
+  assert.equal(fork.deadlines[0].readingSourceMessageId, "fork-read");
+  assert.equal(fork.deadlines[0].sourceMessageId, "fork-expiry");
+  assert.throws(() => remapStateSources(expired, new Map([["expiry", "fork-expiry"]])), /provenance/);
+  const portable = remapStateSources(fork, new Map(), "initial-setup");
+  assert.equal(portable.deadlines[0].readingSourceMessageId, "initial-setup");
+  assert.doesNotMatch(JSON.stringify([publicTrackerSnapshot(fork), trackerStateForLlm(fork)]), /fork-read|fork-expiry|elapsedSinceReading/);
+});
+
 function castState() {
   const state = fixtureState();
   const npc = character(`npc:${GUID}`, "npc"); npc.name = "Mira"; npc.visible.position = "Observatory";
@@ -176,4 +201,30 @@ test("explicit creation keeps distinct same-name characters separate", () => {
   const output = modelOutput(proposed, { previousState: previous });
   const next = materializeTrackerOutput(decodeModelOutput(output, createAliasRegistry(SOURCES, previous, { allocateId: () => "distinct" })), previous, "a1");
   assert.equal(next.characters[0].id, "char:ada"); assert.equal(next.characters[1].id, "npc:distinct"); assert.equal(next.characters[1].role, "npc");
+});
+
+test("terminal objectives and deadlines retain their identities and free active capacity", () => {
+  const previous = fixtureState();
+  for (let i = 1; i <= 12; i++) {
+    previous.objectives.push({ id: `objective:${i}`, ownerId: "char:ada", objective: `Task ${i}`, timing: "Today", status: "active", sourceMessageId: "a1" });
+    previous.deadlines.push({ id: `deadline:${i}`, name: `Timer ${i}`, dueAt: "Unknown", timing: "Today", remaining: "1h", status: "active", visibility: "public", sourceMessageId: "a1" });
+  }
+  const registry = createAliasRegistry(SOURCES, previous);
+  const patch = (id, fields) => ({ id, action: "update", changes: Object.entries(fields).map(([field, value]) => ({ field, value })) });
+  const output = { schemaVersion: 3, world: { action: "preserve", changes: [] }, characters: [], places: [], relationships: [],
+    objectives: [patch("new_o1", { ownerId: "c1", objective: "Next task", status: "active" })],
+    deadlines: [patch("new_d1", { name: "Next alarm", remaining: "10m" })] };
+  const apply = () => materializeTrackerOutput(decodeModelOutput(output, registry), previous, "a2");
+  assert.throws(apply, /Too many active/);
+  for (let i = 1; i <= 12; i++) {
+    output.objectives.unshift(patch(`o${i}`, { status: "completed" }));
+    output.deadlines.unshift(patch(`d${i}`, { status: "cancelled" }));
+  }
+  const state = apply();
+  assert.equal(state.deadlines.length, 13); assert.equal(state.objectives.length, 13);
+  assert.equal(state.deadlines[0].id, "deadline:1"); assert.equal(state.deadlines[0].status, "cancelled");
+  assert.equal(state.objectives[0].id, "objective:1"); assert.equal(state.objectives[0].status, "completed");
+  const routine = buildRoutineTrackerContext({ previousState: state, sources: SOURCES, userText: "Continue" });
+  assert.equal(routine.state.deadlines.length, 1); assert.equal(routine.state.objectives.length, 1);
+  assert.ok(createAliasRegistry(SOURCES, state).creation.has("new_d1"));
 });
