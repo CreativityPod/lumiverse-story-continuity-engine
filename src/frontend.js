@@ -1,4 +1,5 @@
 import { formatDeadlineRemaining, formatStoryClockValue } from "./clock.js";
+import { createCastVoicesUI } from "./cast-voices-ui.js";
 
 const STORY_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4z"/><path d="M20 4h-4a3 3 0 0 0-3 3v14a4 4 0 0 1 4-3h3z"/><path d="M7 8h3M7 12h3M16 8h1M16 12h1"/></svg>';
 const STORY_WIDGET_ICON = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 64 64" fill="none" aria-hidden="true" focusable="false">
@@ -30,9 +31,17 @@ export function setup(ctx) {
   let fillMissingSceneDetails = false, sceneChoiceDirty = false;
   let progressTimer = null, progressReceivedAt = 0;
   const element = (tag, className, text) => { const el = document.createElement(tag); if (className) el.className = className; if (text !== undefined) el.textContent = text; return el; };
+  const button = (root, text, action, primary = false) => { const btn = element("button", `sce-button${primary ? " sce-primary" : ""}`, text); btn.type = "button"; btn.addEventListener("click", action); root.append(btn); return btn; };
   const send = payload => ctx.sendToBackend({ chatId: activeChatId, ...payload });
   const requestStatus = () => send({ type: "story_get_status", includePrivate: showPrivate });
   const removeStyle = ctx.dom.addStyle(`
+    .sce-cast-fields{border:0;padding:0;margin:0;display:grid;gap:10px;min-width:0}.sce-cast-fields:disabled{opacity:.58}
+    .sce-cast-defaults,.sce-cast-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:7px}
+    .sce-cast-library{border:1px solid var(--lumiverse-border);border-radius:9px;padding:9px}.sce-cast-tools{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.sce-cast-tools>.sce-control{width:auto;flex:1 1 120px;min-width:0}
+    .sce-cast-voice{display:flex;align-items:center;gap:6px;padding:6px 7px;border:1px solid var(--lumiverse-border);border-radius:8px}.sce-cast-voice>div{flex:1;min-width:0;overflow-wrap:anywhere}.sce-cast-voice small{display:block}.sce-cast-voice .sce-button{padding:5px;font-size:.72rem}
+    .sce-cast-switch{appearance:none;flex:none;width:34px;height:30px;margin:0;position:relative}.sce-cast-switch:before{content:"";position:absolute;inset:6px 0;background:var(--lumiverse-bg-elevated,var(--lumiverse-bg));border:1px solid var(--lumiverse-border);border-radius:15px}.sce-cast-switch:after{content:"";position:absolute;top:9px;left:3px;width:12px;height:12px;background:var(--lumiverse-text-muted);border-radius:50%}.sce-cast-switch:checked:before{background:var(--lumiverse-primary);border-color:var(--lumiverse-primary)}.sce-cast-switch:checked:after{left:19px;background:var(--lumiverse-text-on-primary,#fff)}
+    .sce-cast-profile{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;align-items:center;font-size:.78rem}.sce-cast-playback-notice{font-size:.76rem;color:var(--lumiverse-warning,#c89b62)}
+    button[data-sce-cast-playing]{position:relative}button[data-sce-cast-playing] svg{visibility:hidden}button[data-sce-cast-playing]:after{content:"";position:absolute;left:50%;top:50%;width:10px;height:10px;transform:translate(-50%,-50%);background:currentColor;border-radius:2px;pointer-events:none}
     .sce-panel{display:grid;gap:16px;color:var(--lumiverse-text);font-size:.85rem}
     .sce-section{display:grid;gap:10px;border-bottom:1px solid var(--lumiverse-border);padding-bottom:14px}
     .sce-heading{font-size:.86rem;font-weight:600;margin:0}.sce-status-row{display:flex;justify-content:space-between;gap:10px}
@@ -135,7 +144,7 @@ export function setup(ctx) {
       const method = { switch: "mountSwitch", checkbox: "mountCheckbox", select: "mountSelect", number: "mountNumericInput" }[kind];
       const handle = ctx.components[method](slot, { ...props, ...(kind === "switch" || kind === "checkbox" ? { checked: value } : { value }), ariaLabel: label, onChange });
       mounts.push(handle);
-      return { get: () => handle.getValue(), set: next => handle.update(kind === "switch" || kind === "checkbox" ? { checked: next } : { value: next }), options: next => handle.update({ options: next }) };
+      return { get: () => handle.getValue(), set: next => handle.update(kind === "switch" || kind === "checkbox" ? { checked: next } : { value: next }), options: next => handle.update({ options: next }), disable: next => handle.update({ disabled: next }) };
     }
     const input = element(kind === "select" ? "select" : "input", kind === "switch" || kind === "checkbox" ? "" : "sce-control");
     input.setAttribute("aria-label", label);
@@ -147,7 +156,7 @@ export function setup(ctx) {
     if (kind === "select") options(props.options ?? []);
     const set = next => { if (kind === "switch" || kind === "checkbox") input.checked = next; else input.value = next; };
     set(value); input.addEventListener("change", () => onChange(kind === "switch" || kind === "checkbox" ? input.checked : input.value)); slot.append(input);
-    return { get: () => kind === "switch" || kind === "checkbox" ? input.checked : kind === "number" ? Number(input.value) : input.value, set, options };
+    return { get: () => kind === "switch" || kind === "checkbox" ? input.checked : kind === "number" ? Number(input.value) : input.value, set, options, disable: next => { input.disabled = next; } };
   }
   const enabled = control("switch", settings, "Tracking enabled", true);
   const widgetPreference = control("switch", settings, "Show Widget", true, {}, value => {
@@ -177,6 +186,8 @@ export function setup(ctx) {
   if (native) { badge = ctx.components.mountBadge(badgeSlot, { text: "Checking", color: "neutral", size: "pill" }); mounts.push(badge); }
   else { const text = element("span", "sce-hint", "Checking"); badgeSlot.append(text); badge = { update: props => { text.textContent = props.text; } }; }
 
+  const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus });
+  cleanups.push(() => castVoices.destroy());
   const snapshotSection = section("Continuity snapshot"), snapshotContent = element("div", "sce-field"), previewNotice = element("div", "sce-hint");
   previewNotice.hidden = true; snapshotSection.append(previewNotice, snapshotContent);
   const actionSection = section("Actions"), actions = element("div", "sce-actions"), feedback = element("div", "sce-hint"); feedback.setAttribute("aria-live", "polite"); actionSection.append(actions, feedback);
@@ -190,7 +201,6 @@ export function setup(ctx) {
     diagnosticText.textContent = ""; diagnosticDetails.hidden = !showPrivate;
     privateText.textContent = showPrivate ? "Loading private state…" : "Private state is hidden."; requestStatus();
   }); privateBody.append(privateText, diagnosticDetails);
-  const button = (root, text, action, primary = false) => { const btn = element("button", `sce-button${primary ? " sce-primary" : ""}`, text); btn.type = "button"; btn.addEventListener("click", action); root.append(btn); return btn; };
   const actionReply = { story_save_config: "story_config_saved", story_get_connections: "story_connections",
     story_get_retrieval_connections: "story_retrieval_connections", story_scan_cleanup: "story_cleanup_scan" };
   function actionButton(label, pendingText, buildRequests, { primary = false, chatScoped = false } = {}) {
@@ -348,6 +358,7 @@ export function setup(ctx) {
     updateButtons();
   }
   function renderSnapshot(snapshot) {
+    castVoices.clearProfiles();
     snapshotContent.replaceChildren();
     if (!snapshot) { snapshotContent.append(element("div", "sce-hint", "No tracked scene is available yet.")); return; }
     const labels = { age: "Age", gender: "Gender", date: "Date", time: "Time", weather: "Weather", location: "Location", immediateContext: "Context", proximityAndContact: "Proximity / contact", sceneStatus: "Scene",
@@ -358,6 +369,7 @@ export function setup(ctx) {
         const row = element("dl", "sce-row"); row.style.margin = "0"; row.append(element("dt", "", labels[key] ?? key), element("dd", "", String(value))); root.append(row);
       }
       snapshotContent.append(root);
+      return root;
     };
     record("World and current scene", { ...snapshot.world, date: formatStoryClockValue("date", snapshot.world.date), time: formatStoryClockValue("time", snapshot.world.time) });
     for (const { name, dueAt, timing, remainingSeconds, remainingIsReading } of snapshot.deadlines ?? []) {
@@ -368,7 +380,11 @@ export function setup(ctx) {
       record(name, { "Due at": due,
         ...(unresolved ? { Timing: timing } : {}), Countdown: countdown && remainingIsReading ? `${countdown} (last reported)` : countdown });
     }
-    for (const char of snapshot.characters ?? []) record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`, { age: char.age, gender: char.gender, ...char.appearance, ...char.visible });
+    for (const char of snapshot.characters ?? []) {
+      const profile = record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`, { age: char.age, gender: char.gender, ...char.appearance, ...char.visible });
+      castVoices.addProfile(profile, char);
+    }
+    castVoices.renderProfiles();
     const names = new Map((snapshot.characters ?? []).map(char => [char.id, char.name]));
     for (const rel of snapshot.relationships ?? []) record(`${names.get(rel.fromId) ?? rel.fromId} → ${names.get(rel.toId) ?? rel.toId}`, { Relationship: rel.publicStatus });
     for (const place of snapshot.places ?? []) record(place.name, { description: place.description, currentState: place.currentState, connections: place.connections });
@@ -403,6 +419,7 @@ export function setup(ctx) {
     }
     setupFeedback.hidden = status.setupProgress?.status === "running";
     latestStatus = status;
+    castVoices.showStatus(status);
     progressReceivedAt = Date.now(); syncProgressTimer(); renderSetupProgress();
     if (!sceneChoiceDirty) fillMissingSceneDetails = status.fillMissingSceneDetails === true;
     widgetConfig = { ...status.config };
@@ -469,7 +486,7 @@ export function setup(ctx) {
     if (chatId === activeChatId) return;
     clearSetupChoices();
     stopProgressTimer(); drawerProgress.root.hidden = true; drawerProgress.details.open = false; drawerProgress.error.textContent = "";
-    activeChatId = chatId; routeGeneration++; latestStatus = null; pendingSetup = null; downloadText = null; download.hidden = true; startupFeedback = "";
+    activeChatId = chatId; castVoices.setChat(chatId); routeGeneration++; latestStatus = null; pendingSetup = null; downloadText = null; download.hidden = true; startupFeedback = "";
     generationBusy = false; dirty = false; lastPrivateRevision = -1; cleanupToken = null; fillMissingSceneDetails = false; sceneChoiceDirty = false;
     cleanupButton.textContent = cleanupLabel; feedback.textContent = "";
     privateText.textContent = showPrivate ? "Loading private state…" : "Private state is hidden.";
@@ -482,6 +499,7 @@ export function setup(ctx) {
     updateButtons(); requestStatus();
   }
   cleanups.push(ctx.onBackendMessage(payload => {
+    if (payload?.type?.startsWith("story_cast_voice")) { castVoices.receive(payload); return; }
     const pending = pendingActions.get(payload?.requestId);
     const actionFailed = payload?.type === "story_action_result" && payload.ok === false;
     const actionReplyReceived = pending && (!payload.chatId || pending.chatId === undefined || payload.chatId === pending.chatId)
@@ -509,10 +527,10 @@ export function setup(ctx) {
   }));
   cleanups.push(ctx.events.on("CHAT_SWITCHED", payload => changeChat(typeof payload?.chatId === "string" ? payload.chatId : null)));
   cleanups.push(ctx.events.on("CHAT_DELETED", payload => { if ((payload?.id ?? payload?.chatId) === activeChatId) changeChat(null); }));
-  for (const name of ["GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED"]) cleanups.push(ctx.events.on(name, payload => { if (payload?.chatId === activeChatId) { generationBusy = name === "GENERATION_STARTED"; updateButtons(); } }));
-  for (const name of ["MESSAGE_SENT", "MESSAGE_EDITED", "MESSAGE_DELETED", "MESSAGE_SWIPED"]) cleanups.push(ctx.events.on(name, payload => { if (activeChatId && payload?.chatId === activeChatId) requestStatus(); }));
+  for (const name of ["GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED"]) cleanups.push(ctx.events.on(name, payload => { if (payload?.chatId === activeChatId) { generationBusy = name === "GENERATION_STARTED"; updateButtons(); if (name === "GENERATION_ENDED") castVoices.autoPlay(payload); } }));
+  for (const name of ["MESSAGE_SENT", "MESSAGE_EDITED", "MESSAGE_DELETED", "MESSAGE_SWIPED", "SWIPE_EDITED"]) cleanups.push(ctx.events.on(name, payload => { if (activeChatId && payload?.chatId === activeChatId) { castVoices.messageChanged(name, payload); requestStatus(); } }));
   for (const name of ["CHARACTER_MESSAGE_RENDERED", "USER_MESSAGE_RENDERED"]) cleanups.push(ctx.events.on(name, payload => { if (payload?.chatId === activeChatId && payload.messageId === latestStatus?.setupTargetMessageId) renderSetupChoices(); }));
-  cleanups.push(tab.onActivate(requestStatus));
+  cleanups.push(tab.onActivate(() => { requestStatus(); castVoices.activate(); }));
   ctx.ready();
   try { if (typeof ctx.getActiveChat === "function") changeChat(ctx.getActiveChat()?.chatId ?? null); else requestStatus(); } catch { requestStatus(); }
   send({ type: "story_get_connections" });

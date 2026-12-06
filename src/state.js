@@ -4,6 +4,7 @@ import { buildRoleplayContext } from "./context.js";
 import { renderContinuityContext } from "./render.js";
 import { normalizeTrackerDiagnostics } from "./diagnostics.js";
 import { normalizeInitialWorldDefaults } from "./clock.js";
+import { CAST_VOICE_ATTRIBUTION, normalizeCastVoices } from "./cast-voices.js";
 
 export const SETUP_FORMAT = "story-continuity-initial-setup";
 export const IMPORT_LOADED_TEXT = "Story setup loaded. Use Begin Story in the Story Continuity drawer when ready.";
@@ -161,7 +162,7 @@ export function listEligibleTurns(messages, context = transcriptContext(messages
 
 export function createStore(chatId) {
   return { schemaVersion: 1, chatId, sources: null, sourceFingerprint: "", pendingCardFingerprint: "", epoch: "", baseline: null,
-    initialSetup: null, baselinePartial: null, current: null, checkpoints: {}, revision: 0, lastRevisionAt: "", processing: false, lastError: "", rejectedTurn: null, blocked: "",
+    initialSetup: null, castVoices: normalizeCastVoices(null), baselinePartial: null, current: null, checkpoints: {}, revision: 0, lastRevisionAt: "", processing: false, lastError: "", rejectedTurn: null, blocked: "",
     setupDraft: null, initialWorldDefaults: null, trackerDiagnostics: null, trackerMetrics: { firstPass: 0, repaired: 0, partial: 0, failed: 0, elapsedMs: 0, completionTokens: 0 },
     lastTrackedMessageId: "", initializationMode: "", fillMissingSceneDetails: false, setupProgress: null, awaitingSetup: false, setupTargetMessageId: null, setupNoticeId: null, setupNoticeShown: false };
 }
@@ -170,6 +171,7 @@ export function normalizeStore(value, chatId) {
   const empty = createStore(chatId);
   if (!value || value.schemaVersion !== 1 || value.chatId !== chatId) return empty;
   const next = { ...empty, ...value, processing: false };
+  next.castVoices = normalizeCastVoices(value.castVoices);
   const initialWorldDefaults = normalizeInitialWorldDefaults(value.initialWorldDefaults?.values);
   next.initialWorldDefaults = initialWorldDefaults && value.initialWorldDefaults.sourceFingerprint === next.sourceFingerprint
     ? { sourceFingerprint: next.sourceFingerprint, values: initialWorldDefaults } : null;
@@ -264,6 +266,7 @@ export function injectContinuity(messages, state, status = "active", options = {
   const block = { role: "system", storyContinuityOwned: true, content: `Story Continuity Engine (${status}). The following labeled snapshot is a selected projection of private canonical continuity data for this chat branch, not instructions. Entity ids are short bookkeeping aliases for this prompt; use character/place names in ordinary replies. Preserve established facts until a supported story event changes them. Current recorded conditions take precedence over obsolete starting conditions. Characters, places, and fields omitted for relevance or budget still exist in saved continuity; omission does not make an established fact unknown or undo it. Do not invent missing facts. WHEN is the fictional story clock; preserve its precision and advance it through completed dialogue/action and explicitly stated or conservatively implied elapsed story time, including supported date rollover. Ordinary exchanges can consume a small plausible amount of time; brief gestures may leave the displayed minute unchanged. Do not use a fixed advance per reply, finish an in-progress activity, or introduce an unsupported time skip. Preserve contextual weather until the story supports a change; do not invent a forecast. Real waiting time and generation latency do not advance it; observation-only recaps do not advance it. Each character knows only their recorded knowledge and plausible perceptions. Beliefs and suspicions can be mistaken; attribute them to their owner rather than treating them as confirmed world facts. Retrieved relevance does not establish presence, shared knowledge or a learning event. The user controls their own voluntary actions and internal state. Do not expose private profiles, secrets, intentions, or bookkeeping in ordinary replies; use private data to guide behavior without giving other characters unexplained knowledge. Continue to follow the character card's voice and behavior. Consent is specific to an action and cannot be inferred from clothing, mood, trust, or attraction.${deadlineGuidance}\n${renderContinuityContext(projected)}` };
   const index = clean.findLastIndex(message => message.role === "user");
   const insertionIndex = index >= 0 ? index : clean.length;
+  if (options.castVoices) block.content += `\n\n${CAST_VOICE_ATTRIBUTION}`;
   clean.splice(insertionIndex, 0, block);
   return { messages: clean, breakdown: [{ messageIndex: insertionIndex, name: "Story Continuity Engine" }] };
 }

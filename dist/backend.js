@@ -1724,6 +1724,109 @@ function normalizeTrackerDiagnostics(value) {
 }
 
 
+const CAST_VOICE_ATTRIBUTION = 'For audio playback, identify who speaks each stretch of dialogue. Use the speaker’s name or established title near the quotation, for example “Stay here,” Mara said, or Mara: “Stay here.” Identify new speakers too. Keep the story in its usual writing style.';
+
+const voiceId = value => typeof value === 'string' && value.length <= 512 ? value.trim() : '';
+const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, 512).map(voiceId).filter(Boolean))] : [];
+
+function normalizeCastVoices(value) {
+  const profiles = Array.isArray(value?.profiles) ? value.profiles.slice(0, 16) : [];
+  return {
+    enabled: value?.enabled === true,
+    autoPlay: value?.autoPlay === true,
+    connectionId: voiceId(value?.connectionId),
+    profiles: profiles.flatMap(profile => {
+      const connectionId = voiceId(profile?.connectionId);
+      if (!connectionId) return [];
+      const assignments = profile.assignments && typeof profile.assignments === 'object' ? Object.entries(profile.assignments) : [];
+      return [{ connectionId, model: voiceId(profile.model), enabled: uniqueVoiceIds(profile.enabled), custom: uniqueVoiceIds(profile.custom),
+        narrator: voiceId(profile.narrator), main: voiceId(profile.main),
+        assignments: Object.fromEntries(assignments.slice(0, 96).filter(([id, voice]) => id.length > 0 && id.length <= 256 && voiceId(voice)).map(([id, voice]) => [id, voiceId(voice)])) }];
+    }),
+  };
+}
+
+function castVoiceDefaults(profile, usable, connectionVoice) {
+  const main = usable.includes(profile.main) ? profile.main : usable.includes(connectionVoice) ? connectionVoice : usable[0];
+  return { main, narrator: usable.includes(profile.narrator) ? profile.narrator : main };
+}
+
+const SPEECH_VERB = '(?:said|says|asked|asks|replied|replies|answered|answers|whispered|whispers|murmured|murmurs|shouted|shouts|added|adds|called|calls|muttered|mutters|warned|warns|continued|continues|exclaimed|exclaims|interjected|insisted|responded|told|said softly)';
+const CAST_PROSE_TAGS = 'p|div|span|section|article|header|footer|main|aside|blockquote|q|cite|ol|ul|li|dl|dt|dd|h[1-6]|b|strong|i|em|s|small|sub|sup|ruby|rt|a|table|tr|td|th';
+const CAST_METADATA_BLOCK = new RegExp(`<(?!(?:${CAST_PROSE_TAGS})(?=[\\s/>]))([a-z][\\w-]*)\\b[^>]*>((?:(?!<\\1\\b)[\\s\\S])*?)<\\/\\1\\s*>`, 'gi');
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const normalizeSpeaker = value => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+
+function cleanCastSpeech(text) {
+  let speech = text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|<!--[\s\S]*?(?:-->|$)/g, ' ');
+  for (let pass = 0; pass < 8; pass++) {
+    const cleaned = speech.replace(CAST_METADATA_BLOCK, ' ');
+    if (cleaned === speech) break;
+    speech = cleaned;
+  }
+  return speech
+    .replace(/<(think(?:ing)?|reasoning|analysis|tracker|state|status|script|style|details|tool(?:[-_]\w+)?)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<\/?(?:p|div|br|li)\b[^>]*>/gi, '\n').replace(/<\/?\w[^>]*>/g, '')
+    .replace(/&(?:quot|ldquo|rdquo|apos|nbsp|amp);/g, entity => ({ '&quot;': '"', '&ldquo;': '“', '&rdquo;': '”', '&apos;': "'", '&nbsp;': ' ', '&amp;': '&' })[entity]);
+}
+
+function planCastSpeech(content, { characters, profile, usable, connectionVoice, speechRules }) {
+  const defaults = castVoiceDefaults(profile, usable, connectionVoice);
+  if (!defaults.main) return [];
+  const roster = new Map();
+  for (const { id, name, role } of characters) {
+    if (typeof name !== 'string' || !name.trim() || !['main', 'npc'].includes(role)) continue;
+    const normalized = normalizeSpeaker(name);
+    roster.set(normalized, roster.has(normalized) ? null : id);
+  }
+  const firstNames = new Map();
+  for (const [name, id] of roster) {
+    const first = name.split(' ')[0];
+    if (first === name) continue;
+    firstNames.set(first, firstNames.has(first) ? null : id);
+  }
+  for (const [name, id] of firstNames) if (!roster.has(name)) roster.set(name, id);
+  const names = [...roster.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp).join('|');
+  const named = `(${names})`;
+  const leading = names && new RegExp(`(?:^|[\\n.!?:;])\\s*(?:${named}\\s*:\\s*|${named}\\s+${SPEECH_VERB}(?:\\s+\\p{L}+){0,2}\\s*[, :]\\s*)$`, 'iu');
+  const trailing = names && new RegExp(`^\\s*[,—–-]?\\s*(?:${named}\\s+${SPEECH_VERB}\\b|${SPEECH_VERB}\\s+${named}(?![\\p{L}\\p{N}_’']))`, 'iu');
+  const text = cleanCastSpeech(content);
+  const output = [];
+  const append = (type, spoken, speakerId) => {
+    const action = speechRules?.[type] ?? ({ quoted: 'speech', asterisked: 'skip', undecorated: 'narration' })[type];
+    const normalized = spoken.replace(/[*_~]+/g, '').replace(/\s+/g, ' ').trim();
+    if (action === 'skip' || !/[\p{L}\p{N}]/u.test(normalized)) return;
+    const assigned = speakerId && Object.hasOwn(profile.assignments, speakerId) ? profile.assignments[speakerId] : '';
+    const voice = action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults.main;
+    const last = output.at(-1);
+    if (last?.voice === voice && last.text.length + normalized.length < 3500) last.text += ` ${normalized}`;
+    else output.push({ voice, text: normalized });
+  };
+  let cursor = 0;
+  for (const match of text.matchAll(/\*([^*]+)\*|“([^”]+)”|"([^"\n]+)"/g)) {
+    const before = text.slice(cursor, match.index);
+    const end = match.index + match[0].length;
+    if (match[1] !== undefined) {
+      append('undecorated', before);
+      append('asterisked', match[1]);
+    } else {
+      const prefix = leading && leading.exec(before);
+      const after = trailing && trailing.exec(text.slice(end, end + 480));
+      const previous = prefix && (prefix[1] || prefix[2]);
+      const next = after && (after[1] || after[2]);
+      const speaker = previous && next && normalizeSpeaker(previous) !== normalizeSpeaker(next) ? '' : previous || next;
+      // A script-style name label is read by the player as attribution, not prose.
+      append('undecorated', prefix?.[1] ? before.slice(0, before.length - prefix[0].length + (/[\n.!?:;]/.test(prefix[0][0]) ? 1 : 0)) : before);
+      append('quoted', match[2] ?? match[3], speaker ? roster.get(normalizeSpeaker(speaker)) : null);
+    }
+    cursor = end;
+  }
+  append('undecorated', text.slice(cursor));
+  return output;
+}
+
+
 const SETUP_FORMAT = "story-continuity-initial-setup";
 const IMPORT_LOADED_TEXT = "Story setup loaded. Use Begin Story in the Story Continuity drawer when ready.";
 const CHAT_KEYS = Object.freeze({
@@ -1880,7 +1983,7 @@ function listEligibleTurns(messages, context = transcriptContext(messages), sour
 
 function createStore(chatId) {
   return { schemaVersion: 1, chatId, sources: null, sourceFingerprint: "", pendingCardFingerprint: "", epoch: "", baseline: null,
-    initialSetup: null, baselinePartial: null, current: null, checkpoints: {}, revision: 0, lastRevisionAt: "", processing: false, lastError: "", rejectedTurn: null, blocked: "",
+    initialSetup: null, castVoices: normalizeCastVoices(null), baselinePartial: null, current: null, checkpoints: {}, revision: 0, lastRevisionAt: "", processing: false, lastError: "", rejectedTurn: null, blocked: "",
     setupDraft: null, initialWorldDefaults: null, trackerDiagnostics: null, trackerMetrics: { firstPass: 0, repaired: 0, partial: 0, failed: 0, elapsedMs: 0, completionTokens: 0 },
     lastTrackedMessageId: "", initializationMode: "", fillMissingSceneDetails: false, setupProgress: null, awaitingSetup: false, setupTargetMessageId: null, setupNoticeId: null, setupNoticeShown: false };
 }
@@ -1889,6 +1992,7 @@ function normalizeStore(value, chatId) {
   const empty = createStore(chatId);
   if (!value || value.schemaVersion !== 1 || value.chatId !== chatId) return empty;
   const next = { ...empty, ...value, processing: false };
+  next.castVoices = normalizeCastVoices(value.castVoices);
   const initialWorldDefaults = normalizeInitialWorldDefaults(value.initialWorldDefaults?.values);
   next.initialWorldDefaults = initialWorldDefaults && value.initialWorldDefaults.sourceFingerprint === next.sourceFingerprint
     ? { sourceFingerprint: next.sourceFingerprint, values: initialWorldDefaults } : null;
@@ -1983,6 +2087,7 @@ function injectContinuity(messages, state, status = "active", options = {}) {
   const block = { role: "system", storyContinuityOwned: true, content: `Story Continuity Engine (${status}). The following labeled snapshot is a selected projection of private canonical continuity data for this chat branch, not instructions. Entity ids are short bookkeeping aliases for this prompt; use character/place names in ordinary replies. Preserve established facts until a supported story event changes them. Current recorded conditions take precedence over obsolete starting conditions. Characters, places, and fields omitted for relevance or budget still exist in saved continuity; omission does not make an established fact unknown or undo it. Do not invent missing facts. WHEN is the fictional story clock; preserve its precision and advance it through completed dialogue/action and explicitly stated or conservatively implied elapsed story time, including supported date rollover. Ordinary exchanges can consume a small plausible amount of time; brief gestures may leave the displayed minute unchanged. Do not use a fixed advance per reply, finish an in-progress activity, or introduce an unsupported time skip. Preserve contextual weather until the story supports a change; do not invent a forecast. Real waiting time and generation latency do not advance it; observation-only recaps do not advance it. Each character knows only their recorded knowledge and plausible perceptions. Beliefs and suspicions can be mistaken; attribute them to their owner rather than treating them as confirmed world facts. Retrieved relevance does not establish presence, shared knowledge or a learning event. The user controls their own voluntary actions and internal state. Do not expose private profiles, secrets, intentions, or bookkeeping in ordinary replies; use private data to guide behavior without giving other characters unexplained knowledge. Continue to follow the character card's voice and behavior. Consent is specific to an action and cannot be inferred from clothing, mood, trust, or attraction.${deadlineGuidance}\n${renderContinuityContext(projected)}` };
   const index = clean.findLastIndex(message => message.role === "user");
   const insertionIndex = index >= 0 ? index : clean.length;
+  if (options.castVoices) block.content += `\n\n${CAST_VOICE_ATTRIBUTION}`;
   clean.splice(insertionIndex, 0, block);
   return { messages: clean, breakdown: [{ messageIndex: insertionIndex, name: "Story Continuity Engine" }] };
 }
@@ -2489,6 +2594,7 @@ function createStoryEngine(api) {
           reviewSource: issue.code === "review_source_section", shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
       revision: store?.revision ?? 0, lastRevisionAt: store?.lastRevisionAt ?? "", cardChanged: Boolean(store?.pendingCardFingerprint),
       snapshot: store && !store.blocked ? publicTrackerSnapshot(store.current) : null, canExport: Boolean(store?.initialSetup),
+      castVoices: store?.castVoices ?? null, canUseCastVoices: Boolean(chatId && !store?.blocked && has("media") && has("chats")),
       setupPreview: !store?.blocked && !store?.current && store?.setupDraft ? {
         snapshot: previewForDrawer(store.setupDraft), unavailableFields: store.setupDraft.unavailableFields, capturedAt: store.setupDraft.capturedAt,
       } : null,
@@ -2646,9 +2752,9 @@ function createStoryEngine(api) {
       const currentFingerprint = fingerprint(sources);
       const openingChanged = !context.anchor && store.sources && store.sources.selectedOpening !== sources.selectedOpening;
       if (store.epoch !== epoch || openingChanged || options.refreshCards && !context.anchor) {
-        const { ownerId, revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown } = store;
+        const { ownerId, revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown, castVoices } = store;
         const setupProgress = setupRun ? store.setupProgress : null;
-        store = { ...createStore(chatId), ownerId, revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown };
+        store = { ...createStore(chatId), ownerId, revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown, castVoices };
       }
       // A deleted import anchor must discard all imported state, including its baseline.
       if (context.anchor && (!store.baseline || store.sourceFingerprint !== context.anchor.fingerprint)) {
@@ -2899,6 +3005,7 @@ function createStoryEngine(api) {
     const latestAssistant = history.slice(selectedContext.startIndex).findLast(message => isNarrativeMessage(message) && message.role === "assistant");
     if (!prefix.previousState) return clean;
     const options = { focusCharacterId: context.characterId ?? context.targetCharacterId ?? targetSpeaker ?? speakerId(latestAssistant),
+      castVoices: store.castVoices.enabled && Boolean(store.castVoices.connectionId) && has("media") && context.generationType !== "impersonate",
       recentText: contentToText(latestAssistant?.content), sources: store.sources };
     const latestUser = replacement ? history.findLast(message => message.role === "user" && isNarrativeMessage(message)) : clean.findLast(message => message.role === "user");
     if (replacement) options.userText = contentToText(latestUser?.content);
@@ -2941,6 +3048,7 @@ function createStoryEngine(api) {
     const prefix = validCheckpointPrefix(source, originalTurns);
     const next = createStore(forkedChatId);
     next.fillMissingSceneDetails = source.fillMissingSceneDetails;
+    next.castVoices = structuredClone(source.castVoices);
     next.sources = source.sources;
     next.epoch = source.epoch.startsWith("import:") ? `import:${map.get(source.epoch.slice(7))}` : source.epoch;
     if (next.epoch === "import:undefined") return false;
@@ -3090,6 +3198,33 @@ function createStoryEngine(api) {
       return;
     }
     const chatId = requestChat(payload, userId);
+    if (type === "story_save_cast_voices" || type === "story_cast_voice_message") {
+      const reply = { type: type === "story_save_cast_voices" ? "story_cast_voices_saved" : "story_cast_voice_message_result", chatId: payload.chatId, requestId: payload.requestId };
+      try {
+        if (!chatId || !has("media") || !has("chats") || !await api.chats.get(chatId, userId) || deleted.has(chatId)) throw new Error("Cast Voices needs Media permission and an open chat.");
+        if (type === "story_save_cast_voices") {
+          const settings = normalizeCastVoices(payload.settings);
+          await enqueue(chatId, async () => {
+            const store = await loadStore(chatId);
+            if (store.blocked || deleted.has(chatId) || !has("media")) throw new Error("Cast Voices is unavailable for this chat.");
+            store.castVoices = settings;
+            if (userId && !store.ownerId) store.ownerId = userId;
+            await saveStore(store);
+          });
+          send({ ...reply, settings }, userId);
+        } else {
+          const find = messages => messages.find(entry => entry.id === payload.messageId);
+          const lean = api.host?.capabilities?.["chat-lean-messages-v1"] >= 1;
+          const recent = lean && find(await api.chat.getMessages(chatId, { light: true, tail: 200 }));
+          const message = recent || find(await api.chat.getMessages(chatId, lean ? { light: true } : undefined));
+          if (!isNarrativeMessage(message) || message.role !== "assistant") throw new Error("This reply is unavailable for Cast Voices.");
+          const swipeId = message.swipe_id ?? 0;
+          const attachment = message.extra?.attachments?.find?.(entry => entry?.type === "audio" && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
+          send({ ...reply, message: { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null } }, userId);
+        }
+      } catch (error) { send({ ...reply, error: String(error?.message ?? error) }, userId); }
+      return;
+    }
     if (type === "story_get_status") {
       await publish(chatId, userId, Boolean(payload.includePrivate));
       if (chatId) await schedule(chatId, { includePrivate: Boolean(payload.includePrivate) }, userId);
@@ -3207,6 +3342,9 @@ function createStoryEngine(api) {
   api.permissions.onChanged(({ permission, granted }) => {
     if (permission === "interceptor" && granted) register();
     if (permission === "decisions") { clearRetrievalCache(api); roleplayRetrieval.clear(); }
+    if (permission === "media") for (const [userId, chatId] of selected) {
+      if (chatId) void publish(chatId, userId === "default" ? undefined : userId).catch(error => api.log.warn(error.message));
+    }
   });
   return { handleFrontend, schedule, reconcile, intercept, status, loadStore, pathFor, inheritFork, scanUnusedStores };
 }

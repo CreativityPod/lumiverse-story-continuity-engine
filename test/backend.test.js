@@ -55,6 +55,30 @@ function addLegacyNotice(h, phase = "ready", id = "legacy-notice") {
   h.messages.get("chat").push(notice); return notice;
 }
 
+test('Cast Voices settings are chat-owned preferences and survive rebuilding the story profile', async () => {
+  const h = harness(); await h.select();
+  const save = { type: 'story_save_cast_voices', chatId: 'chat', requestId: 'cast', settings: {
+    enabled: true, connectionId: 'local', profiles: [{ connectionId: 'local', model: 'kokoro', main: 'm', enabled: ['m'], assignments: { 'char:ada': 'm' } }],
+  } };
+  await h.engine.handleFrontend(save, 'owner');
+  assert.match(h.sent.at(-1).payload.error, /Media permission/);
+  assert.equal((await h.engine.loadStore('chat')).castVoices.enabled, false);
+  h.permissions.add('media');
+  await h.engine.handleFrontend(save, 'owner');
+  const saved = h.sent.at(-1).payload.settings;
+  assert.equal(saved.connectionId, 'local');
+  h.messages.get('chat')[0].content = 'The station is dark.';
+  await h.engine.schedule('chat', {}, 'owner');
+  assert.deepEqual((await h.engine.loadStore('chat')).castVoices, saved);
+  assert.deepEqual((await h.engine.status('chat', 'owner')).castVoices, saved);
+  const assembled = await h.engine.intercept([{ role: 'user', content: 'Continue' }], { chatId: 'chat', userId: 'owner' });
+  assert.match(assembled.messages.find(message => message.storyContinuityOwned).content, /identify who speaks each stretch of dialogue/);
+  await h.engine.handleFrontend({ type: 'story_export_setup', chatId: 'chat', requestId: 'export' }, 'owner');
+  assert(!JSON.stringify(h.sent.at(-1).payload).includes('castVoices'));
+  await h.engine.handleFrontend({ type: 'story_cast_voice_message', chatId: 'chat', messageId: 'a0', requestId: 'read' }, 'owner');
+  assert.deepEqual(h.sent.at(-1).payload.message, { id: 'a0', content: 'The station is dark.', swipe_id: 0, hasAudio: false, audioId: null });
+});
+
 test("tracker defaults reach generation and catch-up shares the 300-second reconciliation budget", async t => {
   let now = Date.now();
   const budgets = [];

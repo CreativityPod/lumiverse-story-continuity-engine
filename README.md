@@ -52,6 +52,15 @@ Deleting a chat automatically removes its tracking profile, including saved stat
 
 “Private” means omitted from ordinary replies and the default snapshot. The model receives private state, the user can inspect it, and Lumiverse's prompt inspection can show the injected block. It is not encryption. The tracker is instructed to classify private facts correctly, but extraction accuracy still depends on the selected model.
 
+## Cast Voices
+
+1. Grant SCE **Media** permission and enable text-to-speech in Lumiverse so replies show the speaker icon. Create a TTS connection in Lumiverse if needed.
+2. In the Story Continuity drawer, enable **Use Cast Voices in this chat** and select a TTS connection. Search its voice catalog, preview and enable voices, or add a custom voice ID. OpenVox voices are available for the model configured on the connection.
+3. Pick a **Default narrator voice** and **Default main character voice**. In **Continuity snapshot**, each main-character or NPC profile can pick an enabled voice. New NPCs and dialogue without a clear speaker use the default main character voice. Restore a disabled voice to use its remembered assignments again.
+4. Use the existing speaker icon on an assistant reply. SCE identifies explicit speaker attributions in quotes, sends the passages through the selected connection, and saves the completed audio to that swipe. Use the message's audio player to replay it, or the speaker icon to regenerate it with the current choices. **Auto-play Cast Voices** uses its own setting. Turn off Lumiverse’s **Auto-play responses** before using it, and interact with the chat once to enable browser audio.
+
+Cast Voice settings are stored per chat and inherit on a fork. **Export Initial Setup** contains the portable story profile. Cast Voices works with Lumiverse hosts that expose message reading, TTS connection listing, and Media controls to extensions. The current integration uses the speaker icon in the Bubble and Minimal chat layouts.
+
 ## Original setup import/export
 
 **Export Initial Setup** saves the original first eligible opening checkpoint, even after later play or reprocessing. It includes card sources and complete private initial state, with portable provenance. It does not include later checkpoints, chat IDs, or transcript history.

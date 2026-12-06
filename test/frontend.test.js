@@ -5,7 +5,7 @@ import { setup } from "../src/frontend.js";
 import { publicTrackerSnapshot } from "../src/schemas.js";
 import { fixtureState } from "./fixtures.js";
 
-function mountHarness(native = false) {
+function mountHarness(native = false, extensions = {}) {
   const dom = new JSDOM("<!doctype html><html><body><main></main></body></html>", { url: "http://localhost" });
   const before = { window: globalThis.window, document: globalThis.document };
   globalThis.window = dom.window; globalThis.document = dom.window.document;
@@ -35,11 +35,12 @@ function mountHarness(native = false) {
   const ctx = { components, ui: { registerDrawerTab: options => { assert.equal(options.shortName, "Story Continuity"); return tab; },
     createFloatWidget() { const root = document.createElement("div"); document.body.append(root); const widget = { root, destroy() { root.remove(); }, onDragEnd() { return () => {}; } }; widgets.push(widget); return widget; } },
     dom: { addStyle: css => { const style = document.createElement("style"); style.textContent = css; document.head.append(style); return () => style.remove(); },
+      getMessageId: target => target.closest('[data-message-id]')?.dataset.messageId ?? null,
       findMessageElement: id => bubbles.get(id) ?? null,
       inject(target, html) { const wrapper = document.createElement("div"); wrapper.innerHTML = html; target.append(wrapper); injections.push(wrapper); return wrapper; },
       uninject: wrapper => wrapper.remove(), cleanup() {} },
     sendToBackend: payload => sent.push(payload), onBackendMessage: handler => { backend = handler; return () => {}; },
-    events: { on: (name, handler) => { events.set(name, handler); return () => {}; } }, getActiveChat: () => ({ chatId: "chat" }), ready() {}, uploads: { pickFile: async () => [] } };
+    events: { on: (name, handler) => { events.set(name, handler); return () => {}; } }, getActiveChat: () => ({ chatId: "chat" }), ready() {}, uploads: { pickFile: async () => [] }, ...extensions };
   const destroy = setup(ctx);
   const status = overrides => backend({ type: "story_status", chatId: "chat",
     code: "active", level: "green", text: "Story continuity is current.", revision: 2, lastRevisionAt: "2026-10-13T16:00:00Z", snapshot: publicTrackerSnapshot(fixtureState()), canImport: true, canExport: true, canBegin: false, ...overrides,
@@ -49,6 +50,124 @@ function mountHarness(native = false) {
   return { dom, ctx, sent, status, backend: payload => backend(payload), events, button, mounts, destroyed, widgets, injections, message, activated: () => activated,
     restore: () => { destroy(); dom.window.close(); globalThis.window = before.window; globalThis.document = before.document; } };
 }
+
+test('Cast Voices uses the existing speaker click, and saves ordered clips to the verified swipe', async t => {
+  const beforeAudio = globalThis.AudioContext;
+  let started = 0, nativeClicks = 0, nativeAutoPlay = false;
+  globalThis.AudioContext = class {
+    state = 'running';
+    destination = {};
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    decodeAudioData() { return Promise.resolve({}); }
+    createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
+    createBufferSource() { return { connect(gain) { return gain; }, disconnect() {}, start() { started++; queueMicrotask(() => this.onended()); } }; }
+  };
+  const text = 'The door clicked. “I’ll watch,” Mara said. “Keep going,” Ellis said.';
+  const message = { id: 'reply', content: text, is_user: false, swipe_id: 2 };
+  const calls = [], voices = [{ id: 'heart', name: 'Heart' }, { id: 'michael', name: 'Michael' }, { id: 'bella', name: 'Bella' }];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, body: options?.body });
+    if (url.endsWith('/voices')) return Response.json({ voices });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true, ttsAutoPlay: nativeAutoPlay, ttsVolume: 0.8 } });
+    if (url.endsWith('/synthesize')) return new Response(new Blob(['fake audio'], { type: 'audio/mpeg' }));
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 2 });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'local', name: 'OpenVox', provider: 'openvox_tts', model: 'kokoro', voice: 'michael' }] },
+    messages: { getContent: id => id === message.id ? message.content : null, getRecent: () => [message] },
+    tts: { stop() {} },
+  });
+  const waitFor = async predicate => {
+    for (let i = 0; i < 40 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve));
+    assert(predicate(), `timed out waiting for Cast Voices: ${calls.map(call => call.url).join(', ')} ${document.querySelector('.sce-cast-library')?.textContent}`);
+  };
+  try {
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+    const castVoices = { enabled: true, connectionId: 'local', profiles: [{ connectionId: 'local', model: 'kokoro', enabled: voices.map(voice => voice.id),
+      main: 'michael', narrator: 'heart', assignments: { 'npc:mara': 'bella' } }] };
+    h.status({ snapshot, castVoices, canUseCastVoices: true });
+    await waitFor(() => document.querySelector('[aria-label="Enable Bella"]'));
+    const profile = document.querySelector('[aria-label="Voice for Mara"]');
+    assert.equal(profile.value, 'bella');
+    const speaker = document.createElement('button');
+    speaker.innerHTML = '<svg class="lucide lucide-volume-2"></svg>';
+    speaker.title = 'Play with TTS'; speaker.setAttribute('aria-label', 'Play with TTS'); speaker.setAttribute('aria-pressed', 'false');
+    speaker.addEventListener('click', () => { nativeClicks++; });
+    const bubble = h.message('reply'); bubble.dataset.messageId = 'reply'; bubble.append(speaker);
+    speaker.click();
+    assert.equal(nativeClicks, 0);
+    assert.equal(speaker.getAttribute('aria-label'), 'Stop Cast Voices');
+    await waitFor(() => h.sent.some(entry => entry.type === 'story_cast_voice_message'));
+    const request = h.sent.find(entry => entry.type === 'story_cast_voice_message');
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: request.requestId, message: { ...message, hasAudio: false, audioId: null } });
+    await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(started, 5);
+    assert.deepEqual(calls.filter(call => call.url.endsWith('/synthesize')).map(call => JSON.parse(call.body).voice), ['heart', 'bella', 'heart', 'michael', 'heart']);
+    const save = calls.find(call => call.url.endsWith('/save-message-audio')).body;
+    assert.equal(save.get('swipeId'), '2');
+    assert.equal(save.get('messageId'), 'reply');
+    assert.equal(save.getAll('segment').length, 5);
+
+    const synthesisCount = () => calls.filter(call => call.url.endsWith('/synthesize')).length;
+    const savedCount = () => calls.filter(call => call.url.endsWith('/save-message-audio')).length;
+    message.extra = { attachments: [{ type: 'audio', image_id: 'original', swipe_id: 2 }] };
+    window.confirm = () => false;
+    speaker.click();
+    await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(synthesisCount(), 5);
+    window.confirm = () => true;
+    speaker.click();
+    await waitFor(() => h.sent.filter(entry => entry.type === 'story_cast_voice_message').length === 2);
+    const regenerate = h.sent.filter(entry => entry.type === 'story_cast_voice_message').at(-1);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: regenerate.requestId, message: { ...message, hasAudio: true, audioId: 'replaced-by-another-session' } });
+    await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(synthesisCount(), 10);
+    assert.equal(savedCount(), 1, 'a regeneration must not overwrite audio that changed while playing');
+
+    nativeAutoPlay = true;
+    h.status({ snapshot, castVoices: { ...castVoices, autoPlay: true }, canUseCastVoices: true });
+    h.events.get('GENERATION_ENDED')({ chatId: 'chat', messageId: 'reply', content: text });
+    await waitFor(() => h.sent.filter(entry => entry.type === 'story_cast_voice_message').length === 3);
+    const automatic = h.sent.filter(entry => entry.type === 'story_cast_voice_message').at(-1);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: automatic.requestId, message: { ...message, hasAudio: false, audioId: null } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(synthesisCount(), 10, 'Lumiverse autoplay takes priority');
+
+    document.querySelector('[aria-label="Enable Bella"]').click();
+    assert.match(document.querySelector('[aria-label="Voice for Mara"]').closest('.sce-record').textContent, /Assigned voice unavailable · Michael/);
+    assert.equal(h.sent.at(-1).settings.profiles[0].assignments['npc:mara'], 'bella');
+    document.querySelector('[aria-label="Use Cast Voices in this chat"]').click();
+    speaker.click();
+    assert.equal(nativeClicks, 1);
+  } finally {
+    h.restore();
+    globalThis.AudioContext = beforeAudio;
+  }
+});
+
+test('a voice catalog can populate and accept assignments before a connection has a saved default', async t => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    return Response.json({ voices: [{ id: 'custom-b', name: 'Voice B' }] });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cloud', name: 'Cloud', provider: 'elevenlabs', model: 'v2', voice: '' }] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  try {
+    h.status({ castVoices: { enabled: true, connectionId: 'cloud' }, canUseCastVoices: true });
+    for (let i = 0; i < 30 && !document.querySelector('[aria-label="Enable Voice B"]'); i++) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/voices']);
+    document.querySelector('[aria-label="Enable Voice B"]').click();
+    assert.equal(h.sent.at(-1).settings.profiles[0].connectionId, 'cloud');
+    assert.deepEqual(h.sent.at(-1).settings.profiles[0].enabled, ['custom-b']);
+    assert.match(document.querySelector('[aria-label="Voice for Ada"]').closest('.sce-record').textContent, /Inherited · Voice B/);
+  } finally { h.restore(); }
+});
 
 for (const native of [false, true]) test(`drawer ${native ? "native" : "fallback"} controls show observable facts and hide private state`, () => {
   const h = mountHarness(native);

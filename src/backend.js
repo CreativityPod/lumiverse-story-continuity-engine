@@ -8,6 +8,7 @@ import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
 import { buildVisualContext } from "./context.js";
 import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
+import { normalizeCastVoices } from "./cast-voices.js";
 
 export function createStoryEngine(api) {
   const queues = new Map(), selected = new Map(), users = new Map(), processing = new Set(), deleted = new Set(), generating = new Set(), beginning = new Set(), cleanupTokens = new Map(), noticeIds = new Map(), roleplayRetrieval = new Map();
@@ -139,6 +140,7 @@ export function createStoryEngine(api) {
           reviewSource: issue.code === "review_source_section", shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
       revision: store?.revision ?? 0, lastRevisionAt: store?.lastRevisionAt ?? "", cardChanged: Boolean(store?.pendingCardFingerprint),
       snapshot: store && !store.blocked ? publicTrackerSnapshot(store.current) : null, canExport: Boolean(store?.initialSetup),
+      castVoices: store?.castVoices ?? null, canUseCastVoices: Boolean(chatId && !store?.blocked && has("media") && has("chats")),
       setupPreview: !store?.blocked && !store?.current && store?.setupDraft ? {
         snapshot: previewForDrawer(store.setupDraft), unavailableFields: store.setupDraft.unavailableFields, capturedAt: store.setupDraft.capturedAt,
       } : null,
@@ -296,9 +298,9 @@ export function createStoryEngine(api) {
       const currentFingerprint = fingerprint(sources);
       const openingChanged = !context.anchor && store.sources && store.sources.selectedOpening !== sources.selectedOpening;
       if (store.epoch !== epoch || openingChanged || options.refreshCards && !context.anchor) {
-        const { ownerId, revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown } = store;
+        const { ownerId, revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown, castVoices } = store;
         const setupProgress = setupRun ? store.setupProgress : null;
-        store = { ...createStore(chatId), ownerId, revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown };
+        store = { ...createStore(chatId), ownerId, revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown, castVoices };
       }
       // A deleted import anchor must discard all imported state, including its baseline.
       if (context.anchor && (!store.baseline || store.sourceFingerprint !== context.anchor.fingerprint)) {
@@ -549,6 +551,7 @@ export function createStoryEngine(api) {
     const latestAssistant = history.slice(selectedContext.startIndex).findLast(message => isNarrativeMessage(message) && message.role === "assistant");
     if (!prefix.previousState) return clean;
     const options = { focusCharacterId: context.characterId ?? context.targetCharacterId ?? targetSpeaker ?? speakerId(latestAssistant),
+      castVoices: store.castVoices.enabled && Boolean(store.castVoices.connectionId) && has("media") && context.generationType !== "impersonate",
       recentText: contentToText(latestAssistant?.content), sources: store.sources };
     const latestUser = replacement ? history.findLast(message => message.role === "user" && isNarrativeMessage(message)) : clean.findLast(message => message.role === "user");
     if (replacement) options.userText = contentToText(latestUser?.content);
@@ -591,6 +594,7 @@ export function createStoryEngine(api) {
     const prefix = validCheckpointPrefix(source, originalTurns);
     const next = createStore(forkedChatId);
     next.fillMissingSceneDetails = source.fillMissingSceneDetails;
+    next.castVoices = structuredClone(source.castVoices);
     next.sources = source.sources;
     next.epoch = source.epoch.startsWith("import:") ? `import:${map.get(source.epoch.slice(7))}` : source.epoch;
     if (next.epoch === "import:undefined") return false;
@@ -740,6 +744,33 @@ export function createStoryEngine(api) {
       return;
     }
     const chatId = requestChat(payload, userId);
+    if (type === "story_save_cast_voices" || type === "story_cast_voice_message") {
+      const reply = { type: type === "story_save_cast_voices" ? "story_cast_voices_saved" : "story_cast_voice_message_result", chatId: payload.chatId, requestId: payload.requestId };
+      try {
+        if (!chatId || !has("media") || !has("chats") || !await api.chats.get(chatId, userId) || deleted.has(chatId)) throw new Error("Cast Voices needs Media permission and an open chat.");
+        if (type === "story_save_cast_voices") {
+          const settings = normalizeCastVoices(payload.settings);
+          await enqueue(chatId, async () => {
+            const store = await loadStore(chatId);
+            if (store.blocked || deleted.has(chatId) || !has("media")) throw new Error("Cast Voices is unavailable for this chat.");
+            store.castVoices = settings;
+            if (userId && !store.ownerId) store.ownerId = userId;
+            await saveStore(store);
+          });
+          send({ ...reply, settings }, userId);
+        } else {
+          const find = messages => messages.find(entry => entry.id === payload.messageId);
+          const lean = api.host?.capabilities?.["chat-lean-messages-v1"] >= 1;
+          const recent = lean && find(await api.chat.getMessages(chatId, { light: true, tail: 200 }));
+          const message = recent || find(await api.chat.getMessages(chatId, lean ? { light: true } : undefined));
+          if (!isNarrativeMessage(message) || message.role !== "assistant") throw new Error("This reply is unavailable for Cast Voices.");
+          const swipeId = message.swipe_id ?? 0;
+          const attachment = message.extra?.attachments?.find?.(entry => entry?.type === "audio" && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
+          send({ ...reply, message: { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null } }, userId);
+        }
+      } catch (error) { send({ ...reply, error: String(error?.message ?? error) }, userId); }
+      return;
+    }
     if (type === "story_get_status") {
       await publish(chatId, userId, Boolean(payload.includePrivate));
       if (chatId) await schedule(chatId, { includePrivate: Boolean(payload.includePrivate) }, userId);
@@ -857,6 +888,9 @@ export function createStoryEngine(api) {
   api.permissions.onChanged(({ permission, granted }) => {
     if (permission === "interceptor" && granted) register();
     if (permission === "decisions") { clearRetrievalCache(api); roleplayRetrieval.clear(); }
+    if (permission === "media") for (const [userId, chatId] of selected) {
+      if (chatId) void publish(chatId, userId === "default" ? undefined : userId).catch(error => api.log.warn(error.message));
+    }
   });
   return { handleFrontend, schedule, reconcile, intercept, status, loadStore, pathFor, inheritFork, scanUnusedStores };
 }
