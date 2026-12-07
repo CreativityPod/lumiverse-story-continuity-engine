@@ -224,7 +224,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     const routing = context();
     if (event.isTrusted && AudioEngine && routing?.autoPlay && audioContext?.state !== 'running') unlock();
     const button = event.target?.closest?.('button[aria-pressed]');
-    if (!button || forwarded.has(button) || !button.hasAttribute('title') || !button.querySelector('svg.lucide-volume-2') || button.getAttribute('aria-pressed') === 'true') return;
+    if (!button || forwarded.has(button) || !button.hasAttribute('title')
+      || !button.querySelector('svg.lucide-volume2, svg.lucide-volume-2') || button.getAttribute('aria-pressed') === 'true') return;
     const messageId = ctx.dom.getMessageId?.(button);
     if (!AudioEngine || !messageId || !routing?.usable.length || !ctx.messages.getContent(messageId)?.trim()) return;
     const message = ctx.messages.getRecent(200).find(item => item.id === messageId);

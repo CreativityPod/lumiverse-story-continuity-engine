@@ -73,9 +73,9 @@ function mockCastAudio(t, start = source => queueMicrotask(() => source.onended(
   t.after(() => { globalThis.AudioContext = before; });
 }
 
-function castSpeaker(h, messageId) {
+function castSpeaker(h, messageId, iconClass = 'lucide-volume2') {
   const speaker = document.createElement('button');
-  speaker.innerHTML = '<svg class="lucide lucide-volume-2"></svg>';
+  speaker.innerHTML = `<svg class="lucide ${iconClass}"></svg>`;
   speaker.title = 'Play with TTS'; speaker.setAttribute('aria-label', 'Play with TTS'); speaker.setAttribute('aria-pressed', 'false');
   const bubble = h.message(messageId); bubble.dataset.messageId = messageId; bubble.append(speaker);
   return speaker;
@@ -112,7 +112,7 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     await waitFor(() => document.querySelector('[aria-label="Enable Bella"]'));
     const profile = document.querySelector('[aria-label="Voice for Mara"]');
     assert.equal(profile.value, 'bella');
-    const speaker = castSpeaker(h, 'reply');
+    const speaker = castSpeaker(h, 'reply', 'lucide-volume-2');
     speaker.addEventListener('click', () => { nativeClicks++; });
     speaker.click();
     assert.equal(nativeClicks, 0);
@@ -218,6 +218,7 @@ test('Decision can correct local speakers and playback reports partial matches a
     const requests = type => h.sent.filter(entry => entry.type === type);
     const speaker = castSpeaker(h, 'reply');
     speaker.click();
+    assert.equal(speaker.getAttribute('aria-label'), 'Stop Cast Voices');
     await waitForCast(() => requests('story_cast_voice_decide').length === 1);
     const request = requests('story_cast_voice_decide')[0];
     assert.equal(request.connectionId, 'speaker-profile');
