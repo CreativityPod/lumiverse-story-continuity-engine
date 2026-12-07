@@ -525,6 +525,7 @@ export function setup(ctx) {
       const current = connection.get(); connection.options(connectionOptions); connection.set(current); connectionHint.textContent = payload.error ?? "";
     }
     if (payload?.type === "story_retrieval_connections") {
+      castVoices.setDecisionConnections(payload);
       retrievalConnectionOptions = [{ value: "", label: "Default Decision connection" }, ...(payload.connections ?? []).map(entry => ({ value: entry.id, label: entry.name ?? entry.id }))];
       const current = retrievalConnection.get(); retrievalConnection.options(savedRetrievalOptions(current)); retrievalConnection.set(current);
       retrievalHint.textContent = payload.error || "Choose a Decision connection in Lumiverse, then enable Jev-assisted selection and save.";

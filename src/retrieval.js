@@ -12,7 +12,7 @@ export function decisionRetrievalAvailability(api) {
   try {
     if (!(api.host?.capabilities?.["decisions-v1"] >= 1) || typeof api.decisions?.evaluate !== "function")
       return { available: false, reason: "This host does not expose the Decision API." };
-    if (!api.permissions.has("decisions")) return { available: false, reason: "Grant the Decisions permission to use Jev retrieval." };
+    if (!api.permissions.has("decisions")) return { available: false, reason: "Grant the Decisions permission to use a Decision connection." };
     return { available: true, reason: "" };
   } catch { return { available: false, reason: "The Decision API is unavailable." }; }
 }

@@ -61,6 +61,10 @@ Deleting a chat automatically removes its tracking profile, including saved stat
 
 Cast Voice settings are stored per chat and inherit on a fork. **Export Initial Setup** contains the portable story profile. Cast Voices works with Lumiverse hosts that expose message reading, TTS connection listing, and Media controls to extensions. The current integration uses the speaker icon in the Bubble and Minimal chat layouts.
 
+**Speaker detection** defaults to **Local**. To help identify speakers in less explicitly attributed replies, grant SCE **Decisions** permission and select **Local + Decision** under **Cast Voices → TTS settings**. Choose a **Speaker Decision connection** or use Lumiverse’s default. These choices save automatically for the chat and work independently of Jev-assisted tracker retrieval.
+
+When local detection leaves quoted dialogue unresolved, SCE can send the cleaned reply text and tracked cast names to the Decision provider in one batch. It waits up to three seconds before starting TTS. Confident matches use the character’s configured voice or role default. Unresolved dialogue uses the main character default. SCE caches recent accepted matches for the same reply and swipe so voice changes can reuse them. Voice previews and replay of saved audio require no attribution call.
+
 ## Original setup import/export
 
 **Export Initial Setup** saves the original first eligible opening checkpoint, even after later play or reprocessing. It includes card sources and complete private initial state, with portable provenance. It does not include later checkpoints, chat IDs, or transcript history.

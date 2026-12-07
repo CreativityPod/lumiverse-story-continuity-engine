@@ -122,6 +122,7 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: request.requestId, message: { ...message, hasAudio: false, audioId: null } });
     await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
     assert.equal(started, 5);
+    assert(!h.sent.some(entry => entry.type === 'story_cast_voice_decide'));
     assert.deepEqual(calls.filter(call => call.url.endsWith('/synthesize')).map(call => JSON.parse(call.body).voice), ['heart', 'bella', 'heart', 'michael', 'heart']);
     const save = calls.find(call => call.url.endsWith('/save-message-audio')).body;
     assert.equal(save.get('swipeId'), '2');
@@ -159,6 +160,95 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     document.querySelector('[aria-label="Use Cast Voices in this chat"]').click();
     speaker.click();
     assert.equal(nativeClicks, 1);
+  } finally {
+    h.restore();
+  }
+});
+
+test('the speaker button waits for one Decision batch and falls back on deadline', async t => {
+  mockCastAudio(t);
+  const content = 'Mara checks the corridor. “All clear.” “How long?”';
+  const message = { id: 'reply', content, swipe_id: 2, hasAudio: false, audioId: null };
+  const synthesis = [];
+  const decisionDeadlines = [], realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms !== 3000) return realTimeout(ms);
+    const controller = new AbortController();
+    decisionDeadlines.push(controller);
+    return controller.signal;
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/voices')) return Response.json({ voices: ['narrator', 'main', 'npc'].map(id => ({ id, name: id })) });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: {} });
+    if (url.endsWith('/synthesize')) {
+      synthesis.push(JSON.parse(options.body));
+      return new Response(new Blob(['audio'], { type: 'audio/mpeg' }));
+    }
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 2 });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cast', model: 'kokoro', voice: 'main' }] },
+    messages: { getContent: () => message.content, getRecent: () => [message] }, tts: { stop() {} },
+  });
+  try {
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+    const castVoices = { enabled: true, connectionId: 'cast', profiles: [
+      { connectionId: 'cast', model: 'kokoro', enabled: ['narrator', 'main', 'npc'], narrator: 'narrator', main: 'main', npc: 'npc' },
+    ] };
+    h.status({ canUseCastVoices: true, snapshot, castVoices, retrievalInfo: { available: true } });
+    h.backend({ type: 'story_retrieval_connections', connections: [{ id: 'speaker-profile', name: 'Jev for playback' }] });
+    await waitForCast(() => document.querySelector('[aria-label="Default NPC voice"]').value === 'npc');
+    const mode = document.querySelector('[aria-label="Speaker detection"]');
+    const connection = document.querySelector('[aria-label="Speaker Decision connection"]');
+    assert.equal(mode.value, 'local');
+    assert(connection.closest('[hidden]'));
+    mode.value = 'decision';
+    mode.dispatchEvent(new window.Event('change'));
+    assert.equal(connection.closest('[hidden]'), null);
+    connection.value = 'speaker-profile';
+    connection.dispatchEvent(new window.Event('change'));
+    const save = h.sent.filter(entry => entry.type === 'story_save_cast_voices').at(-1);
+    assert.equal(save.settings.speakerMode, 'decision');
+    assert.equal(save.settings.speakerConnectionId, 'speaker-profile');
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: save.requestId, settings: save.settings });
+
+    const requests = type => h.sent.filter(entry => entry.type === type);
+    const speaker = castSpeaker(h, 'reply');
+    speaker.click();
+    await waitForCast(() => requests('story_cast_voice_decide').length === 1);
+    const request = requests('story_cast_voice_decide')[0];
+    assert.equal(request.connectionId, 'speaker-profile');
+    assert.equal(request.swipeId, 2);
+    assert.equal(synthesis.length, 0);
+    const answer = { type: 'story_cast_voice_decision_result', chatId: 'chat', attributions: { [content.indexOf('“All clear.')]: 'npc:mara' } };
+    h.backend({ ...answer, requestId: request.requestId });
+    await waitForCast(() => requests('story_cast_voice_message').length === 1);
+    const read = requests('story_cast_voice_message')[0];
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read.requestId, message });
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.deepEqual(synthesis.map(entry => entry.voice), ['narrator', 'npc', 'main']);
+
+    speaker.click();
+    await waitForCast(() => requests('story_cast_voice_decide').length === 2);
+    assert.equal(synthesis.length, 3);
+    decisionDeadlines[1].abort();
+    const timedOut = requests('story_cast_voice_decide')[1];
+    assert.equal(requests('story_cast_voice_decision_cancel').at(-1).requestId, timedOut.requestId);
+    h.backend({ ...answer, requestId: timedOut.requestId });
+    await waitForCast(() => requests('story_cast_voice_message').length === 2);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: requests('story_cast_voice_message')[1].requestId, message });
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.deepEqual(synthesis.slice(3).map(entry => entry.voice), ['narrator', 'main']);
+
+    speaker.click();
+    await waitForCast(() => requests('story_cast_voice_decide').length === 3);
+    speaker.click();
+    h.backend({ ...answer, requestId: requests('story_cast_voice_decide')[2].requestId });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests('story_cast_voice_decision_cancel').length, 2);
+    assert.equal(synthesis.length, 5);
   } finally {
     h.restore();
   }

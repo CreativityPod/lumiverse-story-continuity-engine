@@ -8,13 +8,15 @@ import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
 import { buildVisualContext } from "./context.js";
 import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
-import { normalizeCastPreviewText, normalizeCastVoices, readCastVoiceRef } from "./cast-voices.js";
+import { CAST_DECISION_TIMEOUT_MS, MAX_CAST_DECISION_TEXT, normalizeCastPreviewText, normalizeCastVoices, readCastVoiceRef } from "./cast-voices.js";
+import { rememberCastSpeakers, resolveCastSpeakers } from "./cast-speaker-decision.js";
 
 export function createStoryEngine(api) {
   const queues = new Map(), selected = new Map(), users = new Map(), processing = new Set(), deleted = new Set(), generating = new Set(), beginning = new Set(), cleanupTokens = new Map(), noticeIds = new Map(), roleplayRetrieval = new Map();
   const cleanedMirrors = new Set();
   const generationTargets = new Map();
   const previewSettingsQueue = new Map();
+  const pendingCastDecisions = new Map();
   let registered = false;
   const userKey = userId => userId || "default";
   const safeToken = chatId => `${String(chatId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 150)}-${fingerprint(String(chatId))}`;
@@ -299,9 +301,9 @@ export function createStoryEngine(api) {
       const currentFingerprint = fingerprint(sources);
       const openingChanged = !context.anchor && store.sources && store.sources.selectedOpening !== sources.selectedOpening;
       if (store.epoch !== epoch || openingChanged || options.refreshCards && !context.anchor) {
-        const { ownerId, revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown, castVoices } = store;
+        const { ownerId, revision, lastRevisionAt, initializationMode, fillMissingSceneDetails, setupNoticeId, setupNoticeShown, castVoices, castSpeakerCache } = store;
         const setupProgress = setupRun ? store.setupProgress : null;
-        store = { ...createStore(chatId), ownerId, revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown, castVoices };
+        store = { ...createStore(chatId), ownerId, revision, lastRevisionAt, epoch, initializationMode, fillMissingSceneDetails, setupProgress, setupNoticeId, setupNoticeShown, castVoices, castSpeakerCache };
       }
       // A deleted import anchor must discard all imported state, including its baseline.
       if (context.anchor && (!store.baseline || store.sourceFingerprint !== context.anchor.fingerprint)) {
@@ -691,9 +693,57 @@ export function createStoryEngine(api) {
     });
   }
 
+  async function readCastVoiceMessage(chatId, messageId) {
+    const find = messages => messages.find(entry => entry.id === messageId);
+    const lean = api.host?.capabilities?.["chat-lean-messages-v1"] >= 1;
+    const recent = lean && find(await api.chat.getMessages(chatId, { light: true, tail: 200 }));
+    const message = recent || find(await api.chat.getMessages(chatId, lean ? { light: true } : undefined));
+    if (!isNarrativeMessage(message) || message.role !== "assistant") throw new Error("This reply is unavailable for Cast Voices.");
+    const swipeId = message.swipe_id ?? 0;
+    const attachment = message.extra?.attachments?.find?.(entry => entry?.type === "audio" && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
+    return { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null };
+  }
+
+  async function handleCastDecision(payload, userId, cancel) {
+    const { requestId, chatId, messageId, content, swipeId, connectionId } = payload;
+    if (typeof requestId !== "string" || requestId.length > 100 || typeof chatId !== "string") return;
+    const requestKey = JSON.stringify([userKey(userId), chatId, requestId]);
+    if (cancel) { pendingCastDecisions.get(requestKey)?.abort(); return; }
+    if (pendingCastDecisions.has(requestKey)) return;
+    const controller = new AbortController(), { signal } = controller;
+    pendingCastDecisions.set(requestKey, controller);
+    const timer = setTimeout(() => controller.abort(), CAST_DECISION_TIMEOUT_MS);
+    const stopped = new Promise(resolve => signal.addEventListener("abort", () => resolve(null), { once: true }));
+    const stillActive = () => !signal.aborted && selection(userId) === chatId && !deleted.has(chatId)
+      && has("chats") && has("media") && decisionRetrievalAvailability(api).available;
+    const evaluate = async () => {
+      if (!stillActive() || typeof content !== "string" || content.length > MAX_CAST_DECISION_TEXT || !await api.chats.get(chatId, userId)) return null;
+      const store = await loadStore(chatId);
+      if (store.blocked || !store.castVoices.enabled || store.castVoices.speakerMode !== "decision"
+        || connectionId !== store.castVoices.speakerConnectionId || !stillActive()) return null;
+      const message = await readCastVoiceMessage(chatId, messageId);
+      if (message.content !== content || message.swipe_id !== swipeId || !stillActive()) return null;
+      return resolveCastSpeakers(api, { message, characters: store.current?.characters ?? [],
+        connectionId, userId, cache: store.castSpeakerCache ?? [] }, signal);
+    };
+    let result;
+    try { result = await Promise.race([evaluate(), stopped]); }
+    catch { /* A failed Decision call leaves playback on local attribution. */ }
+    finally { clearTimeout(timer); pendingCastDecisions.delete(requestKey); }
+    const useResult = result && stillActive();
+    send({ type: "story_cast_voice_decision_result", chatId, requestId, attributions: useResult ? result.attributions : {} }, userId);
+    if (useResult && result.cacheEntry) void enqueue(chatId, async () => {
+      const store = await loadStore(chatId);
+      store.castSpeakerCache = rememberCastSpeakers(store.castSpeakerCache ?? [], result.cacheEntry);
+      await saveStore(store);
+    }).catch(() => {});
+  }
+
   async function handleFrontend(payload, userId) {
     const type = payload?.type;
     if (!type?.startsWith("story_")) return;
+    if (type === "story_cast_voice_decide" || type === "story_cast_voice_decision_cancel")
+      return handleCastDecision(payload, userId, type === "story_cast_voice_decision_cancel");
     if (type === "story_cast_voice_preview_get" || type === "story_cast_voice_preview_save") {
       const reply = { type: "story_cast_voice_preview_text", requestId: payload.requestId };
       const userStorage = api.userStorage;
@@ -780,14 +830,8 @@ export function createStoryEngine(api) {
           });
           send({ ...reply, settings }, userId);
         } else {
-          const find = messages => messages.find(entry => entry.id === payload.messageId);
-          const lean = api.host?.capabilities?.["chat-lean-messages-v1"] >= 1;
-          const recent = lean && find(await api.chat.getMessages(chatId, { light: true, tail: 200 }));
-          const message = recent || find(await api.chat.getMessages(chatId, lean ? { light: true } : undefined));
-          if (!isNarrativeMessage(message) || message.role !== "assistant") throw new Error("This reply is unavailable for Cast Voices.");
-          const swipeId = message.swipe_id ?? 0;
-          const attachment = message.extra?.attachments?.find?.(entry => entry?.type === "audio" && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
-          send({ ...reply, message: { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null,
+          const message = await readCastVoiceMessage(chatId, payload.messageId);
+          send({ ...reply, message: { ...message,
             chatNarrator: readCastVoiceRef(chat.metadata?.voiceOverrides?.narrator) } }, userId);
         }
       } catch (error) { send({ ...reply, error: String(error?.message ?? error) }, userId); }
@@ -910,7 +954,7 @@ export function createStoryEngine(api) {
   api.permissions.onChanged(({ permission, granted }) => {
     if (permission === "interceptor" && granted) register();
     if (permission === "decisions") { clearRetrievalCache(api); roleplayRetrieval.clear(); }
-    if (permission === "media") for (const [userId, chatId] of selected) {
+    if (permission === "media" || permission === "decisions") for (const [userId, chatId] of selected) {
       if (chatId) void publish(chatId, userId === "default" ? undefined : userId).catch(error => api.log.warn(error.message));
     }
   });

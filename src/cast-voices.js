@@ -1,6 +1,8 @@
 export const CAST_VOICE_ATTRIBUTION = 'For audio playback, identify who speaks each stretch of dialogue. Use the speaker’s name or established title near the quotation, for example “Stay here,” Mara said, or Mara: “Stay here.” Identify new speakers too. Keep the story in its usual writing style.';
 export const DEFAULT_CAST_PREVIEW_TEXT = 'The lantern is lit. We can find our way from here.';
 export const MAX_CAST_PREVIEW_LENGTH = 500;
+export const CAST_DECISION_TIMEOUT_MS = 3000;
+export const MAX_CAST_DECISION_TEXT = 24000;
 
 export function normalizeCastPreviewText(value) {
   return typeof value === 'string' ? value.trim().slice(0, MAX_CAST_PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, '') : '';
@@ -15,6 +17,8 @@ export function normalizeCastVoices(value) {
     enabled: value?.enabled === true,
     autoPlay: value?.autoPlay === true,
     connectionId: voiceId(value?.connectionId),
+    speakerMode: value?.speakerMode === 'decision' ? 'decision' : 'local',
+    speakerConnectionId: voiceId(value?.speakerConnectionId),
     profiles: profiles.flatMap(profile => {
       const connectionId = voiceId(profile?.connectionId);
       if (!connectionId) return [];
@@ -88,9 +92,7 @@ function cleanCastSpeech(text) {
     .replace(/&(?:quot|ldquo|rdquo|apos|nbsp|amp);/g, entity => ({ '&quot;': '"', '&ldquo;': '“', '&rdquo;': '”', '&apos;': "'", '&nbsp;': ' ', '&amp;': '&' })[entity]);
 }
 
-export function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator }) {
-  const defaults = castVoiceDefaults(profile, usable, connectionVoice);
-  if (!defaults.main) return [];
+export function parseCastSpeech(content, characters, speechRules) {
   const roster = new Map();
   for (const { id, name, role } of characters) {
     if (typeof name !== 'string' || !name.trim() || !['main', 'npc'].includes(role)) continue;
@@ -110,18 +112,11 @@ export function planCastSpeech(content, { characters, profile, usable, connectio
   const trailing = names && new RegExp(`^\\s*[,—–-]?\\s*(?:${named}\\s+${SPEECH_VERB}\\b|${SPEECH_VERB}\\s+${named}(?![\\p{L}\\p{N}_’']))`, 'iu');
   const text = cleanCastSpeech(content);
   const output = [];
-  const append = (type, spoken, speaker) => {
+  const append = (type, spoken, speaker, quoteIndex) => {
     const action = speechRules?.[type] ?? ({ quoted: 'speech', asterisked: 'skip', undecorated: 'narration' })[type];
     const normalized = spoken.replace(/[*_~]+/g, '').replace(/\s+/g, ' ').trim();
     if (action === 'skip' || !/[\p{L}\p{N}]/u.test(normalized)) return;
-    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
-    const inherited = action === 'narration' ? narrator : null;
-    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);
-    const connectionId = inherited?.connectionId ?? connection?.id;
-    const parameters = inherited?.parameters;
-    const last = output.at(-1);
-    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters && last.text.length + normalized.length < 3500) last.text += ` ${normalized}`;
-    else output.push({ voice, text: normalized, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}) });
+    output.push({ action, text: normalized, speaker, quoteIndex });
   };
   let cursor = 0;
   for (const match of text.matchAll(/\*([^*]+)\*|“([^”]+)”|"([^"\n]+)"/g)) {
@@ -140,10 +135,35 @@ export function planCastSpeech(content, { characters, profile, usable, connectio
       const speaker = roster.has(attributed) ? roster.get(attributed) : attributed && !NON_SPEAKER_NAMES.has(attributed) ? { role: 'npc' } : null;
       // A script-style name label is read by the player as attribution, not prose.
       append('undecorated', prefix?.[1] ? before.slice(0, before.length - prefix[0].length + (/[\n.!?:;]/.test(prefix[0][0]) ? 1 : 0)) : before);
-      append('quoted', match[2] ?? match[3], speaker);
+      append('quoted', match[2] ?? match[3], speaker, match.index);
     }
     cursor = end;
   }
   append('undecorated', text.slice(cursor));
+  return { text, segments: output };
+}
+
+export function unresolvedCastQuotes(segments) {
+  return segments.filter(({ action, speaker, quoteIndex }) => action === 'speech' && !speaker && quoteIndex !== undefined);
+}
+
+export function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator, attributions, segments }) {
+  const defaults = castVoiceDefaults(profile, usable, connectionVoice);
+  if (!defaults.main) return [];
+  const speakers = new Map(characters.filter(({ role }) => role === 'main' || role === 'npc').map(character => [character.id, character]));
+  const output = [];
+  for (const segment of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
+    const { action, text, quoteIndex } = segment;
+    const attributed = action === 'speech' && quoteIndex !== undefined ? attributions?.[quoteIndex] : undefined;
+    const speaker = segment.speaker ?? speakers.get(attributed);
+    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
+    const inherited = action === 'narration' ? narrator : null;
+    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);
+    const connectionId = inherited?.connectionId ?? connection?.id;
+    const parameters = inherited?.parameters;
+    const last = output.at(-1);
+    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters && last.text.length + text.length < 3500) last.text += ` ${text}`;
+    else output.push({ voice, text, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}) });
+  }
   return output;
 }

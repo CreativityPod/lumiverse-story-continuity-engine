@@ -213,6 +213,8 @@ function formatDeadlineRemaining(seconds) {
 const CAST_VOICE_ATTRIBUTION = 'For audio playback, identify who speaks each stretch of dialogue. Use the speaker’s name or established title near the quotation, for example “Stay here,” Mara said, or Mara: “Stay here.” Identify new speakers too. Keep the story in its usual writing style.';
 const DEFAULT_CAST_PREVIEW_TEXT = 'The lantern is lit. We can find our way from here.';
 const MAX_CAST_PREVIEW_LENGTH = 500;
+const CAST_DECISION_TIMEOUT_MS = 3000;
+const MAX_CAST_DECISION_TEXT = 24000;
 
 function normalizeCastPreviewText(value) {
   return typeof value === 'string' ? value.trim().slice(0, MAX_CAST_PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, '') : '';
@@ -227,6 +229,8 @@ function normalizeCastVoices(value) {
     enabled: value?.enabled === true,
     autoPlay: value?.autoPlay === true,
     connectionId: voiceId(value?.connectionId),
+    speakerMode: value?.speakerMode === 'decision' ? 'decision' : 'local',
+    speakerConnectionId: voiceId(value?.speakerConnectionId),
     profiles: profiles.flatMap(profile => {
       const connectionId = voiceId(profile?.connectionId);
       if (!connectionId) return [];
@@ -300,9 +304,7 @@ function cleanCastSpeech(text) {
     .replace(/&(?:quot|ldquo|rdquo|apos|nbsp|amp);/g, entity => ({ '&quot;': '"', '&ldquo;': '“', '&rdquo;': '”', '&apos;': "'", '&nbsp;': ' ', '&amp;': '&' })[entity]);
 }
 
-function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator }) {
-  const defaults = castVoiceDefaults(profile, usable, connectionVoice);
-  if (!defaults.main) return [];
+function parseCastSpeech(content, characters, speechRules) {
   const roster = new Map();
   for (const { id, name, role } of characters) {
     if (typeof name !== 'string' || !name.trim() || !['main', 'npc'].includes(role)) continue;
@@ -322,18 +324,11 @@ function planCastSpeech(content, { characters, profile, usable, connection, conn
   const trailing = names && new RegExp(`^\\s*[,—–-]?\\s*(?:${named}\\s+${SPEECH_VERB}\\b|${SPEECH_VERB}\\s+${named}(?![\\p{L}\\p{N}_’']))`, 'iu');
   const text = cleanCastSpeech(content);
   const output = [];
-  const append = (type, spoken, speaker) => {
+  const append = (type, spoken, speaker, quoteIndex) => {
     const action = speechRules?.[type] ?? ({ quoted: 'speech', asterisked: 'skip', undecorated: 'narration' })[type];
     const normalized = spoken.replace(/[*_~]+/g, '').replace(/\s+/g, ' ').trim();
     if (action === 'skip' || !/[\p{L}\p{N}]/u.test(normalized)) return;
-    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
-    const inherited = action === 'narration' ? narrator : null;
-    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);
-    const connectionId = inherited?.connectionId ?? connection?.id;
-    const parameters = inherited?.parameters;
-    const last = output.at(-1);
-    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters && last.text.length + normalized.length < 3500) last.text += ` ${normalized}`;
-    else output.push({ voice, text: normalized, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}) });
+    output.push({ action, text: normalized, speaker, quoteIndex });
   };
   let cursor = 0;
   for (const match of text.matchAll(/\*([^*]+)\*|“([^”]+)”|"([^"\n]+)"/g)) {
@@ -352,11 +347,36 @@ function planCastSpeech(content, { characters, profile, usable, connection, conn
       const speaker = roster.has(attributed) ? roster.get(attributed) : attributed && !NON_SPEAKER_NAMES.has(attributed) ? { role: 'npc' } : null;
       // A script-style name label is read by the player as attribution, not prose.
       append('undecorated', prefix?.[1] ? before.slice(0, before.length - prefix[0].length + (/[\n.!?:;]/.test(prefix[0][0]) ? 1 : 0)) : before);
-      append('quoted', match[2] ?? match[3], speaker);
+      append('quoted', match[2] ?? match[3], speaker, match.index);
     }
     cursor = end;
   }
   append('undecorated', text.slice(cursor));
+  return { text, segments: output };
+}
+
+function unresolvedCastQuotes(segments) {
+  return segments.filter(({ action, speaker, quoteIndex }) => action === 'speech' && !speaker && quoteIndex !== undefined);
+}
+
+function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator, attributions, segments }) {
+  const defaults = castVoiceDefaults(profile, usable, connectionVoice);
+  if (!defaults.main) return [];
+  const speakers = new Map(characters.filter(({ role }) => role === 'main' || role === 'npc').map(character => [character.id, character]));
+  const output = [];
+  for (const segment of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
+    const { action, text, quoteIndex } = segment;
+    const attributed = action === 'speech' && quoteIndex !== undefined ? attributions?.[quoteIndex] : undefined;
+    const speaker = segment.speaker ?? speakers.get(attributed);
+    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
+    const inherited = action === 'narration' ? narrator : null;
+    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);
+    const connectionId = inherited?.connectionId ?? connection?.id;
+    const parameters = inherited?.parameters;
+    const last = output.at(-1);
+    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters && last.text.length + text.length < 3500) last.text += ` ${text}`;
+    else output.push({ voice, text, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}) });
+  }
   return output;
 }
 
@@ -371,7 +391,7 @@ async function castVoiceRequest(path, options) {
 const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(response => response.json());
 const abortError = () => new DOMException('Playback stopped', 'AbortError');
 
-function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
+function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback }) {
   let audioContext, session, confirmation;
   const forwarded = new WeakSet();
   const AudioEngine = globalThis.AudioContext ?? globalThis.webkitAudioContext;
@@ -469,9 +489,12 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
         narrator = inheritedCastNarrator(routing.profile, connections, ...choices);
       }
       signal.throwIfAborted();
-      const plan = preview ? [{ connectionId: routing.connection.id, ...preview }]
-        : planCastSpeech(message.content, { ...routing, narrator, speechRules: hostSettings?.speechDetectionRules });
-      if (!plan.length || plan.length > 80 || plan.some(item => item.text.length > 5000)) {
+      const speechRules = hostSettings?.speechDetectionRules;
+      const segments = preview ? null : parseCastSpeech(message.content, routing.characters, speechRules).segments;
+      const validPlan = plan => plan.length > 0 && plan.length <= 80 && plan.every(item => item.text.length <= 5000);
+      const options = { ...routing, narrator, speechRules, segments };
+      let plan = preview ? [{ connectionId: routing.connection.id, ...preview }] : planCastSpeech(message.content, options);
+      if (!validPlan(plan)) {
         if (!automatic) forward(button, chatId);
         return;
       }
@@ -485,6 +508,15 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
         else resumeTimeout.addEventListener('abort', () => reject(resumeTimeout.reason), { once: true });
       })]);
       signal.throwIfAborted();
+      if (!preview && routing.useDecision && message.content.length <= MAX_CAST_DECISION_TEXT
+        && routing.characters.some(({ role }) => role === 'main' || role === 'npc') && unresolvedCastQuotes(segments).length) {
+        const attributions = await decide(chatId, message, routing.speakerConnectionId, signal);
+        signal.throwIfAborted();
+        if (attributions && Object.keys(attributions).length) {
+          const attributedPlan = planCastSpeech(message.content, { ...options, attributions });
+          if (validPlan(attributedPlan)) plan = attributedPlan;
+        }
+      }
       const prepare = item => synthesize(item, hostSettings?.ttsSpeed, signal)
         .then(clip => ({ clip }), error => ({ error }));
       let pending = prepare(plan[0]);
@@ -597,11 +629,12 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
 
 function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId }) {
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
+  let canUseDecision = false, decisionReason = '', decisionConnections = [], decisionConnectionsError = '';
   let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
   let catalogRequest, connectionsRequest, playbackNotice, disposed = false, voiceLimit = 60;
   let libraryModal, previewTask;
   let previewTextDirty = false, previewReadRequest, previewSaveRequest, previewSaveTimer;
-  const pendingSaves = new Map(), messageRequests = new Map(), profileRows = [];
+  const pendingSaves = new Map(), messageRequests = new Map(), decisionRequests = new Map(), profileRows = [];
   const supported = typeof ctx.tts?.stop === 'function' && typeof ctx.connections?.list === 'function'
     && typeof ctx.messages?.getContent === 'function' && typeof ctx.messages?.getRecent === 'function' && typeof ctx.dom.getMessageId === 'function';
   const activeConnection = () => connections.find(connection => connection.id === settings.connectionId);
@@ -625,7 +658,8 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   const routing = () => {
     const connection = activeConnection(), profile = activeProfile();
     if (!supported || !allowed || !chatId || !settings.enabled || !connection || !profile) return null;
-    return { chatId, connection, connections, profile, usable: usableVoices().map(voice => voice.id), connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay };
+    return { chatId, connection, connections, profile, usable: usableVoices().map(voice => voice.id), connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay,
+      useDecision: canUseDecision && settings.speakerMode === 'decision', speakerConnectionId: settings.speakerConnectionId };
   };
 
   function showPlaybackNotice(text, messageId) {
@@ -668,7 +702,29 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     });
   }
 
-  const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, feedback: showPlaybackNotice }) : null;
+  function decide(targetChatId, message, connectionId, signal) {
+    if (targetChatId !== chatId || signal.aborted) return Promise.resolve(null);
+    const requestId = newRequestId();
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(CAST_DECISION_TIMEOUT_MS)]);
+    return new Promise(resolve => {
+      const finish = value => {
+        decisionRequests.delete(requestId);
+        timeout.removeEventListener('abort', abort);
+        resolve(value);
+      };
+      const abort = () => {
+        finish(null);
+        try { ctx.sendToBackend({ type: 'story_cast_voice_decision_cancel', chatId: targetChatId, requestId }); } catch { /* backend has its own deadline */ }
+      };
+      timeout.addEventListener('abort', abort, { once: true });
+      decisionRequests.set(requestId, { chatId: targetChatId, finish });
+      try { ctx.sendToBackend({ type: 'story_cast_voice_decide', chatId: targetChatId, requestId,
+        messageId: message.id, content: message.content, swipeId: message.swipe_id, connectionId }); }
+      catch { finish(null); }
+    });
+  }
+
+  const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, decide, feedback: showPlaybackNotice }) : null;
   const description = element('div', 'sce-hint', 'Enable text-to-speech in Lumiverse, then use the existing speaker button to hear the cast voices in this chat.');
   section.append(description);
   const master = control('switch', section, 'Use Cast Voices in this chat', false, {}, value => {
@@ -686,6 +742,18 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   const defaultsControls = Object.fromEntries(defaultFields.map(([key, label]) => [key,
     control('select', defaults, label, '', { options: [] }, value => updateProfile(profile => { profile[key] = value; }))]));
   const defaultLabels = { narrator: 'Follow Lumiverse narrator', main: 'Use connection default', npc: 'Use default main character voice' };
+  const speakerDetection = control('select', defaults, 'Speaker detection', 'local', { options: [
+    { value: 'local', label: 'Local' }, { value: 'decision', label: 'Local + Decision' },
+  ] }, value => {
+    update(draft => { draft.speakerMode = value; });
+    if (value === 'decision') refreshDecisionConnections();
+  });
+  const decisionFields = element('div', 'sce-details-body');
+  defaults.append(decisionFields);
+  const decisionConnection = control('select', decisionFields, 'Speaker Decision connection', '', { options: [] },
+    value => update(draft => { draft.speakerConnectionId = value; }));
+  const decisionHint = element('div', 'sce-hint');
+  decisionFields.append(decisionHint);
 
   const libraryButton = button(fields, 'Voice library', openLibrary);
   libraryButton.setAttribute('aria-haspopup', 'dialog');
@@ -775,8 +843,10 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const connection = connections.find(entry => entry.id === draft.connectionId);
     if (draft.enabled && connection?.voice) ensureProfile(draft, connection);
     const priorConnection = settings.connectionId;
+    const decisionChanged = draft.speakerMode !== settings.speakerMode || draft.speakerConnectionId !== settings.speakerConnectionId;
     settings = normalizeCastVoices(draft);
     if (settings.connectionId !== priorConnection || !settings.enabled) { closeLibrary(); playback?.stop(); }
+    else if (decisionChanged) playback?.stop();
     if (settings.connectionId !== priorConnection) { search.value = ''; filter.checked = false; voiceLimit = 60; attemptedCatalogKey = ''; catalogError = ''; }
     save();
     render();
@@ -808,6 +878,11 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       settings = authoritative;
       notice.textContent = `Cast Voices settings could not be saved. ${error.message}`;
     }
+  }
+
+  function refreshDecisionConnections() {
+    if (!canUseDecision) return;
+    try { ctx.sendToBackend({ type: 'story_get_retrieval_connections' }); } catch { /* Default remains usable */ }
   }
 
   async function loadConnections(force = false) {
@@ -1063,6 +1138,15 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       const selected = profile?.[key] || '';
       input.options(voiceOptions(selected, defaultLabels[key])); input.set(selected); input.disable(!connection || !usable.length);
     }
+    speakerDetection.set(settings.speakerMode);
+    decisionFields.hidden = settings.speakerMode !== 'decision';
+    const decisionOptions = [{ value: '', label: 'Default Decision connection' }, ...decisionConnections];
+    if (settings.speakerConnectionId && !decisionOptions.some(entry => entry.value === settings.speakerConnectionId))
+      decisionOptions.push({ value: settings.speakerConnectionId, label: 'Saved Decision connection unavailable' });
+    decisionConnection.options(decisionOptions);
+    decisionConnection.set(settings.speakerConnectionId); decisionConnection.disable(!canUseDecision);
+    decisionHint.textContent = !canUseDecision ? `${decisionReason || 'The Decision API is unavailable.'} Using local speaker detection.`
+      : decisionConnectionsError || 'Sends the reply and cast names for unclear dialogue. Playback uses local detection if the request fails or takes over 3 seconds.';
     libraryButton.disabled = !editable || !settings.enabled || !connection;
     search.disabled = filter.disabled = customInput.disabled = add.disabled = !connection;
     refresh.disabled = !settings.enabled || !editable;
@@ -1083,7 +1167,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
     playbackNotice = null;
     catalogRequest?.controller.abort(); catalogRequest = null; attemptedCatalogKey = '';
-    chatId = nextId; allowed = false; characters = []; settings = authoritative = normalizeCastVoices(null);
+    chatId = nextId; allowed = canUseDecision = false; characters = []; settings = authoritative = normalizeCastVoices(null);
     ttsDetails.open = false;
     search.value = ''; filter.checked = false; voiceLimit = 60; catalogError = ''; notice.textContent = ''; render();
   }
@@ -1093,14 +1177,18 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     showStatus(status) {
       setChat(status.chatId);
       const wasAllowed = allowed;
+      const wasDecisionAvailable = canUseDecision;
       const priorConnection = settings.connectionId;
       allowed = status.canUseCastVoices === true;
+      canUseDecision = status.retrievalInfo?.available === true;
+      decisionReason = status.retrievalInfo?.reason;
       if (!allowed) playback?.stop();
       characters = status.snapshot?.characters ?? [];
       authoritative = normalizeCastVoices(status.castVoices);
       settings = pendingSaves.get(chatId)?.settings ?? authoritative;
       if (!settings.enabled || settings.connectionId !== priorConnection) { closeLibrary(); playback?.stop(); }
       render();
+      if (allowed && canUseDecision && !wasDecisionAvailable && settings.speakerMode === 'decision') refreshDecisionConnections();
       if (allowed && !wasAllowed) void loadConnections();
       else if (allowed) void loadCatalog();
     },
@@ -1118,7 +1206,15 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     clearProfiles() { profileRows.length = 0; },
     renderProfiles,
     autoPlay(payload) { playback?.autoPlay(payload); },
-    activate() { if (canEdit()) void loadConnections(); },
+    activate() {
+      if (canEdit()) void loadConnections();
+      if (settings.speakerMode === 'decision') refreshDecisionConnections();
+    },
+    setDecisionConnections(payload) {
+      decisionConnections = (payload.connections ?? []).map(entry => ({ value: entry.id, label: entry.name ?? entry.id }));
+      decisionConnectionsError = payload.error ?? '';
+      render();
+    },
     messageChanged(type, payload) { if (payload?.chatId === chatId) playback?.messageChanged(type, payload); },
     receive(payload) {
       if (payload.type === 'story_cast_voices_saved') {
@@ -1131,6 +1227,9 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       } else if (payload.type === 'story_cast_voice_message_result') {
         const pending = messageRequests.get(payload.requestId);
         if (pending?.chatId === payload.chatId) pending.finish(payload.error ? null : payload.message);
+      } else if (payload.type === 'story_cast_voice_decision_result') {
+        const pending = decisionRequests.get(payload.requestId);
+        if (pending?.chatId === payload.chatId) pending.finish(payload.attributions);
       } else if (payload.type === 'story_cast_voice_preview_text') {
         if (previewReadRequest && payload.requestId === previewReadRequest) {
           previewReadRequest = null;
@@ -1673,6 +1772,7 @@ export function setup(ctx) {
       const current = connection.get(); connection.options(connectionOptions); connection.set(current); connectionHint.textContent = payload.error ?? "";
     }
     if (payload?.type === "story_retrieval_connections") {
+      castVoices.setDecisionConnections(payload);
       retrievalConnectionOptions = [{ value: "", label: "Default Decision connection" }, ...(payload.connections ?? []).map(entry => ({ value: entry.id, label: entry.name ?? entry.id }))];
       const current = retrievalConnection.get(); retrievalConnection.options(savedRetrievalOptions(current)); retrievalConnection.set(current);
       retrievalHint.textContent = payload.error || "Choose a Decision connection in Lumiverse, then enable Jev-assisted selection and save.";

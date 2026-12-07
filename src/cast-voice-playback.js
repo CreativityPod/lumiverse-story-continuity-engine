@@ -1,4 +1,4 @@
-import { DEFAULT_CAST_PREVIEW_TEXT, inheritedCastNarrator, normalizeCastPreviewText, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
+import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_DECISION_TEXT, inheritedCastNarrator, normalizeCastPreviewText, parseCastSpeech, planCastSpeech, readCastVoiceRef, unresolvedCastQuotes } from './cast-voices.js';
 
 export async function castVoiceRequest(path, options) {
   const response = await fetch(`/api/v1${path}`, { credentials: 'include', ...options });
@@ -10,7 +10,7 @@ export async function castVoiceRequest(path, options) {
 const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(response => response.json());
 const abortError = () => new DOMException('Playback stopped', 'AbortError');
 
-export function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
+export function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback }) {
   let audioContext, session, confirmation;
   const forwarded = new WeakSet();
   const AudioEngine = globalThis.AudioContext ?? globalThis.webkitAudioContext;
@@ -108,9 +108,12 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
         narrator = inheritedCastNarrator(routing.profile, connections, ...choices);
       }
       signal.throwIfAborted();
-      const plan = preview ? [{ connectionId: routing.connection.id, ...preview }]
-        : planCastSpeech(message.content, { ...routing, narrator, speechRules: hostSettings?.speechDetectionRules });
-      if (!plan.length || plan.length > 80 || plan.some(item => item.text.length > 5000)) {
+      const speechRules = hostSettings?.speechDetectionRules;
+      const segments = preview ? null : parseCastSpeech(message.content, routing.characters, speechRules).segments;
+      const validPlan = plan => plan.length > 0 && plan.length <= 80 && plan.every(item => item.text.length <= 5000);
+      const options = { ...routing, narrator, speechRules, segments };
+      let plan = preview ? [{ connectionId: routing.connection.id, ...preview }] : planCastSpeech(message.content, options);
+      if (!validPlan(plan)) {
         if (!automatic) forward(button, chatId);
         return;
       }
@@ -124,6 +127,15 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
         else resumeTimeout.addEventListener('abort', () => reject(resumeTimeout.reason), { once: true });
       })]);
       signal.throwIfAborted();
+      if (!preview && routing.useDecision && message.content.length <= MAX_CAST_DECISION_TEXT
+        && routing.characters.some(({ role }) => role === 'main' || role === 'npc') && unresolvedCastQuotes(segments).length) {
+        const attributions = await decide(chatId, message, routing.speakerConnectionId, signal);
+        signal.throwIfAborted();
+        if (attributions && Object.keys(attributions).length) {
+          const attributedPlan = planCastSpeech(message.content, { ...options, attributions });
+          if (validPlan(attributedPlan)) plan = attributedPlan;
+        }
+      }
       const prepare = item => synthesize(item, hostSettings?.ttsSpeed, signal)
         .then(clip => ({ clip }), error => ({ error }));
       let pending = prepare(plan[0]);

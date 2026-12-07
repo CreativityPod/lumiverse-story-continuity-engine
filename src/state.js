@@ -5,6 +5,7 @@ import { renderContinuityContext } from "./render.js";
 import { normalizeTrackerDiagnostics } from "./diagnostics.js";
 import { normalizeInitialWorldDefaults } from "./clock.js";
 import { CAST_VOICE_ATTRIBUTION, normalizeCastVoices } from "./cast-voices.js";
+import { normalizeCastSpeakerCache } from "./cast-speaker-decision.js";
 
 export const SETUP_FORMAT = "story-continuity-initial-setup";
 export const IMPORT_LOADED_TEXT = "Story setup loaded. Use Begin Story in the Story Continuity drawer when ready.";
@@ -172,6 +173,7 @@ export function normalizeStore(value, chatId) {
   if (!value || value.schemaVersion !== 1 || value.chatId !== chatId) return empty;
   const next = { ...empty, ...value, processing: false };
   next.castVoices = normalizeCastVoices(value.castVoices);
+  next.castSpeakerCache = normalizeCastSpeakerCache(value.castSpeakerCache);
   const initialWorldDefaults = normalizeInitialWorldDefaults(value.initialWorldDefaults?.values);
   next.initialWorldDefaults = initialWorldDefaults && value.initialWorldDefaults.sourceFingerprint === next.sourceFingerprint
     ? { sourceFingerprint: next.sourceFingerprint, values: initialWorldDefaults } : null;
