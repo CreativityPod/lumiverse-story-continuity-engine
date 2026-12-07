@@ -712,27 +712,30 @@ export function createStoryEngine(api) {
     if (pendingCastDecisions.has(requestKey)) return;
     const controller = new AbortController(), { signal } = controller;
     pendingCastDecisions.set(requestKey, controller);
-    const timer = setTimeout(() => controller.abort(), CAST_DECISION_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(new DOMException("Decision playback timed out", "TimeoutError")), CAST_DECISION_TIMEOUT_MS);
     const stopped = new Promise(resolve => signal.addEventListener("abort", () => resolve(null), { once: true }));
     const stillActive = () => !signal.aborted && selection(userId) === chatId && !deleted.has(chatId)
       && has("chats") && has("media") && decisionRetrievalAvailability(api).available;
     const evaluate = async () => {
-      if (!stillActive() || typeof content !== "string" || content.length > MAX_CAST_DECISION_TEXT || !await api.chats.get(chatId, userId)) return null;
+      if (!stillActive() || typeof content !== "string" || !await api.chats.get(chatId, userId)) return null;
+      if (content.length > MAX_CAST_DECISION_TEXT) return { outcome: "oversize" };
       const store = await loadStore(chatId);
       if (store.blocked || !store.castVoices.enabled || store.castVoices.speakerMode !== "decision"
         || connectionId !== store.castVoices.speakerConnectionId || !stillActive()) return null;
       const message = await readCastVoiceMessage(chatId, messageId);
-      if (message.content !== content || message.swipe_id !== swipeId || !stillActive()) return null;
+      if (message.content !== content || message.swipe_id !== swipeId) return { outcome: "stale" };
+      if (!stillActive()) return null;
       return resolveCastSpeakers(api, { message, characters: store.current?.characters ?? [],
         connectionId, userId, cache: store.castSpeakerCache ?? [] }, signal);
     };
     let result;
     try { result = await Promise.race([evaluate(), stopped]); }
-    catch { /* A failed Decision call leaves playback on local attribution. */ }
+    catch { result = { outcome: "failed" }; }
     finally { clearTimeout(timer); pendingCastDecisions.delete(requestKey); }
-    const useResult = result && stillActive();
-    send({ type: "story_cast_voice_decision_result", chatId, requestId, attributions: useResult ? result.attributions : {} }, userId);
-    if (useResult && result.cacheEntry) void enqueue(chatId, async () => {
+    if (!stillActive()) result = null;
+    const outcome = signal.reason?.name === "TimeoutError" ? "timeout" : result?.outcome ?? "unavailable";
+    send({ type: "story_cast_voice_decision_result", chatId, requestId, outcome, attributions: result?.attributions ?? {} }, userId);
+    if (result?.cacheEntry) void enqueue(chatId, async () => {
       const store = await loadStore(chatId);
       store.castSpeakerCache = rememberCastSpeakers(store.castSpeakerCache ?? [], result.cacheEntry);
       await saveStore(store);

@@ -143,19 +143,15 @@ export function parseCastSpeech(content, characters, speechRules) {
   return { text, segments: output };
 }
 
-export function unresolvedCastQuotes(segments) {
-  return segments.filter(({ action, speaker, quoteIndex }) => action === 'speech' && !speaker && quoteIndex !== undefined);
+export function castSpeechQuotes(segments) {
+  return segments.filter(({ action, quoteIndex }) => action === 'speech' && quoteIndex !== undefined);
 }
 
-export function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator, attributions, segments }) {
+export function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator, segments }) {
   const defaults = castVoiceDefaults(profile, usable, connectionVoice);
   if (!defaults.main) return [];
-  const speakers = new Map(characters.filter(({ role }) => role === 'main' || role === 'npc').map(character => [character.id, character]));
   const output = [];
-  for (const segment of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
-    const { action, text, quoteIndex } = segment;
-    const attributed = action === 'speech' && quoteIndex !== undefined ? attributions?.[quoteIndex] : undefined;
-    const speaker = segment.speaker ?? speakers.get(attributed);
+  for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
     const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
     const inherited = action === 'narration' ? narrator : null;
     const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);

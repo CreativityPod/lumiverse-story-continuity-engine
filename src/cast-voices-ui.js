@@ -5,7 +5,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
   let canUseDecision = false, decisionReason = '', decisionConnections = [], decisionConnectionsError = '';
   let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
-  let catalogRequest, connectionsRequest, playbackNotice, disposed = false, voiceLimit = 60;
+  let catalogRequest, connectionsRequest, playbackNotice, decisionSummaryMessage, disposed = false, voiceLimit = 60;
   let libraryModal, previewTask;
   let previewTextDirty = false, previewReadRequest, previewSaveRequest, previewSaveTimer;
   const pendingSaves = new Map(), messageRequests = new Map(), decisionRequests = new Map(), profileRows = [];
@@ -33,22 +33,38 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     const connection = activeConnection(), profile = activeProfile();
     if (!supported || !allowed || !chatId || !settings.enabled || !connection || !profile) return null;
     return { chatId, connection, connections, profile, usable: usableVoices().map(voice => voice.id), connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay,
-      useDecision: canUseDecision && settings.speakerMode === 'decision', speakerConnectionId: settings.speakerConnectionId };
+      useDecision: settings.speakerMode === 'decision', decisionAvailable: canUseDecision, speakerConnectionId: settings.speakerConnectionId };
   };
 
-  function showPlaybackNotice(text, messageId) {
+  function showPlaybackNotice(text, messageId, decision = false) {
     if (!messageId && previewTask) {
       libraryNotice.textContent = text;
       return;
     }
     notice.textContent = text;
-    if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
-    const target = messageId && ctx.dom.findMessageElement?.(messageId);
-    if (target && ctx.dom.inject) {
-      playbackNotice = ctx.dom.inject(target, '<div class="sce-cast-playback-notice" role="status"></div>', 'beforeend');
-      const child = playbackNotice?.querySelector('.sce-cast-playback-notice');
-      if (child) child.textContent = text;
-    }
+    decisionSummaryMessage = null;
+    try {
+      if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
+      playbackNotice = null;
+      const target = text && messageId && ctx.dom.findMessageElement?.(messageId);
+      if (!target || !ctx.dom.inject) return;
+      const annotation = element('div', 'sce-cast-playback-notice', text);
+      annotation.setAttribute('role', 'status');
+      if (decision) annotation.dataset.sceDecisionSummary = '';
+      playbackNotice = ctx.dom.inject(target, annotation.outerHTML, 'beforeend');
+    } catch { /* The drawer still shows the notice when the message bubble is unavailable. */ }
+  }
+
+  function showDecisionSummary({ outcome, matched, total, elapsedMs }, message) {
+    const detail = {
+      cached: 'Cached matches', timeout: 'Decision timed out', failed: 'Decision request failed',
+      unavailable: 'Decision unavailable', no_cast: 'Tracked cast unavailable', oversize: 'Decision batch too large',
+      stale: 'Reply changed', audio_limit: 'Voice plan exceeds playback limits',
+    }[outcome];
+    const elapsed = ['evaluated', 'cached', 'timeout', 'failed'].includes(outcome) ? `${(elapsedMs / 1000).toFixed(1)} s` : '';
+    const counts = total ? [`Decision matches ${matched}/${total} quotes`, `Local fallback ${total - matched}`] : ['No spoken quotes'];
+    showPlaybackNotice(['Cast Voices', ...counts, detail, elapsed].filter(Boolean).join(' · '), message.id, true);
+    decisionSummaryMessage = message;
   }
 
   function readMessage(targetChatId, messageId, signal, authoritativeRead = false) {
@@ -87,7 +103,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
         resolve(value);
       };
       const abort = () => {
-        finish(null);
+        finish(signal.aborted ? null : { outcome: 'timeout' });
         try { ctx.sendToBackend({ type: 'story_cast_voice_decision_cancel', chatId: targetChatId, requestId }); } catch { /* backend has its own deadline */ }
       };
       timeout.addEventListener('abort', abort, { once: true });
@@ -98,7 +114,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     });
   }
 
-  const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, decide, feedback: showPlaybackNotice }) : null;
+  const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, decide, feedback: showPlaybackNotice, decisionFeedback: showDecisionSummary }) : null;
   const description = element('div', 'sce-hint', 'Enable text-to-speech in Lumiverse, then use the existing speaker button to hear the cast voices in this chat.');
   section.append(description);
   const master = control('switch', section, 'Use Cast Voices in this chat', false, {}, value => {
@@ -221,6 +237,8 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     settings = normalizeCastVoices(draft);
     if (settings.connectionId !== priorConnection || !settings.enabled) { closeLibrary(); playback?.stop(); }
     else if (decisionChanged) playback?.stop();
+    if (decisionSummaryMessage && (decisionChanged || !settings.enabled || settings.connectionId !== priorConnection))
+      showPlaybackNotice('', decisionSummaryMessage.id);
     if (settings.connectionId !== priorConnection) { search.value = ''; filter.checked = false; voiceLimit = 60; attemptedCatalogKey = ''; catalogError = ''; }
     save();
     render();
@@ -520,7 +538,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     decisionConnection.options(decisionOptions);
     decisionConnection.set(settings.speakerConnectionId); decisionConnection.disable(!canUseDecision);
     decisionHint.textContent = !canUseDecision ? `${decisionReason || 'The Decision API is unavailable.'} Using local speaker detection.`
-      : decisionConnectionsError || 'Sends the reply and cast names for unclear dialogue. Playback uses local detection if the request fails or takes over 3 seconds.';
+      : decisionConnectionsError || 'Sends the reply and cast names to review all spoken quotes together. Local detection fills in missing matches and takes over after 3 seconds.';
     libraryButton.disabled = !editable || !settings.enabled || !connection;
     search.disabled = filter.disabled = customInput.disabled = add.disabled = !connection;
     refresh.disabled = !settings.enabled || !editable;
@@ -539,7 +557,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     closeLibrary();
     playback?.stop();
     if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
-    playbackNotice = null;
+    playbackNotice = decisionSummaryMessage = null;
     catalogRequest?.controller.abort(); catalogRequest = null; attemptedCatalogKey = '';
     chatId = nextId; allowed = canUseDecision = false; characters = []; settings = authoritative = normalizeCastVoices(null);
     ttsDetails.open = false;
@@ -589,7 +607,15 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       decisionConnectionsError = payload.error ?? '';
       render();
     },
-    messageChanged(type, payload) { if (payload?.chatId === chatId) playback?.messageChanged(type, payload); },
+    messageChanged(type, payload) {
+      if (payload?.chatId !== chatId) return;
+      const previous = decisionSummaryMessage, current = payload.message;
+      if (previous && previous.id === (payload.messageId ?? current?.id)
+        && (['MESSAGE_DELETED', 'MESSAGE_SWIPED', 'SWIPE_EDITED'].includes(type)
+          || type === 'MESSAGE_EDITED' && current && (typeof current.content === 'string' && current.content !== previous.content
+            || Number.isInteger(current.swipe_id) && current.swipe_id !== previous.swipe_id))) showPlaybackNotice('', previous.id);
+      playback?.messageChanged(type, payload);
+    },
     receive(payload) {
       if (payload.type === 'story_cast_voices_saved') {
         if (pendingSaves.get(payload.chatId)?.requestId !== payload.requestId) return;
@@ -603,7 +629,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
         if (pending?.chatId === payload.chatId) pending.finish(payload.error ? null : payload.message);
       } else if (payload.type === 'story_cast_voice_decision_result') {
         const pending = decisionRequests.get(payload.requestId);
-        if (pending?.chatId === payload.chatId) pending.finish(payload.attributions);
+        if (pending?.chatId === payload.chatId) pending.finish(payload);
       } else if (payload.type === 'story_cast_voice_preview_text') {
         if (previewReadRequest && payload.requestId === previewReadRequest) {
           previewReadRequest = null;

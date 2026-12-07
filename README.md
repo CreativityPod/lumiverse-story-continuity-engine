@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.8.4** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.9.0** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.8.4.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.9.0.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode, then select **Save Settings**. Without a selection, the host's default connection is used.
@@ -63,7 +63,9 @@ Cast Voice settings are stored per chat and inherit on a fork. **Export Initial 
 
 **Speaker detection** defaults to **Local**. To help identify speakers in less explicitly attributed replies, grant SCE **Decisions** permission and select **Local + Decision** under **Cast Voices → TTS settings**. Choose a **Speaker Decision connection** or use Lumiverse’s default. These choices save automatically for the chat and work independently of Jev-assisted tracker retrieval.
 
-When local detection leaves quoted dialogue unresolved, SCE can send the cleaned reply text and tracked cast names to the Decision provider in one batch. It waits up to three seconds before starting TTS. Confident matches use the character’s configured voice or role default. Unresolved dialogue uses the main character default. SCE caches recent accepted matches for the same reply and swipe so voice changes can reuse them. Voice previews and replay of saved audio require no attribution call.
+**Local + Decision** sends the cleaned reply and tracked cast names in a single batch covering every spoken quote. Confident Decision matches take precedence. Each remaining quote uses local detection, and unattributed dialogue uses the main character default. If the batch fails, exceeds the request limits, or takes more than three seconds, playback uses local detection throughout. The playback summary shows how many quotes used Decision and local attribution, how long the request took, and any fallback reason.
+
+SCE caches recent accepted matches for the same reply and swipe so voice changes can reuse them. Voice previews and replay of saved audio require no attribution call.
 
 ## Original setup import/export
 

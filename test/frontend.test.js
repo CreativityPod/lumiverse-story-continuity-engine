@@ -165,11 +165,12 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
   }
 });
 
-test('the speaker button waits for one Decision batch and falls back on deadline', async t => {
+test('Decision can correct local speakers and playback reports partial matches and deadline fallback', async t => {
   mockCastAudio(t);
-  const content = 'Mara checks the corridor. “All clear.” “How long?”';
+  const content = 'Ada looks at Mara. “Do we go now?” Mara answered, “Wait here.”';
   const message = { id: 'reply', content, swipe_id: 2, hasAudio: false, audioId: null };
   const synthesis = [];
+  let speechDetectionRules;
   const decisionDeadlines = [], realTimeout = AbortSignal.timeout.bind(AbortSignal);
   t.mock.method(AbortSignal, 'timeout', ms => {
     if (ms !== 3000) return realTimeout(ms);
@@ -179,7 +180,7 @@ test('the speaker button waits for one Decision batch and falls back on deadline
   });
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (url.endsWith('/voices')) return Response.json({ voices: ['narrator', 'main', 'npc'].map(id => ({ id, name: id })) });
-    if (url.endsWith('/voiceSettings')) return Response.json({ value: {} });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { speechDetectionRules } });
     if (url.endsWith('/synthesize')) {
       synthesis.push(JSON.parse(options.body));
       return new Response(new Blob(['audio'], { type: 'audio/mpeg' }));
@@ -222,17 +223,19 @@ test('the speaker button waits for one Decision batch and falls back on deadline
     assert.equal(request.connectionId, 'speaker-profile');
     assert.equal(request.swipeId, 2);
     assert.equal(synthesis.length, 0);
-    const answer = { type: 'story_cast_voice_decision_result', chatId: 'chat', attributions: { [content.indexOf('“All clear.')]: 'npc:mara' } };
+    const answer = { type: 'story_cast_voice_decision_result', chatId: 'chat', outcome: 'evaluated', attributions: { [content.indexOf('“Do we go now?')]: 'char:ada' } };
     h.backend({ ...answer, requestId: request.requestId });
     await waitForCast(() => requests('story_cast_voice_message').length === 1);
     const read = requests('story_cast_voice_message')[0];
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read.requestId, message });
     await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
-    assert.deepEqual(synthesis.map(entry => entry.voice), ['narrator', 'npc', 'main']);
+    assert.deepEqual(synthesis.map(entry => entry.voice), ['narrator', 'main', 'narrator', 'npc']);
+    const summary = () => speaker.parentElement.querySelector('[data-sce-decision-summary]')?.textContent;
+    assert.match(summary(), /Decision matches 1\/2 quotes · Local fallback 1 · [\d.]+ s/);
 
     speaker.click();
     await waitForCast(() => requests('story_cast_voice_decide').length === 2);
-    assert.equal(synthesis.length, 3);
+    assert.equal(synthesis.length, 4);
     decisionDeadlines[1].abort();
     const timedOut = requests('story_cast_voice_decide')[1];
     assert.equal(requests('story_cast_voice_decision_cancel').at(-1).requestId, timedOut.requestId);
@@ -240,7 +243,8 @@ test('the speaker button waits for one Decision batch and falls back on deadline
     await waitForCast(() => requests('story_cast_voice_message').length === 2);
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: requests('story_cast_voice_message')[1].requestId, message });
     await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
-    assert.deepEqual(synthesis.slice(3).map(entry => entry.voice), ['narrator', 'main']);
+    assert.deepEqual(synthesis.slice(4).map(entry => entry.voice), ['narrator', 'npc', 'narrator', 'npc']);
+    assert.match(summary(), /Decision matches 0\/2 quotes · Local fallback 2 · Decision timed out/);
 
     speaker.click();
     await waitForCast(() => requests('story_cast_voice_decide').length === 3);
@@ -248,7 +252,17 @@ test('the speaker button waits for one Decision batch and falls back on deadline
     h.backend({ ...answer, requestId: requests('story_cast_voice_decide')[2].requestId });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(requests('story_cast_voice_decision_cancel').length, 2);
-    assert.equal(synthesis.length, 5);
+    assert.equal(synthesis.length, 8);
+    assert.equal(summary(), undefined);
+
+    speechDetectionRules = { quoted: 'narration' };
+    speaker.click();
+    await waitForCast(() => requests('story_cast_voice_message').length === 3);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: requests('story_cast_voice_message')[2].requestId, message });
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(requests('story_cast_voice_decide').length, 3);
+    assert.equal(synthesis.at(-1).voice, 'narrator');
+    assert.match(summary(), /No spoken quotes/);
   } finally {
     h.restore();
   }

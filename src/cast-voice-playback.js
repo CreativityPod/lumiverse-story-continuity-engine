@@ -1,4 +1,4 @@
-import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_DECISION_TEXT, inheritedCastNarrator, normalizeCastPreviewText, parseCastSpeech, planCastSpeech, readCastVoiceRef, unresolvedCastQuotes } from './cast-voices.js';
+import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_DECISION_TEXT, castSpeechQuotes, inheritedCastNarrator, normalizeCastPreviewText, parseCastSpeech, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
 
 export async function castVoiceRequest(path, options) {
   const response = await fetch(`/api/v1${path}`, { credentials: 'include', ...options });
@@ -10,7 +10,7 @@ export async function castVoiceRequest(path, options) {
 const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(response => response.json());
 const abortError = () => new DOMException('Playback stopped', 'AbortError');
 
-export function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback }) {
+export function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback, decisionFeedback }) {
   let audioContext, session, confirmation;
   const forwarded = new WeakSet();
   const AudioEngine = globalThis.AudioContext ?? globalThis.webkitAudioContext;
@@ -127,14 +127,29 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
         else resumeTimeout.addEventListener('abort', () => reject(resumeTimeout.reason), { once: true });
       })]);
       signal.throwIfAborted();
-      if (!preview && routing.useDecision && message.content.length <= MAX_CAST_DECISION_TEXT
-        && routing.characters.some(({ role }) => role === 'main' || role === 'npc') && unresolvedCastQuotes(segments).length) {
-        const attributions = await decide(chatId, message, routing.speakerConnectionId, signal);
+      if (!preview && routing.useDecision) {
+        const started = performance.now();
+        const quotes = castSpeechQuotes(segments);
+        const cast = new Map(routing.characters.filter(({ role }) => role === 'main' || role === 'npc').map(character => [character.id, character]));
+        let outcome = !quotes.length ? 'no_quotes' : !routing.decisionAvailable ? 'unavailable' : !cast.size ? 'no_cast'
+          : message.content.length > MAX_CAST_DECISION_TEXT ? 'oversize' : '';
+        const result = outcome ? null : await decide(chatId, message, routing.speakerConnectionId, signal);
         signal.throwIfAborted();
-        if (attributions && Object.keys(attributions).length) {
-          const attributedPlan = planCastSpeech(message.content, { ...options, attributions });
+        outcome ||= result?.outcome ?? 'failed';
+        let matched = 0;
+        if (result?.attributions && Object.keys(result.attributions).length) {
+          const attributedSegments = segments.map(segment => {
+            const speaker = segment.action === 'speech' && segment.quoteIndex !== undefined
+              ? cast.get(result.attributions[segment.quoteIndex]) : undefined;
+            if (!speaker) return segment;
+            matched++;
+            return { ...segment, speaker };
+          });
+          const attributedPlan = planCastSpeech(message.content, { ...options, segments: attributedSegments });
           if (validPlan(attributedPlan)) plan = attributedPlan;
+          else { outcome = 'audio_limit'; matched = 0; }
         }
+        decisionFeedback({ outcome, matched, total: quotes.length, elapsedMs: performance.now() - started }, message);
       }
       const prepare = item => synthesize(item, hostSettings?.ttsSpeed, signal)
         .then(clip => ({ clip }), error => ({ error }));
@@ -198,6 +213,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
 
   function start(routing, { button, messageId, preview, automatic = false, expectedContent }) {
     stop();
+    if (!preview) feedback('', messageId);
     const ready = unlock();
     const job = { chatId: routing.chatId, routing, button, messageId, preview: Boolean(preview), controller: new AbortController(), unmark: markButton(button) };
     session = job;

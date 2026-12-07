@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { createStoryEngine } from "../src/backend.js";
 import { DEFAULT_CONFIG } from "../src/tracker.js";
@@ -95,56 +96,63 @@ async function castDecisionChat() {
     content, swipeId: 0, connectionId: 'speaker-provider', requestId: 'cast-decision' };
   const read = async (overrides = {}, engine = h.engine) => {
     await engine.handleFrontend({ ...decision, ...overrides }, 'owner');
-    return h.sent.at(-1).payload.attributions;
+    const { outcome, attributions } = h.sent.at(-1).payload;
+    return { outcome, attributions };
   };
   const settings = { enabled: true, connectionId: 'tts-provider', speakerMode: 'decision', speakerConnectionId: 'speaker-provider' };
   const configure = async overrides => h.engine.handleFrontend({ type: 'story_save_cast_voices', chatId: 'chat', settings: { ...settings, ...overrides } }, 'owner');
   return { ...h, configure, read, path, content };
 }
 
-test('Cast Voices batches only unclear quotes, accepts confident known speakers and caches the exact swipe', async () => {
+test('Cast Voices batches every spoken quote, accepts confident matches, and caches the exact swipe', async () => {
   const h = await castDecisionChat(), requests = [];
   h.api.decisions = { evaluate: async request => {
     requests.push(request);
     const keys = Object.keys(request.questions);
     const answer = (choice, confidence, probability) => ({ type: 'choice', choice, confidence, probabilities: { [choice]: probability } });
-    return { answers: { [keys[0]]: answer('cast_2', .9, .8), [keys[1]]: answer('cast_1', .7, .99), [keys[2]]: answer('cast_2', .9, .4) } };
+    return { answers: { [keys[0]]: answer('cast_2', .9, .8), [keys[1]]: answer('cast_1', .7, .99), [keys[2]]: answer('cast_2', .9, .4),
+      [keys[3]]: answer('unknown', 1, 1) } };
   } };
   await h.configure({ speakerMode: 'local' });
-  assert.deepEqual(await h.read(), {});
+  assert.deepEqual(await h.read(), { outcome: 'unavailable', attributions: {} });
   assert.equal(requests.length, 0);
   await h.configure();
-  assert.deepEqual(await h.read({ swipeId: 9 }), {});
-  assert.deepEqual(await h.read({ content: 'stale or supplied text' }), {});
+  assert.deepEqual(await h.read({ swipeId: 9 }), { outcome: 'stale', attributions: {} });
+  assert.deepEqual(await h.read({ content: 'stale or supplied text' }), { outcome: 'stale', attributions: {} });
   assert.equal(requests.length, 0);
 
+  const roster = h.files.get(h.path).current.characters.map(({ id, name, role }) => ({ id, name, role })).sort((a, b) => a.id.localeCompare(b.id));
+  const previousKey = createHash('sha256').update(JSON.stringify([1, 'owner', 'cast-reply', 0, h.content, 'speaker-provider', roster])).digest('hex');
+  h.files.get(h.path).castSpeakerCache = [{ key: previousKey, attributions: { [h.content.indexOf('“We can leave.')]: 'char:ada' } }];
   const first = await h.read();
-  assert.deepEqual(first, { [h.content.indexOf('“We can leave.')]: 'npc:mara' });
+  assert.deepEqual(first, { outcome: 'evaluated', attributions: { [h.content.indexOf('“Stay,')]: 'npc:mara' } });
   assert.equal(requests.length, 1);
   const request = requests[0];
   assert.equal(request.connection_id, 'speaker-provider');
   assert.equal(request.userId, 'owner');
-  assert.equal(Object.keys(request.questions).length, 3);
-  assert.deepEqual(Object.values(request.state.knownSpeakers), ['cast_1']);
-  assert.deepEqual(Object.values(request.state.spoken), ['We can leave.', 'Which way?', 'Now?']);
+  assert.deepEqual(Object.keys(request.questions), ['quote_1', 'quote_2', 'quote_3', 'quote_4']);
+  assert.equal(Object.hasOwn(request.state, 'knownSpeakers'), false);
+  assert.deepEqual(Object.values(request.state.spoken), ['Stay,', 'We can leave.', 'Which way?', 'Now?']);
   assert.match(Object.values(request.questions)[0].criteria.cast_2, /Mara/);
   assert.doesNotMatch(JSON.stringify(request), /Lantern Guild|Hidden direction|npc:mara/);
 
   // A subsequent settings save shares the chat queue with the cache write.
   await h.configure({ autoPlay: true });
-  assert.equal(h.files.get(h.path).castSpeakerCache.length, 1);
+  assert.notEqual(h.files.get(h.path).castSpeakerCache[0].key, previousKey);
   const restarted = createStoryEngine(h.api);
   await restarted.handleFrontend({ type: 'story_get_status', chatId: 'chat' }, 'owner');
-  assert.deepEqual(await h.read({}, restarted), first);
+  assert.deepEqual(await h.read({}, restarted), { ...first, outcome: 'cached' });
   assert.equal(requests.length, 1);
   const reply = h.messages.get('chat').at(-1);
   reply.swipe_id = 1;
   assert.deepEqual(await h.read({ swipeId: 1 }, restarted), first);
   reply.content = h.content.replace('window', 'shutter');
-  assert.equal(Object.keys(await h.read({ swipeId: 1, content: reply.content }, restarted)).length, 1);
+  assert.equal((await h.read({ swipeId: 1, content: reply.content }, restarted)).outcome, 'evaluated');
   assert.equal(requests.length, 3);
-  reply.content = '“I saw it,” Ada said.';
-  assert.deepEqual(await h.read({ swipeId: 1, content: reply.content }, restarted), {});
+  reply.content = 'Ada checked the window.';
+  assert.deepEqual(await h.read({ swipeId: 1, content: reply.content }, restarted), { outcome: 'no_quotes', attributions: {} });
+  reply.content = '“Ready.” '.repeat(257);
+  assert.deepEqual(await h.read({ swipeId: 1, content: reply.content }, restarted), { outcome: 'oversize', attributions: {} });
   assert.equal(requests.length, 3);
 });
 
@@ -152,7 +160,7 @@ test('a failed or timed-out Cast Voices Decision request resolves locally and le
   const h = await castDecisionChat();
   await h.configure();
   h.api.decisions = { evaluate: async () => { throw new Error('PROVIDER_ERROR'); } };
-  assert.deepEqual(await h.read(), {});
+  assert.deepEqual(await h.read(), { outcome: 'failed', attributions: {} });
   assert.equal(h.files.get(h.path).castSpeakerCache?.length ?? 0, 0);
 
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -166,11 +174,11 @@ test('a failed or timed-out Cast Voices Decision request resolves locally and le
   t.mock.timers.tick(2999);
   assert.equal(signal.aborted, false);
   t.mock.timers.tick(1);
-  assert.deepEqual(await pending, {});
+  assert.deepEqual(await pending, { outcome: 'timeout', attributions: {} });
   assert.equal(signal.aborted, true);
   assert.equal(h.files.get(h.path).castSpeakerCache?.length ?? 0, 0);
   h.permissions.delete('decisions');
-  assert.deepEqual(await h.read(), {});
+  assert.deepEqual(await h.read(), { outcome: 'unavailable', attributions: {} });
 });
 
 test('preview text is saved once per user across chats and restored after a restart', async () => {

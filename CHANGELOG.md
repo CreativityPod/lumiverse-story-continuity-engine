@@ -1,3 +1,9 @@
+# 1.9.0
+
+- Add per-chat Cast Voices with narrator, main character, and NPC defaults, voice assignments in the Continuity snapshot, and a searchable voice library with previews. Play from Lumiverse’s speaker button and save audio to the selected swipe.
+- In Local + Decision mode, evaluate all spoken quotes in one batch and use confident Decision matches first. Apply local attribution per quote when needed, including after the three-second deadline.
+- Show Decision and local fallback counts, elapsed time, and fallback reasons during playback. Regenerate saved audio to use the updated attribution.
+
 # 1.8.4
 
 - Preserve the committed setup, export, and checkpoints across failed profile refreshes. Verify cleanup ownership during both scan and deletion.
