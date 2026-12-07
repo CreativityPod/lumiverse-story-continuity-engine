@@ -1,4 +1,4 @@
-import { planCastSpeech } from './cast-voices.js';
+import { inheritedCastNarrator, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
 
 export async function castVoiceRequest(path, options) {
   const response = await fetch(`/api/v1${path}`, { credentials: 'include', ...options });
@@ -46,12 +46,12 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
     });
   }
 
-  async function synthesize(connectionId, item, speed, signal) {
+  async function synthesize(item, speed, signal) {
     const response = await castVoiceRequest('/tts/synthesize', {
       method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
       headers: { 'Content-Type': 'application/json', Accept: 'audio/*' },
-      body: JSON.stringify({ connectionId, voice: item.voice, text: item.text,
-        ...(Number.isFinite(speed) ? { parameters: { speed } } : {}) }),
+      body: JSON.stringify({ connectionId: item.connectionId, voice: item.voice, text: item.text,
+        parameters: { ...(Number.isFinite(speed) ? { speed } : {}), ...item.parameters } }),
     });
     const clip = await response.blob();
     if (!clip.size || clip.type && !clip.type.startsWith('audio/')) throw new Error('The TTS connection returned no audio.');
@@ -88,7 +88,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
       .then(setting => setting.value).catch(() => null);
     const parts = [];
     try {
-      const message = preview ? null : await readMessage(chatId, messageId, signal, automatic);
+      const message = preview ? null : await readMessage(chatId, messageId, signal, automatic || !routing.profile.narrator);
       job.message = message;
       signal.throwIfAborted();
       if (!preview && (!message || automatic && (message.hasAudio || message.content !== expectedContent))) {
@@ -98,8 +98,18 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
       const hostSettings = await settingsPromise;
       signal.throwIfAborted();
       if (automatic && (!hostSettings?.ttsEnabled || hostSettings.ttsAutoPlay)) return;
-      const plan = preview ? [{ voice: preview, text: 'The lantern is lit. We can find our way from here.' }]
-        : planCastSpeech(message.content, { ...routing, speechRules: hostSettings?.speechDetectionRules });
+      let narrator;
+      if (!preview && !routing.profile.narrator) {
+        const choices = [message.chatNarrator, hostSettings?.narrationVoice].map(readCastVoiceRef).filter(Boolean);
+        let connections = routing.connections;
+        if (choices.some(choice => !connections.some(connection => connection.id === choice.connectionId))) {
+          connections = await ctx.connections.list({ kind: 'tts' }).catch(() => connections);
+        }
+        narrator = inheritedCastNarrator(routing.profile, connections, ...choices);
+      }
+      signal.throwIfAborted();
+      const plan = preview ? [{ connectionId: routing.connection.id, voice: preview, text: 'The lantern is lit. We can find our way from here.' }]
+        : planCastSpeech(message.content, { ...routing, narrator, speechRules: hostSettings?.speechDetectionRules });
       if (!plan.length || plan.length > 80 || plan.some(item => item.text.length > 5000)) {
         if (!automatic) forward(button, chatId);
         return;
@@ -114,7 +124,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
         else resumeTimeout.addEventListener('abort', () => reject(resumeTimeout.reason), { once: true });
       })]);
       signal.throwIfAborted();
-      const prepare = item => synthesize(routing.connection.id, item, hostSettings?.ttsSpeed, signal)
+      const prepare = item => synthesize(item, hostSettings?.ttsSpeed, signal)
         .then(clip => ({ clip }), error => ({ error }));
       let pending = prepare(plan[0]);
       for (let i = 0; i < plan.length; i++) {
@@ -177,7 +187,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
   function start(routing, { button, messageId, preview, automatic = false, expectedContent }) {
     stop();
     const ready = unlock();
-    const job = { chatId: routing.chatId, routing, button, messageId, controller: new AbortController(), unmark: markButton(button) };
+    const job = { chatId: routing.chatId, routing, button, messageId, preview: Boolean(preview), controller: new AbortController(), unmark: markButton(button) };
     session = job;
     return run(job, ready, { preview, automatic, expectedContent });
   }
@@ -204,6 +214,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
       if (!AudioEngine) return Promise.reject(new Error('Audio preview is unavailable in this browser.'));
       return start(routing, { preview: voice });
     },
+    stopPreview() { if (session?.preview) stop(); },
     autoPlay(payload) {
       const routing = context();
       if (routing?.autoPlay && routing.usable.length && payload?.chatId === routing.chatId && payload.messageId && typeof payload.content === 'string'

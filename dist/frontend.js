@@ -226,18 +226,55 @@ function normalizeCastVoices(value) {
       if (!connectionId) return [];
       const assignments = profile.assignments && typeof profile.assignments === 'object' ? Object.entries(profile.assignments) : [];
       return [{ connectionId, model: voiceId(profile.model), enabled: uniqueVoiceIds(profile.enabled), custom: uniqueVoiceIds(profile.custom),
-        narrator: voiceId(profile.narrator), main: voiceId(profile.main),
+        narrator: voiceId(profile.narrator), main: voiceId(profile.main), npc: voiceId(profile.npc),
         assignments: Object.fromEntries(assignments.slice(0, 96).filter(([id, voice]) => id.length > 0 && id.length <= 256 && voiceId(voice)).map(([id, voice]) => [id, voiceId(voice)])) }];
     }),
   };
 }
 
 function castVoiceDefaults(profile, usable, connectionVoice) {
-  const main = usable.includes(profile.main) ? profile.main : usable.includes(connectionVoice) ? connectionVoice : usable[0];
-  return { main, narrator: usable.includes(profile.narrator) ? profile.narrator : main };
+  const connectionDefault = usable.includes(connectionVoice) ? connectionVoice : undefined;
+  const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0];
+  return { main, npc: usable.includes(profile.npc) ? profile.npc : main,
+    narrator: usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main };
+}
+
+function readCastVoiceRef(value) {
+  const connectionId = voiceId(value?.connectionId);
+  if (!connectionId) return null;
+  const parameters = value.parameters && typeof value.parameters === 'object' && !Array.isArray(value.parameters) ? value.parameters : undefined;
+  return { connectionId, voice: voiceId(value.voice), ...(parameters ? { parameters } : {}) };
+}
+
+function inheritedCastNarrator(profile, connections, ...choices) {
+  if (profile.narrator) return null;
+  for (const choice of choices) {
+    const ref = readCastVoiceRef(choice);
+    if (ref && connections.some(connection => connection.id === ref.connectionId)) return ref;
+  }
+  return null;
+}
+
+function castVoiceGroup(voice, connection) {
+  const gender = typeof voice.gender === 'string' ? voice.gender.trim().toLowerCase() : '';
+  if (['female', 'f', 'woman', 'feminine'].includes(gender)) return 'female';
+  if (['male', 'm', 'man', 'masculine'].includes(gender)) return 'male';
+  if (gender && !['unknown', 'unspecified', 'unidentified'].includes(gender)) return 'other';
+  const name = typeof voice.name === 'string' ? voice.name.trim() : '';
+  const label = /^(female|male)$|[([](female|male)[)\]]\s*$|\s[-–·:]\s(female|male)\s*$/i.exec(name);
+  if (label) return (label[1] || label[2] || label[3]).toLowerCase();
+  if (/kokoro/i.test(`${connection?.provider ?? ''} ${connection?.model ?? ''}`)) {
+    const prefix = /^[a-z]([fm])_/i.exec(voice.id)?.[1]?.toLowerCase();
+    if (prefix) return prefix === 'f' ? 'female' : 'male';
+  }
+  return 'other';
 }
 
 const SPEECH_VERB = '(?:said|says|asked|asks|replied|replies|answered|answers|whispered|whispers|murmured|murmurs|shouted|shouts|added|adds|called|calls|muttered|mutters|warned|warns|continued|continues|exclaimed|exclaims|interjected|insisted|responded|told|said softly)';
+const CHARACTER_NAME = String.raw`(\p{Lu}[\p{L}\p{M}’'\p{Pd}]*(?:[\t ]+\p{Lu}[\p{L}\p{M}’'\p{Pd}]*){0,3})`;
+const NON_SPEAKER_NAMES = new Set(['i', 'you', 'he', 'she', 'we', 'they', 'it', 'someone', 'somebody', 'everyone', 'everybody', 'nobody', 'narrator', 'the narrator']);
+const NEW_SPEAKER_PREFIX = new RegExp(`(?:^|[\\n])\\s*${CHARACTER_NAME}\\s*:\\s*$|(?:^|[\\n.!?:;])\\s*${CHARACTER_NAME}\\s+${SPEECH_VERB}\\s*[, :]\\s*$`, 'u');
+const NEW_SPEAKER_SUFFIX = new RegExp(`^\\s*[,—–-]?\\s*(?:${CHARACTER_NAME}\\s+${SPEECH_VERB}\\b|${SPEECH_VERB}\\s+${CHARACTER_NAME}(?![\\p{L}\\p{M}’']))`, 'u');
 const CAST_PROSE_TAGS = 'p|div|span|section|article|header|footer|main|aside|blockquote|q|cite|ol|ul|li|dl|dt|dd|h[1-6]|b|strong|i|em|s|small|sub|sup|ruby|rt|a|table|tr|td|th';
 const CAST_METADATA_BLOCK = new RegExp(`<(?!(?:${CAST_PROSE_TAGS})(?=[\\s/>]))([a-z][\\w-]*)\\b[^>]*>((?:(?!<\\1\\b)[\\s\\S])*?)<\\/\\1\\s*>`, 'gi');
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -257,14 +294,14 @@ function cleanCastSpeech(text) {
     .replace(/&(?:quot|ldquo|rdquo|apos|nbsp|amp);/g, entity => ({ '&quot;': '"', '&ldquo;': '“', '&rdquo;': '”', '&apos;': "'", '&nbsp;': ' ', '&amp;': '&' })[entity]);
 }
 
-function planCastSpeech(content, { characters, profile, usable, connectionVoice, speechRules }) {
+function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator }) {
   const defaults = castVoiceDefaults(profile, usable, connectionVoice);
   if (!defaults.main) return [];
   const roster = new Map();
   for (const { id, name, role } of characters) {
     if (typeof name !== 'string' || !name.trim() || !['main', 'npc'].includes(role)) continue;
     const normalized = normalizeSpeaker(name);
-    roster.set(normalized, roster.has(normalized) ? null : id);
+    roster.set(normalized, roster.has(normalized) ? null : { id, role });
   }
   const firstNames = new Map();
   for (const [name, id] of roster) {
@@ -279,15 +316,18 @@ function planCastSpeech(content, { characters, profile, usable, connectionVoice,
   const trailing = names && new RegExp(`^\\s*[,—–-]?\\s*(?:${named}\\s+${SPEECH_VERB}\\b|${SPEECH_VERB}\\s+${named}(?![\\p{L}\\p{N}_’']))`, 'iu');
   const text = cleanCastSpeech(content);
   const output = [];
-  const append = (type, spoken, speakerId) => {
+  const append = (type, spoken, speaker) => {
     const action = speechRules?.[type] ?? ({ quoted: 'speech', asterisked: 'skip', undecorated: 'narration' })[type];
     const normalized = spoken.replace(/[*_~]+/g, '').replace(/\s+/g, ' ').trim();
     if (action === 'skip' || !/[\p{L}\p{N}]/u.test(normalized)) return;
-    const assigned = speakerId && Object.hasOwn(profile.assignments, speakerId) ? profile.assignments[speakerId] : '';
-    const voice = action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults.main;
+    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
+    const inherited = action === 'narration' ? narrator : null;
+    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);
+    const connectionId = inherited?.connectionId ?? connection?.id;
+    const parameters = inherited?.parameters;
     const last = output.at(-1);
-    if (last?.voice === voice && last.text.length + normalized.length < 3500) last.text += ` ${normalized}`;
-    else output.push({ voice, text: normalized });
+    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters && last.text.length + normalized.length < 3500) last.text += ` ${normalized}`;
+    else output.push({ voice, text: normalized, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}) });
   };
   let cursor = 0;
   for (const match of text.matchAll(/\*([^*]+)\*|“([^”]+)”|"([^"\n]+)"/g)) {
@@ -297,14 +337,16 @@ function planCastSpeech(content, { characters, profile, usable, connectionVoice,
       append('undecorated', before);
       append('asterisked', match[1]);
     } else {
-      const prefix = leading && leading.exec(before);
-      const after = trailing && trailing.exec(text.slice(end, end + 480));
-      const previous = prefix && (prefix[1] || prefix[2]);
-      const next = after && (after[1] || after[2]);
-      const speaker = previous && next && normalizeSpeaker(previous) !== normalizeSpeaker(next) ? '' : previous || next;
+      const following = text.slice(end, end + 480);
+      const prefix = (leading && leading.exec(before)) || NEW_SPEAKER_PREFIX.exec(before);
+      const after = (trailing && trailing.exec(following)) || NEW_SPEAKER_SUFFIX.exec(following);
+      const previous = prefix ? normalizeSpeaker(prefix[1] || prefix[2]) : '';
+      const next = after ? normalizeSpeaker(after[1] || after[2]) : '';
+      const attributed = previous && next && previous !== next ? '' : previous || next;
+      const speaker = roster.has(attributed) ? roster.get(attributed) : attributed && !NON_SPEAKER_NAMES.has(attributed) ? { role: 'npc' } : null;
       // A script-style name label is read by the player as attribution, not prose.
       append('undecorated', prefix?.[1] ? before.slice(0, before.length - prefix[0].length + (/[\n.!?:;]/.test(prefix[0][0]) ? 1 : 0)) : before);
-      append('quoted', match[2] ?? match[3], speaker ? roster.get(normalizeSpeaker(speaker)) : null);
+      append('quoted', match[2] ?? match[3], speaker);
     }
     cursor = end;
   }
@@ -359,12 +401,12 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
     });
   }
 
-  async function synthesize(connectionId, item, speed, signal) {
+  async function synthesize(item, speed, signal) {
     const response = await castVoiceRequest('/tts/synthesize', {
       method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
       headers: { 'Content-Type': 'application/json', Accept: 'audio/*' },
-      body: JSON.stringify({ connectionId, voice: item.voice, text: item.text,
-        ...(Number.isFinite(speed) ? { parameters: { speed } } : {}) }),
+      body: JSON.stringify({ connectionId: item.connectionId, voice: item.voice, text: item.text,
+        parameters: { ...(Number.isFinite(speed) ? { speed } : {}), ...item.parameters } }),
     });
     const clip = await response.blob();
     if (!clip.size || clip.type && !clip.type.startsWith('audio/')) throw new Error('The TTS connection returned no audio.');
@@ -401,7 +443,7 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
       .then(setting => setting.value).catch(() => null);
     const parts = [];
     try {
-      const message = preview ? null : await readMessage(chatId, messageId, signal, automatic);
+      const message = preview ? null : await readMessage(chatId, messageId, signal, automatic || !routing.profile.narrator);
       job.message = message;
       signal.throwIfAborted();
       if (!preview && (!message || automatic && (message.hasAudio || message.content !== expectedContent))) {
@@ -411,8 +453,18 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
       const hostSettings = await settingsPromise;
       signal.throwIfAborted();
       if (automatic && (!hostSettings?.ttsEnabled || hostSettings.ttsAutoPlay)) return;
-      const plan = preview ? [{ voice: preview, text: 'The lantern is lit. We can find our way from here.' }]
-        : planCastSpeech(message.content, { ...routing, speechRules: hostSettings?.speechDetectionRules });
+      let narrator;
+      if (!preview && !routing.profile.narrator) {
+        const choices = [message.chatNarrator, hostSettings?.narrationVoice].map(readCastVoiceRef).filter(Boolean);
+        let connections = routing.connections;
+        if (choices.some(choice => !connections.some(connection => connection.id === choice.connectionId))) {
+          connections = await ctx.connections.list({ kind: 'tts' }).catch(() => connections);
+        }
+        narrator = inheritedCastNarrator(routing.profile, connections, ...choices);
+      }
+      signal.throwIfAborted();
+      const plan = preview ? [{ connectionId: routing.connection.id, voice: preview, text: 'The lantern is lit. We can find our way from here.' }]
+        : planCastSpeech(message.content, { ...routing, narrator, speechRules: hostSettings?.speechDetectionRules });
       if (!plan.length || plan.length > 80 || plan.some(item => item.text.length > 5000)) {
         if (!automatic) forward(button, chatId);
         return;
@@ -427,7 +479,7 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
         else resumeTimeout.addEventListener('abort', () => reject(resumeTimeout.reason), { once: true });
       })]);
       signal.throwIfAborted();
-      const prepare = item => synthesize(routing.connection.id, item, hostSettings?.ttsSpeed, signal)
+      const prepare = item => synthesize(item, hostSettings?.ttsSpeed, signal)
         .then(clip => ({ clip }), error => ({ error }));
       let pending = prepare(plan[0]);
       for (let i = 0; i < plan.length; i++) {
@@ -490,7 +542,7 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
   function start(routing, { button, messageId, preview, automatic = false, expectedContent }) {
     stop();
     const ready = unlock();
-    const job = { chatId: routing.chatId, routing, button, messageId, controller: new AbortController(), unmark: markButton(button) };
+    const job = { chatId: routing.chatId, routing, button, messageId, preview: Boolean(preview), controller: new AbortController(), unmark: markButton(button) };
     session = job;
     return run(job, ready, { preview, automatic, expectedContent });
   }
@@ -517,6 +569,7 @@ function createCastVoicePlayback(ctx, { context, readMessage, feedback }) {
       if (!AudioEngine) return Promise.reject(new Error('Audio preview is unavailable in this browser.'));
       return start(routing, { preview: voice });
     },
+    stopPreview() { if (session?.preview) stop(); },
     autoPlay(payload) {
       const routing = context();
       if (routing?.autoPlay && routing.usable.length && payload?.chatId === routing.chatId && payload.messageId && typeof payload.content === 'string'
@@ -540,6 +593,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
   let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
   let catalogRequest, connectionsRequest, playbackNotice, disposed = false, voiceLimit = 60;
+  let libraryModal, previewTask;
   const pendingSaves = new Map(), messageRequests = new Map(), profileRows = [];
   const supported = typeof ctx.tts?.stop === 'function' && typeof ctx.connections?.list === 'function'
     && typeof ctx.messages?.getContent === 'function' && typeof ctx.messages?.getRecent === 'function' && typeof ctx.dom.getMessageId === 'function';
@@ -564,10 +618,14 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   const routing = () => {
     const connection = activeConnection(), profile = activeProfile();
     if (!supported || !allowed || !chatId || !settings.enabled || !connection || !profile) return null;
-    return { chatId, connection, profile, usable: usableVoices().map(voice => voice.id), connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay };
+    return { chatId, connection, connections, profile, usable: usableVoices().map(voice => voice.id), connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay };
   };
 
   function showPlaybackNotice(text, messageId) {
+    if (!messageId && previewTask) {
+      libraryNotice.textContent = text;
+      return;
+    }
     notice.textContent = text;
     if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
     const target = messageId && ctx.dom.findMessageElement?.(messageId);
@@ -606,24 +664,45 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, feedback: showPlaybackNotice }) : null;
   const description = element('div', 'sce-hint', 'Enable text-to-speech in Lumiverse, then use the existing speaker button to hear the cast voices in this chat.');
   section.append(description);
-  const master = control('switch', section, 'Use Cast Voices in this chat', false, {}, value => update(draft => { draft.enabled = value; }));
+  const master = control('switch', section, 'Use Cast Voices in this chat', false, {}, value => {
+    if (value && !settings.connectionId) ttsDetails.open = true;
+    update(draft => { draft.enabled = value; });
+  });
   const fields = element('fieldset', 'sce-cast-fields');
   section.append(fields);
-  const connectionControl = control('select', fields, 'TTS connection', '', { options: [] }, value => update(draft => { draft.connectionId = value; }));
-  const defaults = element('div', 'sce-cast-defaults');
-  fields.append(defaults);
-  const defaultsControls = Object.fromEntries([['narrator', 'Default narrator voice'], ['main', 'Default main character voice']].map(([key, label]) => [key,
+  const ttsDetails = element('details', 'sce-details sce-cast-settings');
+  const defaults = element('div', 'sce-details-body');
+  ttsDetails.append(element('summary', '', 'TTS settings'), defaults);
+  fields.append(ttsDetails);
+  const connectionControl = control('select', defaults, 'TTS connection', '', { options: [] }, value => update(draft => { draft.connectionId = value; }));
+  const defaultFields = [['narrator', 'Default narrator voice'], ['main', 'Default main character voice'], ['npc', 'Default NPC voice']];
+  const defaultsControls = Object.fromEntries(defaultFields.map(([key, label]) => [key,
     control('select', defaults, label, '', { options: [] }, value => updateProfile(profile => { profile[key] = value; }))]));
+  const defaultLabels = { narrator: 'Follow Lumiverse narrator', main: 'Use connection default', npc: 'Use default main character voice' };
 
-  const library = element('details', 'sce-details sce-cast-library');
-  const libraryLabel = element('summary', '', 'Voice library'), libraryBody = element('div', 'sce-details-body');
-  library.open = true; library.append(libraryLabel, libraryBody); fields.append(library);
+  const libraryButton = button(fields, 'Voice library', openLibrary);
+  libraryButton.setAttribute('aria-haspopup', 'dialog');
+  const library = element('div', 'sce-cast-library');
   const tools = element('div', 'sce-cast-tools'), search = element('input', 'sce-control');
   search.type = 'search'; search.placeholder = 'Search voices'; search.setAttribute('aria-label', 'Search voices'); tools.append(search);
   const only = element('label', 'sce-check'), filter = element('input');
   filter.type = 'checkbox'; only.append(filter, 'Enabled only'); tools.append(only);
   const refresh = button(tools, 'Refresh voices', () => void loadConnections(true));
-  const tiles = element('div', 'sce-cast-tiles');
+  const groups = element('div', 'sce-cast-groups');
+  const voiceGroups = [['female', 'Female'], ['male', 'Male'], ['other', 'Other / Unspecified']].map(([key, title]) => {
+    const group = element('section', 'sce-cast-group');
+    const header = element('div', 'sce-cast-group-header');
+    const count = element('span', 'sce-hint');
+    header.append(element('h4', '', title), count);
+    const list = element('div', 'sce-cast-scroll');
+    list.setAttribute('role', 'region'); list.setAttribute('aria-label', `${title} voices`); list.tabIndex = 0;
+    group.append(header, list); groups.append(group);
+    return { key, count, list };
+  });
+  const libraryFeedback = element('div', 'sce-cast-tools');
+  const libraryNotice = element('div', 'sce-hint'); libraryNotice.setAttribute('role', 'status');
+  const hiddenPreviewStop = button(libraryFeedback, 'Stop preview', stopLibraryPreview); hiddenPreviewStop.hidden = true;
+  libraryFeedback.prepend(libraryNotice);
   const custom = element('details', 'sce-details'), customInput = element('input', 'sce-control');
   custom.append(element('summary', '', 'Add by voice ID'));
   const form = element('form', 'sce-cast-tools');
@@ -631,13 +710,18 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   customInput.placeholder = 'Voice ID'; customInput.setAttribute('aria-label', 'Custom voice ID');
   form.append(customInput);
   const add = element('button', 'sce-button', 'Add voice'); add.type = 'submit'; form.append(add); custom.append(form);
-  libraryBody.append(tools, tiles, custom);
+  library.append(tools, groups, libraryFeedback, custom);
   const autoPlay = control('switch', fields, 'Auto-play Cast Voices', false, {
     hint: 'Turn off Lumiverse’s Auto-play responses before using cast autoplay.',
   }, value => update(draft => { draft.autoPlay = value; }));
   const notice = element('div', 'sce-hint'); notice.setAttribute('role', 'status'); section.append(notice);
-  search.addEventListener('input', () => { voiceLimit = 60; renderVoices(); });
-  filter.addEventListener('change', () => { voiceLimit = 60; renderVoices(); });
+  function resetVoiceView() {
+    voiceLimit = 60;
+    for (const { list } of voiceGroups) list.scrollTop = 0;
+    renderVoices();
+  }
+  search.addEventListener('input', resetVoiceView);
+  filter.addEventListener('change', resetVoiceView);
   form.addEventListener('submit', event => {
     event.preventDefault();
     const id = customInput.value.trim();
@@ -646,7 +730,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       if (!voiceEntries().some(voice => voice.id === id)) profile.custom.push(id);
       if (!profile.enabled.includes(id)) profile.enabled.push(id);
     });
-    customInput.value = ''; search.value = ''; renderVoices();
+    customInput.value = ''; search.value = ''; resetVoiceView();
   });
 
   function canEdit() { return Boolean(supported && allowed && chatId && !disposed); }
@@ -659,7 +743,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     if (draft.enabled && connection?.voice) ensureProfile(draft, connection);
     const priorConnection = settings.connectionId;
     settings = normalizeCastVoices(draft);
-    if (settings.connectionId !== priorConnection || !settings.enabled) playback?.stop();
+    if (settings.connectionId !== priorConnection || !settings.enabled) { closeLibrary(); playback?.stop(); }
     if (settings.connectionId !== priorConnection) { search.value = ''; filter.checked = false; voiceLimit = 60; attemptedCatalogKey = ''; catalogError = ''; }
     save();
     render();
@@ -670,7 +754,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     let profile = draft.profiles.find(entry => profileKey(entry) === profileKey(connection));
     if (!profile) {
       const voice = connection.voice || '';
-      profile = { connectionId: connection.id, model: connection.model ?? '', enabled: voice ? [voice] : [], custom: [], narrator: voice, main: voice, assignments: {} };
+      profile = { connectionId: connection.id, model: connection.model ?? '', enabled: voice ? [voice] : [], custom: [], narrator: '', main: voice, npc: '', assignments: {} };
       draft.profiles.unshift(profile);
     }
     return profile;
@@ -730,7 +814,8 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       const result = await response.json();
       if (catalogRequest !== request || disposed) return;
       if (result.error) throw new Error(result.error);
-      catalog = Array.isArray(result.voices) ? result.voices.filter(voice => typeof voice?.id === 'string' && voice.id.trim()) : [];
+      catalog = Array.isArray(result.voices) ? result.voices.filter(voice => typeof voice?.id === 'string' && voice.id.trim())
+        .map(voice => ({ ...voice, name: typeof voice.name === 'string' ? voice.name : voice.id })) : [];
       catalogKey = key;
     } catch (error) {
       if (catalogRequest !== request || disposed) return;
@@ -753,39 +838,125 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
 
   function voiceName(id) { return voiceEntries().find(voice => voice.id === id)?.name || id; }
 
+  function openLibrary() {
+    if (libraryModal || !canEdit() || !settings.enabled || !activeConnection()) return;
+    libraryNotice.textContent = '';
+    if (ctx.ui.showModal) {
+      const modal = ctx.ui.showModal({ title: 'Voice library', width: 720, maxHeight: 700 });
+      libraryModal = modal;
+      modal.root.append(library);
+      modal.onDismiss(() => {
+        if (libraryModal === modal) closeLibrary(false);
+      });
+    } else {
+      // Older hosts can still manage the catalog from the drawer.
+      const inline = element('section', 'sce-cast-library-inline');
+      button(inline, 'Close voice library', () => closeLibrary());
+      inline.append(library);
+      libraryButton.after(inline);
+      libraryModal = { dismiss: () => inline.remove() };
+    }
+    renderVoices();
+    search.focus();
+  }
+
+  function closeLibrary(dismiss = true) {
+    const modal = libraryModal;
+    if (!modal) return;
+    libraryModal = null;
+    stopLibraryPreview();
+    library.remove();
+    if (dismiss) modal.dismiss();
+    if (!libraryButton.disabled) libraryButton.focus({ preventScroll: true });
+  }
+
+  function renderPreviewButtons() {
+    let activeVisible = false;
+    for (const preview of library.querySelectorAll('button[data-sce-preview-id]')) {
+      const active = preview.dataset.scePreviewId === previewTask?.id;
+      activeVisible ||= active;
+      preview.disabled = Boolean(previewTask && !active);
+      preview.textContent = active ? 'Stop' : 'Preview';
+      preview.setAttribute('aria-label', `${active ? 'Stop preview for' : 'Preview'} ${preview.dataset.scePreviewName}`);
+    }
+    hiddenPreviewStop.hidden = !previewTask || activeVisible;
+  }
+
+  function stopLibraryPreview() {
+    if (!previewTask) return;
+    previewTask = null;
+    playback.stopPreview();
+    libraryNotice.textContent = '';
+    renderPreviewButtons();
+  }
+
+  async function previewVoice(voice) {
+    if (previewTask) {
+      if (previewTask.id === voice.id) stopLibraryPreview();
+      return;
+    }
+    const connection = activeConnection();
+    if (!connection || !libraryModal) return;
+    const task = { id: voice.id, label: `Previewing ${voice.name || voice.id}…` };
+    previewTask = task;
+    libraryNotice.textContent = task.label;
+    renderPreviewButtons();
+    try {
+      await playback.preview({ chatId, connection }, voice.id);
+    } catch (error) {
+      if (previewTask === task) libraryNotice.textContent = error.message;
+    } finally {
+      if (previewTask === task) {
+        previewTask = null;
+        if (libraryNotice.textContent === task.label) libraryNotice.textContent = '';
+        renderPreviewButtons();
+      }
+    }
+  }
+
   function renderVoices() {
     const profile = activeProfile();
     const available = voiceEntries();
     const enabled = new Set(profile?.enabled ?? []);
+    const enabledCount = available.filter(voice => enabled.has(voice.id)).length;
+    libraryButton.textContent = enabledCount ? `Voice library · ${enabledCount} enabled` : 'Voice library';
+    libraryButton.setAttribute('aria-label', 'Voice library');
+    if (!libraryModal) return;
     const query = search.value.trim().toLowerCase();
-    libraryLabel.textContent = `Voice library · ${available.filter(voice => enabled.has(voice.id)).length} enabled`;
-    const focusVoice = document.activeElement?.dataset?.sceVoiceId;
-    tiles.replaceChildren();
-    const visible = available.filter(voice => (!filter.checked || enabled.has(voice.id)) && `${voice.name || ''} ${voice.id}`.toLowerCase().includes(query));
-    for (const voice of visible.slice(0, voiceLimit)) {
-      const tile = element('div', 'sce-cast-voice'), body = element('div'), name = element('span', '', voice.name || voice.id);
-      body.append(name);
-      if (voice.name && voice.name !== voice.id) body.append(element('small', 'sce-hint', voice.id));
-      const preview = button(tile, 'Preview', () => {
-        notice.textContent = `Previewing ${voice.name || voice.id}…`;
-        const connection = activeConnection();
-        if (!connection) return;
-        void playback.preview({ chatId, connection }, voice.id).then(() => {
-          if (notice.textContent.startsWith('Previewing')) notice.textContent = '';
-        }).catch(error => { notice.textContent = error.message; });
-      });
-      preview.setAttribute('aria-label', `Preview ${voice.name || voice.id}`);
-      const toggle = element('input', 'sce-cast-switch');
-      toggle.type = 'checkbox'; toggle.setAttribute('role', 'switch'); toggle.checked = enabled.has(voice.id);
-      toggle.setAttribute('aria-label', `Enable ${voice.name || voice.id}`); toggle.dataset.sceVoiceId = voice.id;
-      toggle.addEventListener('change', () => updateProfile(current => {
-        current.enabled = toggle.checked ? [...current.enabled, voice.id] : current.enabled.filter(id => id !== voice.id);
-      }));
-      tile.prepend(body); tile.append(toggle); tiles.append(tile);
-      if (focusVoice === voice.id) toggle.focus();
+    const { sceVoiceId: focusVoice, scePreviewId: focusPreview } = document.activeElement?.dataset ?? {};
+    const connection = activeConnection();
+    const matches = { female: [], male: [], other: [] };
+    for (const voice of available) {
+      if ((!filter.checked || enabled.has(voice.id)) && `${voice.name || ''} ${voice.id}`.toLowerCase().includes(query)) {
+        matches[castVoiceGroup(voice, connection)].push(voice);
+      }
     }
-    if (!visible.length) tiles.append(element('div', 'sce-hint', catalogRequest ? 'Loading voices…' : activeConnection() ? 'No matching voices.' : 'Choose a TTS connection.'));
-    if (visible.length > voiceLimit) button(tiles, 'Show more voices', () => { voiceLimit += 60; renderVoices(); });
+    for (const { key, count, list } of voiceGroups) {
+      const visible = matches[key].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
+      count.textContent = `${visible.length}`;
+      const offset = list.scrollTop;
+      list.replaceChildren();
+      for (const voice of visible.slice(0, voiceLimit)) {
+        const tile = element('div', 'sce-cast-voice'), body = element('div');
+        body.append(element('span', '', voice.name || voice.id));
+        if (voice.name && voice.name !== voice.id) body.append(element('small', 'sce-hint', voice.id));
+        const preview = button(tile, 'Preview', () => void previewVoice(voice));
+        preview.dataset.scePreviewId = voice.id; preview.dataset.scePreviewName = voice.name || voice.id;
+        const toggle = element('input', 'sce-cast-switch');
+        toggle.type = 'checkbox'; toggle.setAttribute('role', 'switch'); toggle.checked = enabled.has(voice.id);
+        toggle.setAttribute('aria-label', `Enable ${voice.name || voice.id}`); toggle.dataset.sceVoiceId = voice.id;
+        toggle.addEventListener('change', () => updateProfile(current => {
+          current.enabled = toggle.checked ? [...current.enabled, voice.id] : current.enabled.filter(id => id !== voice.id);
+        }));
+        tile.prepend(body); tile.append(toggle); list.append(tile);
+        if (focusVoice === voice.id) toggle.focus({ preventScroll: true });
+        if (focusPreview === voice.id) preview.focus({ preventScroll: true });
+      }
+      if (!visible.length) list.append(element('div', 'sce-hint', catalogRequest ? 'Loading voices…' : 'No matching voices.'));
+      if (visible.length > voiceLimit) button(list, 'Show more voices', () => { voiceLimit += 60; renderVoices(); });
+      list.scrollTop = offset;
+    }
+    renderPreviewButtons();
   }
 
   function renderProfiles() {
@@ -793,15 +964,17 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const usable = usableVoices().map(voice => voice.id);
     const defaults = profile ? castVoiceDefaults(profile, usable, connection.voice) : {};
     for (const { character, select, effect } of profileRows) {
+      const isNpc = character.role === 'npc';
+      const fallback = isNpc ? defaults.npc : defaults.main;
       const selected = profile && Object.hasOwn(profile.assignments, character.id) ? profile.assignments[character.id] : '';
-      select.replaceChildren(...voiceOptions(selected, 'Use default main character voice').map(entry => {
+      select.replaceChildren(...voiceOptions(selected, isNpc ? 'Use default NPC voice' : 'Use default main character voice').map(entry => {
         const option = element('option', '', entry.label); option.value = entry.value;
         option.disabled = Boolean(entry.value && !usable.includes(entry.value)); return option;
       }));
       select.value = selected;
       select.disabled = !canEdit() || !settings.enabled || !profile || !usable.length;
-      effect.textContent = !settings.enabled || !defaults.main ? 'Uses Lumiverse TTS' : selected && usable.includes(selected) ? ''
-        : `${selected ? 'Assigned voice unavailable · ' : 'Inherited · '}${voiceName(defaults.main)}`;
+      effect.textContent = !settings.enabled || !fallback ? 'Uses Lumiverse TTS' : selected && usable.includes(selected) ? ''
+        : `${selected ? 'Assigned voice unavailable · ' : 'Inherited · '}${voiceName(fallback)}`;
     }
   }
 
@@ -816,24 +989,30 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const usable = usableVoices().map(voice => voice.id);
     for (const [key, input] of Object.entries(defaultsControls)) {
       const selected = profile?.[key] || '';
-      input.options(voiceOptions(selected, 'Use an enabled voice')); input.set(selected); input.disable(!connection || !usable.length);
+      input.options(voiceOptions(selected, defaultLabels[key])); input.set(selected); input.disable(!connection || !usable.length);
     }
+    libraryButton.disabled = !editable || !settings.enabled || !connection;
     search.disabled = filter.disabled = customInput.disabled = add.disabled = !connection;
     refresh.disabled = !settings.enabled || !editable;
     if (!supported) notice.textContent = 'This version of Lumiverse lacks the extension controls for Cast Voices.';
     else if (chatId && !allowed) notice.textContent = 'Cast Voices needs Media permission and an eligible chat.';
     else if (connectionsError || catalogError) notice.textContent = connectionsError || catalogError;
     else if (notice.textContent.startsWith('Could not') || notice.textContent.startsWith('Cast Voices needs')) notice.textContent = '';
+    if (libraryModal && libraryButton.disabled) closeLibrary();
+    if (libraryModal && (connectionsError || catalogError) && !previewTask) libraryNotice.textContent = connectionsError || catalogError;
+    else if (!previewTask && libraryNotice.textContent.startsWith('Could not load')) libraryNotice.textContent = '';
     renderVoices(); renderProfiles();
   }
 
   function setChat(nextId) {
     if (chatId === nextId) return;
+    closeLibrary();
     playback?.stop();
     if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
     playbackNotice = null;
     catalogRequest?.controller.abort(); catalogRequest = null; attemptedCatalogKey = '';
     chatId = nextId; allowed = false; characters = []; settings = authoritative = normalizeCastVoices(null);
+    ttsDetails.open = false;
     search.value = ''; filter.checked = false; voiceLimit = 60; catalogError = ''; notice.textContent = ''; render();
   }
 
@@ -848,7 +1027,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       characters = status.snapshot?.characters ?? [];
       authoritative = normalizeCastVoices(status.castVoices);
       settings = pendingSaves.get(chatId)?.settings ?? authoritative;
-      if (!settings.enabled || settings.connectionId !== priorConnection) playback?.stop();
+      if (!settings.enabled || settings.connectionId !== priorConnection) { closeLibrary(); playback?.stop(); }
       render();
       if (allowed && !wasAllowed) void loadConnections();
       else if (allowed) void loadCatalog();
@@ -882,7 +1061,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
         if (pending?.chatId === payload.chatId) pending.finish(payload.error ? null : payload.message);
       }
     },
-    destroy() { disposed = true; catalogRequest?.controller.abort(); playback?.destroy(); if (playbackNotice) ctx.dom.uninject?.(playbackNotice); },
+    destroy() { disposed = true; catalogRequest?.controller.abort(); closeLibrary(); playback?.destroy(); if (playbackNotice) ctx.dom.uninject?.(playbackNotice); },
   };
 }
 
@@ -921,11 +1100,16 @@ export function setup(ctx) {
   const requestStatus = () => send({ type: "story_get_status", includePrivate: showPrivate });
   const removeStyle = ctx.dom.addStyle(`
     .sce-cast-fields{border:0;padding:0;margin:0;display:grid;gap:10px;min-width:0}.sce-cast-fields:disabled{opacity:.58}
-    .sce-cast-defaults,.sce-cast-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:7px}
-    .sce-cast-library{border:1px solid var(--lumiverse-border);border-radius:9px;padding:9px}.sce-cast-tools{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.sce-cast-tools>.sce-control{width:auto;flex:1 1 120px;min-width:0}
+    .sce-cast-settings,.sce-cast-library-inline{border:1px solid var(--lumiverse-border);border-radius:9px;padding:9px}
+    .sce-cast-library{display:grid;gap:12px;color:var(--lumiverse-text)}.sce-cast-library-inline{display:grid;gap:9px}
+    .sce-cast-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.sce-cast-tools>.sce-control{width:auto;flex:1 1 150px;min-width:0}
+    .sce-cast-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.sce-cast-group{min-width:0;overflow:hidden;border:1px solid var(--lumiverse-border);border-radius:9px}.sce-cast-group:last-child{grid-column:1/-1}
+    .sce-cast-group-header{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-bottom:1px solid var(--lumiverse-border);background:var(--lumiverse-bg-elevated,var(--lumiverse-bg))}.sce-cast-group-header h4{margin:0;font-size:.78rem;font-weight:600}
+    .sce-cast-scroll{display:grid;align-content:start;gap:6px;padding:7px;block-size:clamp(92px,27vh,210px);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.sce-cast-group:last-child .sce-cast-scroll{block-size:clamp(80px,20vh,145px)}
     .sce-cast-voice{display:flex;align-items:center;gap:6px;padding:6px 7px;border:1px solid var(--lumiverse-border);border-radius:8px}.sce-cast-voice>div{flex:1;min-width:0;overflow-wrap:anywhere}.sce-cast-voice small{display:block}.sce-cast-voice .sce-button{padding:5px;font-size:.72rem}
     .sce-cast-switch{appearance:none;flex:none;width:34px;height:30px;margin:0;position:relative}.sce-cast-switch:before{content:"";position:absolute;inset:6px 0;background:var(--lumiverse-bg-elevated,var(--lumiverse-bg));border:1px solid var(--lumiverse-border);border-radius:15px}.sce-cast-switch:after{content:"";position:absolute;top:9px;left:3px;width:12px;height:12px;background:var(--lumiverse-text-muted);border-radius:50%}.sce-cast-switch:checked:before{background:var(--lumiverse-primary);border-color:var(--lumiverse-primary)}.sce-cast-switch:checked:after{left:19px;background:var(--lumiverse-text-on-primary,#fff)}
     .sce-cast-profile{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;align-items:center;font-size:.78rem}.sce-cast-playback-notice{font-size:.76rem;color:var(--lumiverse-warning,#c89b62)}
+    @media(max-width:560px){.sce-cast-groups{grid-template-columns:minmax(0,1fr)}.sce-cast-scroll{block-size:clamp(88px,17vh,135px)}}
     button[data-sce-cast-playing]{position:relative}button[data-sce-cast-playing] svg{visibility:hidden}button[data-sce-cast-playing]:after{content:"";position:absolute;left:50%;top:50%;width:10px;height:10px;transform:translate(-50%,-50%);background:currentColor;border-radius:2px;pointer-events:none}
     .sce-panel{display:grid;gap:16px;color:var(--lumiverse-text);font-size:.85rem}
     .sce-section{display:grid;gap:10px;border-bottom:1px solid var(--lumiverse-border);padding-bottom:14px}

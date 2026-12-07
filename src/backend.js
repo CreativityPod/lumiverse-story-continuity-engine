@@ -8,7 +8,7 @@ import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
 import { buildVisualContext } from "./context.js";
 import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
-import { normalizeCastVoices } from "./cast-voices.js";
+import { normalizeCastVoices, readCastVoiceRef } from "./cast-voices.js";
 
 export function createStoryEngine(api) {
   const queues = new Map(), selected = new Map(), users = new Map(), processing = new Set(), deleted = new Set(), generating = new Set(), beginning = new Set(), cleanupTokens = new Map(), noticeIds = new Map(), roleplayRetrieval = new Map();
@@ -747,7 +747,8 @@ export function createStoryEngine(api) {
     if (type === "story_save_cast_voices" || type === "story_cast_voice_message") {
       const reply = { type: type === "story_save_cast_voices" ? "story_cast_voices_saved" : "story_cast_voice_message_result", chatId: payload.chatId, requestId: payload.requestId };
       try {
-        if (!chatId || !has("media") || !has("chats") || !await api.chats.get(chatId, userId) || deleted.has(chatId)) throw new Error("Cast Voices needs Media permission and an open chat.");
+        const chat = chatId && has("media") && has("chats") ? await api.chats.get(chatId, userId) : null;
+        if (!chat || deleted.has(chatId)) throw new Error("Cast Voices needs Media permission and an open chat.");
         if (type === "story_save_cast_voices") {
           const settings = normalizeCastVoices(payload.settings);
           await enqueue(chatId, async () => {
@@ -766,7 +767,8 @@ export function createStoryEngine(api) {
           if (!isNarrativeMessage(message) || message.role !== "assistant") throw new Error("This reply is unavailable for Cast Voices.");
           const swipeId = message.swipe_id ?? 0;
           const attachment = message.extra?.attachments?.find?.(entry => entry?.type === "audio" && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
-          send({ ...reply, message: { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null } }, userId);
+          send({ ...reply, message: { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null,
+            chatNarrator: readCastVoiceRef(chat.metadata?.voiceOverrides?.narrator) } }, userId);
         }
       } catch (error) { send({ ...reply, error: String(error?.message ?? error) }, userId); }
       return;

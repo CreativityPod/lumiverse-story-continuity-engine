@@ -51,9 +51,13 @@ function mountHarness(native = false, extensions = {}) {
     restore: () => { destroy(); dom.window.close(); globalThis.window = before.window; globalThis.document = before.document; } };
 }
 
-test('Cast Voices uses the existing speaker click, and saves ordered clips to the verified swipe', async t => {
-  const beforeAudio = globalThis.AudioContext;
-  let started = 0, nativeClicks = 0, nativeAutoPlay = false;
+async function waitForCast(predicate) {
+  for (let i = 0; i < 40 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve));
+  assert(predicate(), 'timed out waiting for Cast Voices');
+}
+
+function mockCastAudio(t, start = source => queueMicrotask(() => source.onended())) {
+  const before = globalThis.AudioContext;
   globalThis.AudioContext = class {
     state = 'running';
     destination = {};
@@ -61,8 +65,24 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     close() { return Promise.resolve(); }
     decodeAudioData() { return Promise.resolve({}); }
     createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
-    createBufferSource() { return { connect(gain) { return gain; }, disconnect() {}, start() { started++; queueMicrotask(() => this.onended()); } }; }
+    createBufferSource() {
+      return { connect(gain) { return gain; }, disconnect() {}, start() { start(this); }, stop() { queueMicrotask(() => this.onended()); } };
+    }
   };
+  t.after(() => { globalThis.AudioContext = before; });
+}
+
+function castSpeaker(h, messageId) {
+  const speaker = document.createElement('button');
+  speaker.innerHTML = '<svg class="lucide lucide-volume-2"></svg>';
+  speaker.title = 'Play with TTS'; speaker.setAttribute('aria-label', 'Play with TTS'); speaker.setAttribute('aria-pressed', 'false');
+  const bubble = h.message(messageId); bubble.dataset.messageId = messageId; bubble.append(speaker);
+  return speaker;
+}
+
+test('Cast Voices uses the existing speaker click, and saves ordered clips to the verified swipe', async t => {
+  let started = 0, nativeClicks = 0, nativeAutoPlay = false;
+  mockCastAudio(t, source => { started++; queueMicrotask(() => source.onended()); });
   const text = 'The door clicked. “I’ll watch,” Mara said. “Keep going,” Ellis said.';
   const message = { id: 'reply', content: text, is_user: false, swipe_id: 2 };
   const calls = [], voices = [{ id: 'heart', name: 'Heart' }, { id: 'michael', name: 'Michael' }, { id: 'bella', name: 'Bella' }];
@@ -79,24 +99,20 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     messages: { getContent: id => id === message.id ? message.content : null, getRecent: () => [message] },
     tts: { stop() {} },
   });
-  const waitFor = async predicate => {
-    for (let i = 0; i < 40 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve));
-    assert(predicate(), `timed out waiting for Cast Voices: ${calls.map(call => call.url).join(', ')} ${document.querySelector('.sce-cast-library')?.textContent}`);
-  };
+  const waitFor = waitForCast;
   try {
     const snapshot = publicTrackerSnapshot(fixtureState());
     snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
     const castVoices = { enabled: true, connectionId: 'local', profiles: [{ connectionId: 'local', model: 'kokoro', enabled: voices.map(voice => voice.id),
       main: 'michael', narrator: 'heart', assignments: { 'npc:mara': 'bella' } }] };
     h.status({ snapshot, castVoices, canUseCastVoices: true });
+    await waitFor(() => !document.querySelector('button[aria-label="Voice library"]').disabled);
+    document.querySelector('button[aria-label="Voice library"]').click();
     await waitFor(() => document.querySelector('[aria-label="Enable Bella"]'));
     const profile = document.querySelector('[aria-label="Voice for Mara"]');
     assert.equal(profile.value, 'bella');
-    const speaker = document.createElement('button');
-    speaker.innerHTML = '<svg class="lucide lucide-volume-2"></svg>';
-    speaker.title = 'Play with TTS'; speaker.setAttribute('aria-label', 'Play with TTS'); speaker.setAttribute('aria-pressed', 'false');
+    const speaker = castSpeaker(h, 'reply');
     speaker.addEventListener('click', () => { nativeClicks++; });
-    const bubble = h.message('reply'); bubble.dataset.messageId = 'reply'; bubble.append(speaker);
     speaker.click();
     assert.equal(nativeClicks, 0);
     assert.equal(speaker.getAttribute('aria-label'), 'Stop Cast Voices');
@@ -144,8 +160,105 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     assert.equal(nativeClicks, 1);
   } finally {
     h.restore();
-    globalThis.AudioContext = beforeAudio;
   }
+});
+
+test('followed narration synthesizes on its Lumiverse connection while dialogue uses the Cast Voices connection', async t => {
+  mockCastAudio(t);
+  const content = 'The door clicked. “I’ll watch,” Ada said. “Wait,” Ellis said.';
+  const message = { id: 'reply', content, is_user: false, swipe_id: 0, hasAudio: false, audioId: null,
+    chatNarrator: { connectionId: 'cloud', voice: '', parameters: { speed: 0.9 } } };
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'main', name: 'Michael' }, { id: 'npc', name: 'Heart' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsSpeed: 1.1, narrationVoice: { connectionId: 'cast', voice: 'main' } } });
+    if (url.endsWith('/synthesize')) { calls.push(JSON.parse(options.body)); return new Response(new Blob(['audio'], { type: 'audio/mpeg' })); }
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 0 });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cast', model: 'kokoro', voice: 'main' }, { id: 'cloud', voice: 'narrator' }] },
+    messages: { getContent: () => content, getRecent: () => [message] }, tts: { stop() {} },
+  });
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'cast', profiles: [
+      { connectionId: 'cast', model: 'kokoro', narrator: '', main: 'main', npc: 'npc', enabled: ['main', 'npc'] },
+    ] } });
+    await waitForCast(() => document.querySelector('[aria-label="Default NPC voice"]').value === 'npc');
+    const speaker = castSpeaker(h, 'reply');
+    speaker.click();
+    const requests = () => h.sent.filter(payload => payload.type === 'story_cast_voice_message');
+    function respond(request) { h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: request.requestId, message }); }
+    await waitForCast(() => requests().length === 1);
+    respond(requests()[0]);
+    await waitForCast(() => requests().length === 2);
+    respond(requests()[1]);
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.deepEqual(calls.map(({ connectionId, voice, parameters }) => [connectionId, voice, parameters.speed]), [
+      ['cloud', '', 0.9], ['cast', 'main', 1.1], ['cloud', '', 0.9], ['cast', 'npc', 1.1], ['cloud', '', 0.9],
+    ]);
+  } finally { h.restore(); }
+});
+
+test('the grouped library uses a Lumiverse modal and allows only one preview through synthesis, playback and dismissal', async t => {
+  const activeClips = [], pending = [];
+  mockCastAudio(t, source => activeClips.push(source));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/voices')) return Response.json({ voices: [
+      { id: 'bella', name: 'Bella', gender: 'female' }, { id: 'george', name: 'George', gender: 'male' }, { id: 'studio', name: 'Studio' },
+    ] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: {} });
+    if (!url.endsWith('/synthesize')) throw new Error(`Unexpected request ${url}`);
+    return new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+      pending.push({ signal: options.signal, resolve: () => resolve(new Response(new Blob(['audio'], { type: 'audio/mpeg' }))) });
+    });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cast', model: 'kokoro', voice: 'bella' }] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const get = label => document.querySelector(`[aria-label="${label}"]`);
+  let modal;
+  h.ctx.ui.showModal = options => {
+    const root = document.createElement('div'); document.body.append(root);
+    let onDismiss;
+    modal = { root, onDismiss(fn) { onDismiss = fn; }, dismiss() { root.remove(); onDismiss(); } };
+    assert.equal(options.title, 'Voice library');
+    return modal;
+  };
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'cast' } });
+    await waitForCast(() => !get('Voice library').disabled);
+    assert.equal(get('Default NPC voice').closest('details').querySelector('summary').textContent, 'TTS settings');
+    assert(get('TTS connection').closest('details').contains(get('Default narrator voice')));
+    get('Voice library').click();
+    await waitForCast(() => get('Preview George'));
+    assert(modal.root.contains(get('Female voices')));
+    assert(get('Female voices').contains(get('Preview Bella')));
+    assert(get('Male voices').contains(get('Preview George')));
+    assert(get('Other / Unspecified voices').contains(get('Preview Studio')));
+    get('Preview Bella').click();
+    assert(get('Preview George').disabled);
+    assert(get('Preview Studio').disabled);
+    get('Preview George').click();
+    await waitForCast(() => pending.length === 1);
+    pending[0].resolve();
+    await waitForCast(() => activeClips.length === 1);
+    assert(get('Preview George').disabled);
+    activeClips[0].onended();
+    await waitForCast(() => !get('Preview George').disabled);
+    get('Preview George').click();
+    await waitForCast(() => pending.length === 2);
+    get('Stop preview for George').click();
+    assert(pending[1].signal.aborted);
+    assert.equal(get('Preview Bella').disabled, false);
+    get('Preview Studio').click();
+    await waitForCast(() => pending.length === 3);
+    modal.dismiss();
+    assert(pending[2].signal.aborted);
+    assert.equal(get('Preview Studio'), null);
+  } finally { h.restore(); }
 });
 
 test('a voice catalog can populate and accept assignments before a connection has a saved default', async t => {
@@ -161,6 +274,8 @@ test('a voice catalog can populate and accept assignments before a connection ha
   });
   try {
     h.status({ castVoices: { enabled: true, connectionId: 'cloud' }, canUseCastVoices: true });
+    for (let i = 0; i < 30 && document.querySelector('button[aria-label="Voice library"]').disabled; i++) await new Promise(resolve => setImmediate(resolve));
+    document.querySelector('button[aria-label="Voice library"]').click();
     for (let i = 0; i < 30 && !document.querySelector('[aria-label="Enable Voice B"]'); i++) await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/voices']);
     document.querySelector('[aria-label="Enable Voice B"]').click();

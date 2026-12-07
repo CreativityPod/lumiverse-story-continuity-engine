@@ -1740,18 +1740,55 @@ function normalizeCastVoices(value) {
       if (!connectionId) return [];
       const assignments = profile.assignments && typeof profile.assignments === 'object' ? Object.entries(profile.assignments) : [];
       return [{ connectionId, model: voiceId(profile.model), enabled: uniqueVoiceIds(profile.enabled), custom: uniqueVoiceIds(profile.custom),
-        narrator: voiceId(profile.narrator), main: voiceId(profile.main),
+        narrator: voiceId(profile.narrator), main: voiceId(profile.main), npc: voiceId(profile.npc),
         assignments: Object.fromEntries(assignments.slice(0, 96).filter(([id, voice]) => id.length > 0 && id.length <= 256 && voiceId(voice)).map(([id, voice]) => [id, voiceId(voice)])) }];
     }),
   };
 }
 
 function castVoiceDefaults(profile, usable, connectionVoice) {
-  const main = usable.includes(profile.main) ? profile.main : usable.includes(connectionVoice) ? connectionVoice : usable[0];
-  return { main, narrator: usable.includes(profile.narrator) ? profile.narrator : main };
+  const connectionDefault = usable.includes(connectionVoice) ? connectionVoice : undefined;
+  const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0];
+  return { main, npc: usable.includes(profile.npc) ? profile.npc : main,
+    narrator: usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main };
+}
+
+function readCastVoiceRef(value) {
+  const connectionId = voiceId(value?.connectionId);
+  if (!connectionId) return null;
+  const parameters = value.parameters && typeof value.parameters === 'object' && !Array.isArray(value.parameters) ? value.parameters : undefined;
+  return { connectionId, voice: voiceId(value.voice), ...(parameters ? { parameters } : {}) };
+}
+
+function inheritedCastNarrator(profile, connections, ...choices) {
+  if (profile.narrator) return null;
+  for (const choice of choices) {
+    const ref = readCastVoiceRef(choice);
+    if (ref && connections.some(connection => connection.id === ref.connectionId)) return ref;
+  }
+  return null;
+}
+
+function castVoiceGroup(voice, connection) {
+  const gender = typeof voice.gender === 'string' ? voice.gender.trim().toLowerCase() : '';
+  if (['female', 'f', 'woman', 'feminine'].includes(gender)) return 'female';
+  if (['male', 'm', 'man', 'masculine'].includes(gender)) return 'male';
+  if (gender && !['unknown', 'unspecified', 'unidentified'].includes(gender)) return 'other';
+  const name = typeof voice.name === 'string' ? voice.name.trim() : '';
+  const label = /^(female|male)$|[([](female|male)[)\]]\s*$|\s[-–·:]\s(female|male)\s*$/i.exec(name);
+  if (label) return (label[1] || label[2] || label[3]).toLowerCase();
+  if (/kokoro/i.test(`${connection?.provider ?? ''} ${connection?.model ?? ''}`)) {
+    const prefix = /^[a-z]([fm])_/i.exec(voice.id)?.[1]?.toLowerCase();
+    if (prefix) return prefix === 'f' ? 'female' : 'male';
+  }
+  return 'other';
 }
 
 const SPEECH_VERB = '(?:said|says|asked|asks|replied|replies|answered|answers|whispered|whispers|murmured|murmurs|shouted|shouts|added|adds|called|calls|muttered|mutters|warned|warns|continued|continues|exclaimed|exclaims|interjected|insisted|responded|told|said softly)';
+const CHARACTER_NAME = String.raw`(\p{Lu}[\p{L}\p{M}’'\p{Pd}]*(?:[\t ]+\p{Lu}[\p{L}\p{M}’'\p{Pd}]*){0,3})`;
+const NON_SPEAKER_NAMES = new Set(['i', 'you', 'he', 'she', 'we', 'they', 'it', 'someone', 'somebody', 'everyone', 'everybody', 'nobody', 'narrator', 'the narrator']);
+const NEW_SPEAKER_PREFIX = new RegExp(`(?:^|[\\n])\\s*${CHARACTER_NAME}\\s*:\\s*$|(?:^|[\\n.!?:;])\\s*${CHARACTER_NAME}\\s+${SPEECH_VERB}\\s*[, :]\\s*$`, 'u');
+const NEW_SPEAKER_SUFFIX = new RegExp(`^\\s*[,—–-]?\\s*(?:${CHARACTER_NAME}\\s+${SPEECH_VERB}\\b|${SPEECH_VERB}\\s+${CHARACTER_NAME}(?![\\p{L}\\p{M}’']))`, 'u');
 const CAST_PROSE_TAGS = 'p|div|span|section|article|header|footer|main|aside|blockquote|q|cite|ol|ul|li|dl|dt|dd|h[1-6]|b|strong|i|em|s|small|sub|sup|ruby|rt|a|table|tr|td|th';
 const CAST_METADATA_BLOCK = new RegExp(`<(?!(?:${CAST_PROSE_TAGS})(?=[\\s/>]))([a-z][\\w-]*)\\b[^>]*>((?:(?!<\\1\\b)[\\s\\S])*?)<\\/\\1\\s*>`, 'gi');
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1771,14 +1808,14 @@ function cleanCastSpeech(text) {
     .replace(/&(?:quot|ldquo|rdquo|apos|nbsp|amp);/g, entity => ({ '&quot;': '"', '&ldquo;': '“', '&rdquo;': '”', '&apos;': "'", '&nbsp;': ' ', '&amp;': '&' })[entity]);
 }
 
-function planCastSpeech(content, { characters, profile, usable, connectionVoice, speechRules }) {
+function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator }) {
   const defaults = castVoiceDefaults(profile, usable, connectionVoice);
   if (!defaults.main) return [];
   const roster = new Map();
   for (const { id, name, role } of characters) {
     if (typeof name !== 'string' || !name.trim() || !['main', 'npc'].includes(role)) continue;
     const normalized = normalizeSpeaker(name);
-    roster.set(normalized, roster.has(normalized) ? null : id);
+    roster.set(normalized, roster.has(normalized) ? null : { id, role });
   }
   const firstNames = new Map();
   for (const [name, id] of roster) {
@@ -1793,15 +1830,18 @@ function planCastSpeech(content, { characters, profile, usable, connectionVoice,
   const trailing = names && new RegExp(`^\\s*[,—–-]?\\s*(?:${named}\\s+${SPEECH_VERB}\\b|${SPEECH_VERB}\\s+${named}(?![\\p{L}\\p{N}_’']))`, 'iu');
   const text = cleanCastSpeech(content);
   const output = [];
-  const append = (type, spoken, speakerId) => {
+  const append = (type, spoken, speaker) => {
     const action = speechRules?.[type] ?? ({ quoted: 'speech', asterisked: 'skip', undecorated: 'narration' })[type];
     const normalized = spoken.replace(/[*_~]+/g, '').replace(/\s+/g, ' ').trim();
     if (action === 'skip' || !/[\p{L}\p{N}]/u.test(normalized)) return;
-    const assigned = speakerId && Object.hasOwn(profile.assignments, speakerId) ? profile.assignments[speakerId] : '';
-    const voice = action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults.main;
+    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
+    const inherited = action === 'narration' ? narrator : null;
+    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);
+    const connectionId = inherited?.connectionId ?? connection?.id;
+    const parameters = inherited?.parameters;
     const last = output.at(-1);
-    if (last?.voice === voice && last.text.length + normalized.length < 3500) last.text += ` ${normalized}`;
-    else output.push({ voice, text: normalized });
+    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters && last.text.length + normalized.length < 3500) last.text += ` ${normalized}`;
+    else output.push({ voice, text: normalized, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}) });
   };
   let cursor = 0;
   for (const match of text.matchAll(/\*([^*]+)\*|“([^”]+)”|"([^"\n]+)"/g)) {
@@ -1811,14 +1851,16 @@ function planCastSpeech(content, { characters, profile, usable, connectionVoice,
       append('undecorated', before);
       append('asterisked', match[1]);
     } else {
-      const prefix = leading && leading.exec(before);
-      const after = trailing && trailing.exec(text.slice(end, end + 480));
-      const previous = prefix && (prefix[1] || prefix[2]);
-      const next = after && (after[1] || after[2]);
-      const speaker = previous && next && normalizeSpeaker(previous) !== normalizeSpeaker(next) ? '' : previous || next;
+      const following = text.slice(end, end + 480);
+      const prefix = (leading && leading.exec(before)) || NEW_SPEAKER_PREFIX.exec(before);
+      const after = (trailing && trailing.exec(following)) || NEW_SPEAKER_SUFFIX.exec(following);
+      const previous = prefix ? normalizeSpeaker(prefix[1] || prefix[2]) : '';
+      const next = after ? normalizeSpeaker(after[1] || after[2]) : '';
+      const attributed = previous && next && previous !== next ? '' : previous || next;
+      const speaker = roster.has(attributed) ? roster.get(attributed) : attributed && !NON_SPEAKER_NAMES.has(attributed) ? { role: 'npc' } : null;
       // A script-style name label is read by the player as attribution, not prose.
       append('undecorated', prefix?.[1] ? before.slice(0, before.length - prefix[0].length + (/[\n.!?:;]/.test(prefix[0][0]) ? 1 : 0)) : before);
-      append('quoted', match[2] ?? match[3], speaker ? roster.get(normalizeSpeaker(speaker)) : null);
+      append('quoted', match[2] ?? match[3], speaker);
     }
     cursor = end;
   }
@@ -3201,7 +3243,8 @@ function createStoryEngine(api) {
     if (type === "story_save_cast_voices" || type === "story_cast_voice_message") {
       const reply = { type: type === "story_save_cast_voices" ? "story_cast_voices_saved" : "story_cast_voice_message_result", chatId: payload.chatId, requestId: payload.requestId };
       try {
-        if (!chatId || !has("media") || !has("chats") || !await api.chats.get(chatId, userId) || deleted.has(chatId)) throw new Error("Cast Voices needs Media permission and an open chat.");
+        const chat = chatId && has("media") && has("chats") ? await api.chats.get(chatId, userId) : null;
+        if (!chat || deleted.has(chatId)) throw new Error("Cast Voices needs Media permission and an open chat.");
         if (type === "story_save_cast_voices") {
           const settings = normalizeCastVoices(payload.settings);
           await enqueue(chatId, async () => {
@@ -3220,7 +3263,8 @@ function createStoryEngine(api) {
           if (!isNarrativeMessage(message) || message.role !== "assistant") throw new Error("This reply is unavailable for Cast Voices.");
           const swipeId = message.swipe_id ?? 0;
           const attachment = message.extra?.attachments?.find?.(entry => entry?.type === "audio" && (entry.swipe_id === undefined || entry.swipe_id === swipeId));
-          send({ ...reply, message: { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null } }, userId);
+          send({ ...reply, message: { id: message.id, content: contentToText(message.content), swipe_id: swipeId, hasAudio: Boolean(attachment), audioId: attachment?.image_id ?? null,
+            chatNarrator: readCastVoiceRef(chat.metadata?.voiceOverrides?.narrator) } }, userId);
         }
       } catch (error) { send({ ...reply, error: String(error?.message ?? error) }, userId); }
       return;

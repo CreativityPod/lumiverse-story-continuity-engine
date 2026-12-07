@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeCastVoices, planCastSpeech } from '../src/cast-voices.js';
+import { castVoiceGroup, inheritedCastNarrator, normalizeCastVoices, planCastSpeech } from '../src/cast-voices.js';
 
 const characters = [
   { id: 'char:rowan', name: 'Rowan Vale', role: 'main' },
@@ -35,6 +35,35 @@ test('normalizing settings retains disabled assignments and rejects malformed pr
     main: 'heart', assignments: { 'imported-character-id': 'unavailable', 'npc:b': null },
   }] });
   assert.deepEqual(settings.profiles, [{ connectionId: 'local', model: 'kokoro', enabled: ['heart'], custom: ['voice.wav'],
-    narrator: '', main: 'heart', assignments: { 'imported-character-id': 'unavailable' } }]);
+    narrator: '', main: 'heart', npc: '', assignments: { 'imported-character-id': 'unavailable' } }]);
   assert.equal(normalizeCastVoices(null).enabled, false);
+});
+
+test('a followed narrator keeps its connection and parameters, and NPC and unattributed dialogue have separate fallbacks', () => {
+  const profile = { ...routing.profile, narrator: '', npc: 'Bella', assignments: {} };
+  const connection = { id: 'cast', voice: 'Michael' };
+  const connections = [connection, { id: 'separate' }];
+  const global = { connectionId: 'cast', voice: 'Heart' };
+  const override = { connectionId: 'separate', voice: '', parameters: { speed: 0.9 } };
+  const narrator = inheritedCastNarrator(profile, connections, override, global);
+  assert.deepEqual(narrator, override);
+  assert.deepEqual(inheritedCastNarrator(profile, [connection], override, global), global);
+  assert.equal(inheritedCastNarrator(routing.profile, connections, override, global), null);
+  assert.deepEqual(planCastSpeech('The door opened. “Go,” said Ellis. “Wait.”\nRowan: “I’ll stay.”\nMara: “I’m ready.”', {
+    ...routing, profile, connection, connectionVoice: connection.voice, narrator,
+  }), [
+    { connectionId: 'separate', voice: '', text: 'The door opened.', parameters: { speed: 0.9 } },
+    { connectionId: 'cast', voice: 'Bella', text: 'Go,' },
+    { connectionId: 'separate', voice: '', text: 'said Ellis.', parameters: { speed: 0.9 } },
+    { connectionId: 'cast', voice: 'Michael', text: 'Wait. I’ll stay.' },
+    { connectionId: 'cast', voice: 'Bella', text: 'I’m ready.' },
+  ]);
+});
+
+test('catalog grouping uses provider metadata, explicit labels and model-specific IDs without guessing names', () => {
+  assert.equal(castVoiceGroup({ id: 'af_bella', name: 'Bella', gender: ' MALE ' }, { model: 'kokoro' }), 'male');
+  assert.equal(castVoiceGroup({ id: 'af_bella', name: 'Bella' }, { model: 'kokoro' }), 'female');
+  assert.equal(castVoiceGroup({ id: 'af_bella', name: 'Bella' }, { model: 'omni' }), 'other');
+  assert.equal(castVoiceGroup({ id: 'custom', name: 'Studio (Female)' }, {}), 'female');
+  assert.equal(castVoiceGroup({ id: 'custom', name: 'Studio (Female)', gender: 'non-binary' }, {}), 'other');
 });

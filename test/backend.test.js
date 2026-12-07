@@ -75,8 +75,10 @@ test('Cast Voices settings are chat-owned preferences and survive rebuilding the
   assert.match(assembled.messages.find(message => message.storyContinuityOwned).content, /identify who speaks each stretch of dialogue/);
   await h.engine.handleFrontend({ type: 'story_export_setup', chatId: 'chat', requestId: 'export' }, 'owner');
   assert(!JSON.stringify(h.sent.at(-1).payload).includes('castVoices'));
+  h.chats.get('chat').metadata.voiceOverrides = { narrator: { connectionId: 'alternate', voice: '', parameters: { speed: 0.9 } } };
   await h.engine.handleFrontend({ type: 'story_cast_voice_message', chatId: 'chat', messageId: 'a0', requestId: 'read' }, 'owner');
-  assert.deepEqual(h.sent.at(-1).payload.message, { id: 'a0', content: 'The station is dark.', swipe_id: 0, hasAudio: false, audioId: null });
+  assert.deepEqual(h.sent.at(-1).payload.message, { id: 'a0', content: 'The station is dark.', swipe_id: 0, hasAudio: false, audioId: null,
+    chatNarrator: { connectionId: 'alternate', voice: '', parameters: { speed: 0.9 } } });
 });
 
 test("tracker defaults reach generation and catch-up shares the 300-second reconciliation budget", async t => {
