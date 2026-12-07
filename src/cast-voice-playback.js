@@ -9,6 +9,7 @@ export async function castVoiceRequest(path, options) {
 
 const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(response => response.json());
 const abortError = () => new DOMException('Playback stopped', 'AbortError');
+const rejectedVoice = /\b(?:unknown|invalid|unsupported|unrecognized)\s+voice\b|\bvoice(?:[_ -]id)?[_ -](?:not[_ -]found|does not exist)\b|\bvoice[^\n]{0,90}\b(?:not found|does not exist|is invalid|is not supported)\b/i;
 
 export function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback, decisionFeedback }) {
   let audioContext, session, confirmation;
@@ -56,6 +57,19 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     const clip = await response.blob();
     if (!clip.size || clip.type && !clip.type.startsWith('audio/')) throw new Error('The TTS connection returned no audio.');
     return clip;
+  }
+
+  async function synthesizeCastSegment(item, speed, signal, unavailableVoices) {
+    if (item.fallbackVoice === undefined) return synthesize(item, speed, signal);
+    const key = JSON.stringify([item.connectionId, item.voice]);
+    if (!unavailableVoices.has(key)) {
+      try { return await synthesize(item, speed, signal); }
+      catch (error) {
+        if (signal.aborted || !rejectedVoice.test(error.message)) throw error;
+        unavailableVoices.add(key);
+      }
+    }
+    return synthesize({ ...item, voice: item.fallbackVoice }, speed, signal);
   }
 
   function markButton(button) {
@@ -151,7 +165,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
         }
         decisionFeedback({ outcome, matched, total: quotes.length, elapsedMs: performance.now() - started }, message);
       }
-      const prepare = item => synthesize(item, hostSettings?.ttsSpeed, signal)
+      const unavailableVoices = new Set();
+      const prepare = item => synthesizeCastSegment(item, hostSettings?.ttsSpeed, signal, unavailableVoices)
         .then(clip => ({ clip }), error => ({ error }));
       let pending = prepare(plan[0]);
       for (let i = 0; i < plan.length; i++) {
@@ -227,7 +242,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     if (!button || forwarded.has(button) || !button.hasAttribute('title')
       || !button.querySelector('svg.lucide-volume2, svg.lucide-volume-2') || button.getAttribute('aria-pressed') === 'true') return;
     const messageId = ctx.dom.getMessageId?.(button);
-    if (!AudioEngine || !messageId || !routing?.usable.length || !ctx.messages.getContent(messageId)?.trim()) return;
+    if (!AudioEngine || !messageId || !routing || !ctx.messages.getContent(messageId)?.trim()) return;
     const message = ctx.messages.getRecent(200).find(item => item.id === messageId);
     if (message?.is_user || message?.is_system || message?.hidden || message?.extra?.hidden || button.closest('[data-part="user"], [data-part="streaming"]')) return;
     event.preventDefault();
@@ -246,7 +261,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     stopPreview() { if (session?.preview) stop(); },
     autoPlay(payload) {
       const routing = context();
-      if (routing?.autoPlay && routing.usable.length && payload?.chatId === routing.chatId && payload.messageId && typeof payload.content === 'string'
+      if (routing?.autoPlay && payload?.chatId === routing.chatId && payload.messageId && typeof payload.content === 'string'
         && payload.generationType !== 'impersonate' && !payload.impersonateDraft && !payload.error && audioContext?.state === 'running' && !session) {
         void start(routing, { messageId: payload.messageId, automatic: true, expectedContent: payload.content }).catch(error => feedback(error.message, payload.messageId));
       }

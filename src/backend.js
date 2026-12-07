@@ -8,7 +8,8 @@ import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
 import { buildVisualContext } from "./context.js";
 import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
-import { CAST_DECISION_TIMEOUT_MS, MAX_CAST_DECISION_TEXT, normalizeCastPreviewText, normalizeCastVoices, readCastVoiceRef } from "./cast-voices.js";
+import { CAST_DECISION_TIMEOUT_MS, MAX_CAST_DECISION_TEXT, castCardPreferences, effectiveCastPreferences, normalizeCastPreviewText, normalizeCastVoices,
+  readCastVoiceRef, updateCardCastPreferences, updateChatCastPreferences } from "./cast-voices.js";
 import { rememberCastSpeakers, resolveCastSpeakers } from "./cast-speaker-decision.js";
 
 export function createStoryEngine(api) {
@@ -16,6 +17,7 @@ export function createStoryEngine(api) {
   const cleanedMirrors = new Set();
   const generationTargets = new Map();
   const previewSettingsQueue = new Map();
+  const castCardQueue = new Map();
   const pendingCastDecisions = new Map();
   let registered = false;
   const userKey = userId => userId || "default";
@@ -37,6 +39,23 @@ export function createStoryEngine(api) {
     return store;
   };
   const saveStore = async store => { if (!deleted.has(store.chatId)) await api.storage.setJson(pathFor(store.chatId), store, { indent: 2 }); };
+  const castCardId = chat => typeof chat?.character_id === "string" && chat.character_id
+    && !chat.metadata?.group && (!Array.isArray(chat.metadata?.character_ids) || chat.metadata.character_ids.length <= 1)
+    ? chat.character_id : null;
+  const castCardPath = (id, userId) => api.userStorage ? `cast-voices/${safeToken(id)}.json`
+    : `cast-voices/${safeToken(userKey(userId))}/${safeToken(id)}.json`;
+  const loadCastCard = async (id, userId) => {
+    if (!id) return null;
+    const saved = await (api.userStorage ?? api.storage).getJson(castCardPath(id, userId), { fallback: null, userId });
+    return saved?.cardId === id ? castCardPreferences(normalizeCastVoices(saved.preferences)) : null;
+  };
+  function castPlaybackSettings(chat, local, card) {
+    const id = castCardId(chat);
+    const legacy = castCardPreferences(local);
+    return { castVoices: effectiveCastPreferences(local, card),
+      castVoiceSettingsSource: card ? "card" : id ? legacy.connectionId ? "legacy" : "card" : "chat",
+      canAdoptCastVoiceSettings: Boolean(id && legacy.connectionId && JSON.stringify(legacy) !== JSON.stringify(card)) };
+  }
   const send = (payload, userId) => api.sendToFrontend(payload, userId);
   const required = ["generation", "interceptor", "chat_mutation", "characters", "chats"];
   const rejectionRetryHint = " Automatic retries are paused for this turn. Use Reprocess Latest Turn to retry.";
@@ -136,6 +155,9 @@ export function createStoryEngine(api) {
       specialized: store?.blocked, processing: "Updating character and world continuity…", degraded: setupProgress?.status === "failed" ? "Initial setup stopped. Expand error details below." : store?.lastError,
       partial: "Tracking partially updated. Valid changes are saved; some fields need attention.",
       setup: "Choose Import Saved Setup or Create From Character Card.", active: "Story continuity is current.", ready: "Checking story setup…" }[code];
+    const castChat = chatId && !store?.blocked && has("media") && has("chats") ? await api.chats.get(chatId, userId).catch(() => null) : null;
+    const castCard = castChat ? await loadCastCard(castCardId(castChat), userId).catch(() => null) : null;
+    if (deleted.has(chatId)) return status(null, userId, includePrivate);
     const payload = { type: "story_status", chatId, config, code, text, processing: Boolean(busy), level: code === "active" ? "green" : "amber",
       partialUpdateCount: partialUpdates.length, partialUpdates: partialUpdates.slice(0, 32).map(update => ({ sourceMessageId: update.sourceMessageId,
         fields: [...new Set(update.issues.map(issue => issue.path))].slice(0, 24),
@@ -143,7 +165,7 @@ export function createStoryEngine(api) {
           reviewSource: issue.code === "review_source_section", shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
       revision: store?.revision ?? 0, lastRevisionAt: store?.lastRevisionAt ?? "", cardChanged: Boolean(store?.pendingCardFingerprint),
       snapshot: store && !store.blocked ? publicTrackerSnapshot(store.current) : null, canExport: Boolean(store?.initialSetup),
-      castVoices: store?.castVoices ?? null, canUseCastVoices: Boolean(chatId && !store?.blocked && has("media") && has("chats")),
+      ...castPlaybackSettings(castChat, castChat ? store.castVoices : normalizeCastVoices(null), castCard), canUseCastVoices: Boolean(castChat),
       setupPreview: !store?.blocked && !store?.current && store?.setupDraft ? {
         snapshot: previewForDrawer(store.setupDraft), unavailableFields: store.setupDraft.unavailableFields, capturedAt: store.setupDraft.capturedAt,
       } : null,
@@ -523,7 +545,8 @@ export function createStoryEngine(api) {
     clean = stripNotices(clean, selectedMessages);
     if (!store.current || store.blocked) return clean;
     // Revalidate the currently selected prefix even when a tracker update failed.
-    const fresh = await getSources(chatId, selectedMessages, context.userId ?? users.get(chatId));
+    const userId = context.userId ?? users.get(chatId);
+    const fresh = await getSources(chatId, selectedMessages, userId);
     if (isSpecializedCard(fresh.cards, selectedMessages) || (!store.epoch.startsWith("import:") && store.sources.selectedOpening !== fresh.sources.selectedOpening)) return clean;
     const selectedContext = transcriptContext(selectedMessages);
     if ((selectedContext.anchor ? `import:${selectedContext.anchor.id}` : store.epoch.startsWith("import:") ? "removed-import" : store.epoch) !== store.epoch) return clean;
@@ -553,8 +576,10 @@ export function createStoryEngine(api) {
     const prefix = validCheckpointPrefix(store, listEligibleTurns(history, selectedContext, store.sources));
     const latestAssistant = history.slice(selectedContext.startIndex).findLast(message => isNarrativeMessage(message) && message.role === "assistant");
     if (!prefix.previousState) return clean;
+    const castEnabled = store.castVoices.enabled && has("media") && context.generationType !== "impersonate";
+    const castCard = castEnabled ? await loadCastCard(castCardId(fresh.chat), userId).catch(() => null) : null;
     const options = { focusCharacterId: context.characterId ?? context.targetCharacterId ?? targetSpeaker ?? speakerId(latestAssistant),
-      castVoices: store.castVoices.enabled && Boolean(store.castVoices.connectionId) && has("media") && context.generationType !== "impersonate",
+      castVoices: castEnabled && Boolean(castCard?.connectionId ?? store.castVoices.connectionId),
       recentText: contentToText(latestAssistant?.content), sources: store.sources };
     const latestUser = replacement ? history.findLast(message => message.role === "user" && isNarrativeMessage(message)) : clean.findLast(message => message.role === "user");
     if (replacement) options.userText = contentToText(latestUser?.content);
@@ -717,11 +742,15 @@ export function createStoryEngine(api) {
     const stillActive = () => !signal.aborted && selection(userId) === chatId && !deleted.has(chatId)
       && has("chats") && has("media") && decisionRetrievalAvailability(api).available;
     const evaluate = async () => {
-      if (!stillActive() || typeof content !== "string" || !await api.chats.get(chatId, userId)) return null;
+      if (!stillActive() || typeof content !== "string") return null;
+      const chat = await api.chats.get(chatId, userId);
+      if (!chat) return null;
       if (content.length > MAX_CAST_DECISION_TEXT) return { outcome: "oversize" };
       const store = await loadStore(chatId);
-      if (store.blocked || !store.castVoices.enabled || store.castVoices.speakerMode !== "decision"
-        || connectionId !== store.castVoices.speakerConnectionId || !stillActive()) return null;
+      if (store.blocked || !store.castVoices.enabled || !stillActive()) return null;
+      const card = await loadCastCard(castCardId(chat), userId);
+      const preferences = card ?? store.castVoices;
+      if (preferences.speakerMode !== "decision" || connectionId !== preferences.speakerConnectionId || !stillActive()) return null;
       const message = await readCastVoiceMessage(chatId, messageId);
       if (message.content !== content || message.swipe_id !== swipeId) return { outcome: "stale" };
       if (!stillActive()) return null;
@@ -820,19 +849,40 @@ export function createStoryEngine(api) {
     if (type === "story_save_cast_voices" || type === "story_cast_voice_message") {
       const reply = { type: type === "story_save_cast_voices" ? "story_cast_voices_saved" : "story_cast_voice_message_result", chatId: payload.chatId, requestId: payload.requestId };
       try {
-        const chat = chatId && has("media") && has("chats") ? await api.chats.get(chatId, userId) : null;
-        if (!chat || deleted.has(chatId)) throw new Error("Cast Voices needs Media permission and an open chat.");
+        if (!chatId || deleted.has(chatId) || !has("media") || !has("chats")) throw new Error("Cast Voices needs Media permission and an open chat.");
         if (type === "story_save_cast_voices") {
           const settings = normalizeCastVoices(payload.settings);
-          await enqueue(chatId, async () => {
+          const view = await enqueue(chatId, async () => {
             const store = await loadStore(chatId);
-            if (store.blocked || deleted.has(chatId) || !has("media")) throw new Error("Cast Voices is unavailable for this chat.");
-            store.castVoices = settings;
+            const activeChat = await api.chats.get(chatId, userId);
+            if (!activeChat || store.blocked || deleted.has(chatId) || !has("media") || !has("chats"))
+              throw new Error("Cast Voices is unavailable for this chat.");
+            const id = castCardId(activeChat), legacy = castCardPreferences(store.castVoices);
+            const copy = payload.scope === "adopt";
+            if (copy && (!id || !legacy.connectionId)) throw new Error("This chat has no previous TTS settings to copy to a character card.");
+            if (id && (copy || payload.scope === "card")) {
+              const path = castCardPath(id, userId);
+              const preferences = await enqueue(path, async () => {
+                if (deleted.has(chatId) || !has("media") || !has("chats")) throw new Error("Cast Voices is unavailable for this chat.");
+                const current = await loadCastCard(id, userId);
+                const previous = payload.previousSettings ? normalizeCastVoices(payload.previousSettings) : effectiveCastPreferences(store.castVoices, current);
+                const next = copy ? legacy : updateCardCastPreferences(current ?? legacy, previous, settings);
+                await (api.userStorage ?? api.storage).setJson(path, { cardId: id, preferences: next }, { userId, indent: 2 });
+                return next;
+              }, castCardQueue);
+              return castPlaybackSettings(activeChat, store.castVoices, preferences);
+            }
+            const card = await loadCastCard(id, userId);
+            store.castVoices = id && payload.scope === "chat" ? updateChatCastPreferences(store.castVoices, settings) : settings;
             if (userId && !store.ownerId) store.ownerId = userId;
             await saveStore(store);
+            return castPlaybackSettings(activeChat, store.castVoices, card);
           });
-          send({ ...reply, settings }, userId);
+          const { castVoices: settingsView, ...scopeView } = view;
+          send({ ...reply, ...scopeView, settings: settingsView }, userId);
         } else {
+          const chat = await api.chats.get(chatId, userId);
+          if (!chat || deleted.has(chatId)) throw new Error("Cast Voices needs an open chat.");
           const message = await readCastVoiceMessage(chatId, payload.messageId);
           send({ ...reply, message: { ...message,
             chatNarrator: readCastVoiceRef(chat.metadata?.voiceOverrides?.narrator) } }, userId);

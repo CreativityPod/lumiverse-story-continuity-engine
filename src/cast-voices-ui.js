@@ -1,26 +1,26 @@
-import { CAST_DECISION_TIMEOUT_MS, DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_PREVIEW_LENGTH, castVoiceDefaults, castVoiceGroup, normalizeCastPreviewText, normalizeCastVoices } from './cast-voices.js';
+import { CAST_DECISION_TIMEOUT_MS, DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_PREVIEW_LENGTH, castProfileKey, castVoiceDefaults, castVoiceGroup, normalizeCastPreviewText, normalizeCastVoices } from './cast-voices.js';
 import { castVoiceRequest, createCastVoicePlayback } from './cast-voice-playback.js';
 
 export function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId }) {
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
+  let settingsSource = 'chat', canAdoptSettings = false;
   let canUseDecision = false, decisionReason = '', decisionConnections = [], decisionConnectionsError = '';
   let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
-  let catalogRequest, connectionsRequest, playbackNotice, decisionSummaryMessage, disposed = false, voiceLimit = 60;
+  let catalogRequest, connectionsRequest, playbackNotice, decisionSummary, disposed = false, voiceLimit = 60;
   let libraryModal, previewTask;
   let previewTextDirty = false, previewReadRequest, previewSaveRequest, previewSaveTimer;
   const pendingSaves = new Map(), messageRequests = new Map(), decisionRequests = new Map(), profileRows = [];
   const supported = typeof ctx.tts?.stop === 'function' && typeof ctx.connections?.list === 'function'
     && typeof ctx.messages?.getContent === 'function' && typeof ctx.messages?.getRecent === 'function' && typeof ctx.dom.getMessageId === 'function';
   const activeConnection = () => connections.find(connection => connection.id === settings.connectionId);
-  const profileKey = connection => JSON.stringify([connection.id ?? connection.connectionId, connection.model ?? '']);
   const activeProfile = () => {
     const connection = activeConnection();
-    return connection && settings.profiles.find(profile => profileKey(profile) === profileKey(connection));
+    return connection && settings.profiles.find(profile => castProfileKey(profile) === castProfileKey(connection));
   };
   const voiceEntries = () => {
     const profile = activeProfile(), connection = activeConnection();
     if (!connection) return [];
-    const entries = new Map(catalogKey === profileKey(connection) ? catalog.map(voice => [voice.id, voice]) : []);
+    const entries = new Map(catalogKey === castProfileKey(connection) ? catalog.map(voice => [voice.id, voice]) : []);
     if (connection.voice && !entries.has(connection.voice)) entries.set(connection.voice, { id: connection.voice, name: connection.voice });
     for (const id of profile?.custom ?? []) if (!entries.has(id)) entries.set(id, { id, name: id });
     return [...entries.values()];
@@ -32,17 +32,23 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   const routing = () => {
     const connection = activeConnection(), profile = activeProfile();
     if (!supported || !allowed || !chatId || !settings.enabled || !connection || !profile) return null;
-    return { chatId, connection, connections, profile, usable: usableVoices().map(voice => voice.id), connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay,
+    const usable = usableVoices().map(voice => voice.id);
+    if (!connection.voice && !usable.length && !Object.keys(profile.assignments).length) return null;
+    return { chatId, connection, connections, profile, usable, connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay,
       useDecision: settings.speakerMode === 'decision', decisionAvailable: canUseDecision, speakerConnectionId: settings.speakerConnectionId };
   };
 
-  function showPlaybackNotice(text, messageId, decision = false) {
+  function showPlaybackNotice(text, messageId) {
     if (!messageId && previewTask) {
       libraryNotice.textContent = text;
       return;
     }
     notice.textContent = text;
-    decisionSummaryMessage = null;
+    decisionSummary = null;
+    showChatPlaybackNotice(text, messageId);
+  }
+
+  function showChatPlaybackNotice(text, messageId, decision = false) {
     try {
       if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
       playbackNotice = null;
@@ -63,8 +69,10 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     }[outcome];
     const elapsed = ['evaluated', 'cached', 'timeout', 'failed'].includes(outcome) ? `${(elapsedMs / 1000).toFixed(1)} s` : '';
     const counts = total ? [`Decision matches ${matched}/${total} quotes`, `Local fallback ${total - matched}`] : ['No spoken quotes'];
-    showPlaybackNotice(['Cast Voices', ...counts, detail, elapsed].filter(Boolean).join(' · '), message.id, true);
-    decisionSummaryMessage = message;
+    const text = ['Cast Voices', ...counts, detail, elapsed].filter(Boolean).join(' · ');
+    notice.textContent = text;
+    decisionSummary = { message, text };
+    showChatPlaybackNotice(settings.showPlaybackSummaryInChat ? text : '', message.id, true);
   }
 
   function readMessage(targetChatId, messageId, signal, authoritativeRead = false) {
@@ -119,7 +127,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   section.append(description);
   const master = control('switch', section, 'Use Cast Voices in this chat', false, {}, value => {
     if (value && !settings.connectionId) ttsDetails.open = true;
-    update(draft => { draft.enabled = value; });
+    update(draft => { draft.enabled = value; }, 'chat');
   });
   const fields = element('fieldset', 'sce-cast-fields');
   section.append(fields);
@@ -127,6 +135,13 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   const defaults = element('div', 'sce-details-body');
   ttsDetails.append(element('summary', '', 'TTS settings'), defaults);
   fields.append(ttsDetails);
+  const settingsScope = element('div', 'sce-hint');
+  defaults.append(settingsScope);
+  const adoptButton = button(defaults, 'Use previous chat settings for this card', () => {
+    if (!canAdoptSettings || !canEdit() || pendingSaves.has(chatId)) return;
+    save('adopt');
+    render();
+  });
   const connectionControl = control('select', defaults, 'TTS connection', '', { options: [] }, value => update(draft => { draft.connectionId = value; }));
   const defaultFields = [['narrator', 'Default narrator voice'], ['main', 'Default main character voice'], ['npc', 'Default NPC voice']];
   const defaultsControls = Object.fromEntries(defaultFields.map(([key, label]) => [key,
@@ -144,6 +159,8 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     value => update(draft => { draft.speakerConnectionId = value; }));
   const decisionHint = element('div', 'sce-hint');
   decisionFields.append(decisionHint);
+  const showSummary = control('switch', defaults, 'Show playback summary in chat', true, {},
+    value => update(draft => { draft.showPlaybackSummaryInChat = value; }));
 
   const libraryButton = button(fields, 'Voice library', openLibrary);
   libraryButton.setAttribute('aria-haspopup', 'dialog');
@@ -197,7 +214,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   library.append(tools, sample, groups, libraryFeedback, custom);
   const autoPlay = control('switch', fields, 'Auto-play Cast Voices', false, {
     hint: 'Turn off Lumiverse’s Auto-play responses before using cast autoplay.',
-  }, value => update(draft => { draft.autoPlay = value; }));
+  }, value => update(draft => { draft.autoPlay = value; }, 'chat'));
   const notice = element('div', 'sce-hint'); notice.setAttribute('role', 'status'); section.append(notice);
   function resetVoiceView() {
     voiceLimit = 60;
@@ -226,27 +243,28 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
 
   function canEdit() { return Boolean(supported && allowed && chatId && !disposed); }
 
-  function update(change) {
+  function update(change, scope = 'card') {
     if (!canEdit()) return;
+    const previousSettings = settings;
     const draft = structuredClone(settings);
     change(draft);
     const connection = connections.find(entry => entry.id === draft.connectionId);
-    if (draft.enabled && connection?.voice) ensureProfile(draft, connection);
+    if (scope === 'card' && connection && draft.connectionId !== settings.connectionId) ensureProfile(draft, connection);
     const priorConnection = settings.connectionId;
     const decisionChanged = draft.speakerMode !== settings.speakerMode || draft.speakerConnectionId !== settings.speakerConnectionId;
     settings = normalizeCastVoices(draft);
     if (settings.connectionId !== priorConnection || !settings.enabled) { closeLibrary(); playback?.stop(); }
     else if (decisionChanged) playback?.stop();
-    if (decisionSummaryMessage && (decisionChanged || !settings.enabled || settings.connectionId !== priorConnection))
-      showPlaybackNotice('', decisionSummaryMessage.id);
+    if (decisionSummary && (decisionChanged || !settings.enabled || settings.connectionId !== priorConnection))
+      showPlaybackNotice('', decisionSummary.message.id);
     if (settings.connectionId !== priorConnection) { search.value = ''; filter.checked = false; voiceLimit = 60; attemptedCatalogKey = ''; catalogError = ''; }
-    save();
+    save(scope, previousSettings);
     render();
     void loadCatalog();
   }
 
   function ensureProfile(draft, connection) {
-    let profile = draft.profiles.find(entry => profileKey(entry) === profileKey(connection));
+    let profile = draft.profiles.find(entry => castProfileKey(entry) === castProfileKey(connection));
     if (!profile) {
       const voice = connection.voice || '';
       profile = { connectionId: connection.id, model: connection.model ?? '', enabled: voice ? [voice] : [], custom: [], narrator: '', main: voice, npc: '', assignments: {} };
@@ -255,16 +273,16 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     return profile;
   }
 
-  function updateProfile(change) {
+  function updateProfile(change, scope = 'card') {
     const connection = activeConnection();
     if (!connection) return;
-    update(draft => change(ensureProfile(draft, connection)));
+    update(draft => change(ensureProfile(draft, connection)), scope);
   }
 
-  function save() {
+  function save(scope, previousSettings) {
     const requestId = newRequestId();
-    pendingSaves.set(chatId, { requestId, settings });
-    try { ctx.sendToBackend({ type: 'story_save_cast_voices', chatId, requestId, settings }); }
+    pendingSaves.set(chatId, { requestId, settings, scope });
+    try { ctx.sendToBackend({ type: 'story_save_cast_voices', chatId, requestId, settings, scope, previousSettings }); }
     catch (error) {
       pendingSaves.delete(chatId);
       settings = authoritative;
@@ -299,7 +317,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   async function loadCatalog(force = false) {
     const connection = activeConnection();
     if (!canEdit() || !connection) return;
-    const key = profileKey(connection);
+    const key = castProfileKey(connection);
     if (!force && attemptedCatalogKey === key) return;
     catalogRequest?.controller.abort();
     const controller = new AbortController(), request = { key, controller };
@@ -324,15 +342,16 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       if (catalogRequest === request) {
         catalogRequest = null;
         render();
-        if (canEdit() && key === profileKey(activeConnection() ?? {}) && !activeProfile() && connection.voice && settings.enabled) updateProfile(() => {});
+        if (canEdit() && key === castProfileKey(activeConnection() ?? {}) && !activeProfile() && settings.enabled) updateProfile(() => {});
       }
     }
   }
 
-  function voiceOptions(current, label) {
+  function voiceOptions(current, label, savedAssignment = false) {
     const options = [{ value: '', label }];
     const voices = usableVoices();
-    if (current && !voices.some(voice => voice.id === current)) options.push({ value: current, label: `${voiceName(current)} · unavailable` });
+    if (current && !voices.some(voice => voice.id === current))
+      options.push({ value: current, label: `${voiceName(current)} · ${savedAssignment ? 'hidden from library' : 'unavailable'}` });
     return [...options, ...voices.map(voice => ({ value: voice.id, label: voice.name || voice.id }))];
   }
 
@@ -506,22 +525,30 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       const isNpc = character.role === 'npc';
       const fallback = isNpc ? defaults.npc : defaults.main;
       const selected = profile && Object.hasOwn(profile.assignments, character.id) ? profile.assignments[character.id] : '';
-      select.replaceChildren(...voiceOptions(selected, isNpc ? 'Use default NPC voice' : 'Use default main character voice').map(entry => {
+      select.replaceChildren(...voiceOptions(selected, isNpc ? 'Use default NPC voice' : 'Use default main character voice', true).map(entry => {
         const option = element('option', '', entry.label); option.value = entry.value;
-        option.disabled = Boolean(entry.value && !usable.includes(entry.value)); return option;
+        return option;
       }));
       select.value = selected;
-      select.disabled = !canEdit() || !settings.enabled || !profile || !usable.length;
-      effect.textContent = !settings.enabled || !fallback ? 'Uses Lumiverse TTS' : selected && usable.includes(selected) ? ''
-        : `${selected ? 'Assigned voice unavailable · ' : 'Inherited · '}${voiceName(fallback)}`;
+      select.disabled = !canEdit() || !settings.enabled || !profile || !selected && !usable.length;
+      effect.textContent = !settings.enabled ? 'Uses Lumiverse TTS' : selected ? ''
+        : fallback ? `Inherited · ${voiceName(fallback)}` : 'Uses connection default';
     }
   }
 
   function render() {
     const editable = canEdit(), profile = activeProfile(), connection = activeConnection();
     master.set(settings.enabled); master.disable(!editable);
-    autoPlay.set(settings.autoPlay);
-    fields.disabled = !editable || !settings.enabled;
+    autoPlay.set(settings.autoPlay); autoPlay.disable(!settings.enabled);
+    showSummary.set(settings.showPlaybackSummaryInChat);
+    if (decisionSummary && Boolean(playbackNotice) !== settings.showPlaybackSummaryInChat)
+      showChatPlaybackNotice(settings.showPlaybackSummaryInChat ? decisionSummary.text : '', decisionSummary.message.id, true);
+    fields.disabled = !editable;
+    settingsScope.textContent = settingsSource === 'legacy' ? 'Using this chat’s previous TTS settings. Edit them or copy them to share with this character card.'
+      : settingsSource === 'card' ? 'TTS settings and the Voice Library are shared across chats for this card.'
+        : 'TTS settings and the Voice Library are saved for this chat.';
+    adoptButton.hidden = !canAdoptSettings;
+    adoptButton.disabled = !editable || pendingSaves.has(chatId);
     const options = [{ value: '', label: 'Choose a TTS connection' }, ...connections.map(entry => ({ value: entry.id, label: [entry.name || entry.provider, entry.model].filter(Boolean).join(' · ') }))];
     if (settings.connectionId && !connection) options.push({ value: settings.connectionId, label: 'Saved connection unavailable' });
     connectionControl.options(options); connectionControl.set(settings.connectionId);
@@ -557,9 +584,10 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     closeLibrary();
     playback?.stop();
     if (playbackNotice) ctx.dom.uninject?.(playbackNotice);
-    playbackNotice = decisionSummaryMessage = null;
+    playbackNotice = decisionSummary = null;
     catalogRequest?.controller.abort(); catalogRequest = null; attemptedCatalogKey = '';
     chatId = nextId; allowed = canUseDecision = false; characters = []; settings = authoritative = normalizeCastVoices(null);
+    settingsSource = 'chat'; canAdoptSettings = false;
     ttsDetails.open = false;
     search.value = ''; filter.checked = false; voiceLimit = 60; catalogError = ''; notice.textContent = ''; render();
   }
@@ -576,6 +604,8 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       decisionReason = status.retrievalInfo?.reason;
       if (!allowed) playback?.stop();
       characters = status.snapshot?.characters ?? [];
+      settingsSource = status.castVoiceSettingsSource ?? 'chat';
+      canAdoptSettings = status.canAdoptCastVoiceSettings === true;
       authoritative = normalizeCastVoices(status.castVoices);
       settings = pendingSaves.get(chatId)?.settings ?? authoritative;
       if (!settings.enabled || settings.connectionId !== priorConnection) { closeLibrary(); playback?.stop(); }
@@ -592,7 +622,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       select.addEventListener('change', () => updateProfile(profile => {
         if (select.value) profile.assignments = { ...profile.assignments, [character.id]: select.value };
         else delete profile.assignments[character.id];
-      }));
+      }, 'chat'));
       profileRows.push({ character, select, effect });
     },
     clearProfiles() { profileRows.length = 0; },
@@ -609,7 +639,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     },
     messageChanged(type, payload) {
       if (payload?.chatId !== chatId) return;
-      const previous = decisionSummaryMessage, current = payload.message;
+      const previous = decisionSummary?.message, current = payload.message;
       if (previous && previous.id === (payload.messageId ?? current?.id)
         && (['MESSAGE_DELETED', 'MESSAGE_SWIPED', 'SWIPE_EDITED'].includes(type)
           || type === 'MESSAGE_EDITED' && current && (typeof current.content === 'string' && current.content !== previous.content
@@ -618,12 +648,26 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     },
     receive(payload) {
       if (payload.type === 'story_cast_voices_saved') {
-        if (pendingSaves.get(payload.chatId)?.requestId !== payload.requestId) return;
+        const pending = pendingSaves.get(payload.chatId);
+        if (pending?.requestId !== payload.requestId) return;
         pendingSaves.delete(payload.chatId);
-        if (payload.chatId !== chatId) return;
+        if (payload.chatId !== chatId) {
+          if (!payload.error && pending.scope !== 'chat' && payload.castVoiceSettingsSource === 'card' && chatId) requestStatus();
+          return;
+        }
         if (payload.error) {
           settings = authoritative; render(); notice.textContent = payload.error; requestStatus();
-        } else { authoritative = normalizeCastVoices(payload.settings); settings = authoritative; render(); }
+        } else {
+          const previous = settings;
+          authoritative = normalizeCastVoices(payload.settings); settings = authoritative;
+          settingsSource = payload.castVoiceSettingsSource ?? settingsSource;
+          canAdoptSettings = payload.canAdoptCastVoiceSettings ?? canAdoptSettings;
+          if (settings.connectionId !== previous.connectionId) {
+            closeLibrary(); playback?.stop(); attemptedCatalogKey = ''; catalogError = '';
+            void loadCatalog();
+          }
+          render();
+        }
       } else if (payload.type === 'story_cast_voice_message_result') {
         const pending = messageRequests.get(payload.requestId);
         if (pending?.chatId === payload.chatId) pending.finish(payload.error ? null : payload.message);

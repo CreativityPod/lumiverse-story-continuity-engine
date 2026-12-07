@@ -82,7 +82,7 @@ function castSpeaker(h, messageId, iconClass = 'lucide-volume2') {
 }
 
 test('Cast Voices uses the existing speaker click, and saves ordered clips to the verified swipe', async t => {
-  let started = 0, nativeClicks = 0, nativeAutoPlay = false;
+  let started = 0, nativeClicks = 0, nativeAutoPlay = false, rejectBella = false;
   mockCastAudio(t, source => { started++; queueMicrotask(() => source.onended()); });
   const text = 'The door clicked. “I’ll watch,” Mara said. “Keep going,” Ellis said.';
   const message = { id: 'reply', content: text, is_user: false, swipe_id: 2 };
@@ -91,7 +91,10 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     calls.push({ url, body: options?.body });
     if (url.endsWith('/voices')) return Response.json({ voices });
     if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true, ttsAutoPlay: nativeAutoPlay, ttsVolume: 0.8 } });
-    if (url.endsWith('/synthesize')) return new Response(new Blob(['fake audio'], { type: 'audio/mpeg' }));
+    if (url.endsWith('/synthesize')) {
+      if (rejectBella && JSON.parse(options.body).voice === 'bella') return Response.json({ error: 'Voice bella not found' }, { status: 400 });
+      return new Response(new Blob(['fake audio'], { type: 'audio/mpeg' }));
+    }
     if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 2 });
     throw new Error(`Unexpected request ${url}`);
   });
@@ -106,7 +109,15 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
     const castVoices = { enabled: true, connectionId: 'local', profiles: [{ connectionId: 'local', model: 'kokoro', enabled: voices.map(voice => voice.id),
       main: 'michael', narrator: 'heart', assignments: { 'npc:mara': 'bella' } }] };
-    h.status({ snapshot, castVoices, canUseCastVoices: true });
+    h.status({ snapshot, castVoices, canUseCastVoices: true, castVoiceSettingsSource: 'legacy', canAdoptCastVoiceSettings: true });
+    const adopt = h.button('Use previous chat settings for this card');
+    assert.equal(adopt.hidden, false);
+    adopt.click();
+    const copyRequest = h.sent.at(-1);
+    assert.equal(copyRequest.scope, 'adopt');
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: copyRequest.requestId,
+      settings: castVoices, castVoiceSettingsSource: 'card', canAdoptCastVoiceSettings: false });
+    assert.equal(adopt.hidden, true);
     await waitFor(() => !document.querySelector('button[aria-label="Voice library"]').disabled);
     document.querySelector('button[aria-label="Voice library"]').click();
     await waitFor(() => document.querySelector('[aria-label="Enable Bella"]'));
@@ -155,8 +166,29 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     assert.equal(synthesisCount(), 10, 'Lumiverse autoplay takes priority');
 
     document.querySelector('[aria-label="Enable Bella"]').click();
-    assert.match(document.querySelector('[aria-label="Voice for Mara"]').closest('.sce-record').textContent, /Assigned voice unavailable · Michael/);
+    const currentProfile = document.querySelector('[aria-label="Voice for Mara"]');
+    assert.equal(currentProfile.value, 'bella');
+    assert.equal(currentProfile.selectedOptions[0].textContent, 'Bella · hidden from library');
+    assert.equal(h.sent.at(-1).scope, 'card');
     assert.equal(h.sent.at(-1).settings.profiles[0].assignments['npc:mara'], 'bella');
+    voices.splice(voices.findIndex(voice => voice.id === 'bella'), 1);
+    h.button('Refresh voices').click();
+    await waitFor(() => currentProfile.selectedOptions[0].textContent === 'bella · hidden from library');
+    window.confirm = () => true;
+    const synthesizeVoices = () => calls.filter(call => call.url.endsWith('/synthesize')).map(call => JSON.parse(call.body).voice);
+    for (const rejected of [false, true]) {
+      rejectBella = rejected;
+      const from = synthesisCount(), previousReads = h.sent.filter(entry => entry.type === 'story_cast_voice_message').length;
+      speaker.click();
+      await waitFor(() => h.sent.filter(entry => entry.type === 'story_cast_voice_message').length === previousReads + 1);
+      const request = h.sent.filter(entry => entry.type === 'story_cast_voice_message').at(-1);
+      h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: request.requestId,
+        message: { ...message, hasAudio: true, audioId: 'original' } });
+      await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+      assert.deepEqual(synthesizeVoices().slice(from), rejected ? ['heart', 'bella', 'michael', 'heart', 'michael', 'heart']
+        : ['heart', 'bella', 'heart', 'michael', 'heart']);
+      assert.equal(currentProfile.value, 'bella');
+    }
     document.querySelector('[aria-label="Use Cast Voices in this chat"]').click();
     speaker.click();
     assert.equal(nativeClicks, 1);
@@ -233,6 +265,20 @@ test('Decision can correct local speakers and playback reports partial matches a
     assert.deepEqual(synthesis.map(entry => entry.voice), ['narrator', 'main', 'narrator', 'npc']);
     const summary = () => speaker.parentElement.querySelector('[data-sce-decision-summary]')?.textContent;
     assert.match(summary(), /Decision matches 1\/2 quotes · Local fallback 1 · [\d.]+ s/);
+    const showSummary = document.querySelector('[aria-label="Show playback summary in chat"]');
+    assert.equal(showSummary.closest('details').querySelector('summary').textContent, 'TTS settings');
+    assert.equal(showSummary.checked, true);
+    const drawerSummary = () => showSummary.closest('section').querySelector('[role="status"]').textContent;
+    const firstSummary = summary();
+    assert.equal(drawerSummary(), firstSummary);
+    showSummary.click();
+    assert.equal(summary(), undefined);
+    assert.equal(drawerSummary(), firstSummary);
+    const hidden = requests('story_save_cast_voices').at(-1);
+    assert.equal(hidden.settings.showPlaybackSummaryInChat, false);
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: hidden.requestId, settings: hidden.settings });
+    h.status({ canUseCastVoices: true, snapshot, castVoices: hidden.settings, retrievalInfo: { available: true } });
+    assert.equal(showSummary.checked, false);
 
     speaker.click();
     await waitForCast(() => requests('story_cast_voice_decide').length === 2);
@@ -245,7 +291,11 @@ test('Decision can correct local speakers and playback reports partial matches a
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: requests('story_cast_voice_message')[1].requestId, message });
     await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
     assert.deepEqual(synthesis.slice(4).map(entry => entry.voice), ['narrator', 'npc', 'narrator', 'npc']);
-    assert.match(summary(), /Decision matches 0\/2 quotes · Local fallback 2 · Decision timed out/);
+    assert.equal(summary(), undefined);
+    assert.match(drawerSummary(), /Decision matches 0\/2 quotes · Local fallback 2 · Decision timed out/);
+    showSummary.click();
+    assert.equal(summary(), drawerSummary());
+    assert.equal(requests('story_save_cast_voices').at(-1).settings.showPlaybackSummaryInChat, true);
 
     speaker.click();
     await waitForCast(() => requests('story_cast_voice_decide').length === 3);

@@ -10,12 +10,14 @@ export function normalizeCastPreviewText(value) {
 
 const voiceId = value => typeof value === 'string' && value.length <= 512 ? value.trim() : '';
 const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, 512).map(voiceId).filter(Boolean))] : [];
+export const castProfileKey = profile => JSON.stringify([profile.id ?? profile.connectionId, profile.model ?? '']);
 
 export function normalizeCastVoices(value) {
   const profiles = Array.isArray(value?.profiles) ? value.profiles.slice(0, 16) : [];
   return {
     enabled: value?.enabled === true,
     autoPlay: value?.autoPlay === true,
+    showPlaybackSummaryInChat: value?.showPlaybackSummaryInChat !== false,
     connectionId: voiceId(value?.connectionId),
     speakerMode: value?.speakerMode === 'decision' ? 'decision' : 'local',
     speakerConnectionId: voiceId(value?.speakerConnectionId),
@@ -30,9 +32,56 @@ export function normalizeCastVoices(value) {
   };
 }
 
+export function castCardPreferences(settings) {
+  const { enabled, autoPlay, profiles, ...shared } = settings;
+  return { ...shared, profiles: profiles.map(({ assignments, ...profile }) => profile) };
+}
+
+export function effectiveCastPreferences(chat, card) {
+  if (!card) return chat;
+  const chatProfiles = new Map(chat.profiles.map(profile => [castProfileKey(profile), profile]));
+  return { ...card, enabled: chat.enabled, autoPlay: chat.autoPlay,
+    profiles: card.profiles.map(profile => ({ ...profile, assignments: chatProfiles.get(castProfileKey(profile))?.assignments ?? {} })) };
+}
+
+export function updateChatCastPreferences(chat, draft) {
+  const profiles = new Map(chat.profiles.map(profile => [castProfileKey(profile), profile]));
+  const added = [];
+  for (const profile of draft.profiles) {
+    const key = castProfileKey(profile), existing = profiles.get(key);
+    if (JSON.stringify(existing?.assignments ?? {}) === JSON.stringify(profile.assignments)) continue;
+    if (existing) profiles.set(key, { ...existing, assignments: profile.assignments });
+    else added.push({ connectionId: profile.connectionId, model: profile.model, assignments: profile.assignments });
+  }
+  return normalizeCastVoices({ ...chat, enabled: draft.enabled, autoPlay: draft.autoPlay, profiles: [...added, ...profiles.values()] });
+}
+
+export function updateCardCastPreferences(current, previous, draft) {
+  const { profiles, ...settings } = castCardPreferences(draft);
+  const result = { ...current };
+  for (const [field, value] of Object.entries(settings)) if (value !== previous[field]) result[field] = value;
+  const byKey = entries => new Map(entries.map(profile => [castProfileKey(profile), profile]));
+  const before = byKey(castCardPreferences(previous).profiles), updated = byKey(current.profiles), addedProfiles = [];
+  for (const profile of profiles) {
+    const key = castProfileKey(profile), prior = before.get(key), latest = updated.get(key);
+    if (JSON.stringify(prior) === JSON.stringify(profile)) continue;
+    if (!latest) { addedProfiles.push(profile); continue; }
+    const changed = { ...latest };
+    for (const field of ['main', 'npc', 'narrator']) if (profile[field] !== prior?.[field]) changed[field] = profile[field];
+    for (const field of ['enabled', 'custom']) {
+      const oldIds = prior?.[field] ?? [], newIds = profile[field];
+      const removed = oldIds.filter(id => !newIds.includes(id));
+      const added = newIds.filter(id => !oldIds.includes(id));
+      changed[field] = [...new Set([...changed[field].filter(id => !removed.includes(id)), ...added])];
+    }
+    updated.set(key, changed);
+  }
+  return castCardPreferences(normalizeCastVoices({ ...result, profiles: [...addedProfiles, ...updated.values()] }));
+}
+
 export function castVoiceDefaults(profile, usable, connectionVoice) {
   const connectionDefault = usable.includes(connectionVoice) ? connectionVoice : undefined;
-  const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0];
+  const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0] ?? (connectionVoice || undefined);
   return { main, npc: usable.includes(profile.npc) ? profile.npc : main,
     narrator: usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main };
 }
@@ -149,17 +198,21 @@ export function castSpeechQuotes(segments) {
 
 export function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator, segments }) {
   const defaults = castVoiceDefaults(profile, usable, connectionVoice);
-  if (!defaults.main) return [];
+  if (!defaults.main && !Object.keys(profile.assignments).length) return [];
   const output = [];
   for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
     const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
     const inherited = action === 'narration' ? narrator : null;
-    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : usable.includes(assigned) ? assigned : defaults[speaker?.role === 'npc' ? 'npc' : 'main']);
+    const fallback = defaults[speaker?.role === 'npc' ? 'npc' : 'main'];
+    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : assigned || fallback) ?? '';
+    const fallbackVoice = action !== 'narration' && assigned && assigned !== fallback ? fallback ?? '' : undefined;
     const connectionId = inherited?.connectionId ?? connection?.id;
     const parameters = inherited?.parameters;
     const last = output.at(-1);
-    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters && last.text.length + text.length < 3500) last.text += ` ${text}`;
-    else output.push({ voice, text, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}) });
+    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters
+      && last.fallbackVoice === fallbackVoice && last.text.length + text.length < 3500) last.text += ` ${text}`;
+    else output.push({ voice, text, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}),
+      ...(fallbackVoice !== undefined ? { fallbackVoice } : {}) });
   }
   return output;
 }

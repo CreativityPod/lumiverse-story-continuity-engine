@@ -20,13 +20,16 @@ test('a single reply routes narration, card characters, tracked NPCs and unknown
   assert(!plan.some(item => item.text.includes('Mara Venn:')));
 });
 
-test('disabled voices, ambiguous names and host speech detection use predictable fallbacks', () => {
+test('hidden assignments are used while ambiguous names and host speech detection use defaults', () => {
   const content = '<p>The door opened. <internal><internal>Private tracker</internal>More private text</internal></p> *She hesitates.* “Now,” Mara said.';
   const plan = planCastSpeech(content, { ...routing, usable: ['Heart', 'Michael'], speechRules: { asterisked: 'thought' } });
-  assert.deepEqual(plan, [{ voice: 'Heart', text: 'The door opened.' }, { voice: 'Michael', text: 'She hesitates. Now,' }, { voice: 'Heart', text: 'Mara said.' }]);
+  assert.deepEqual(plan, [{ voice: 'Heart', text: 'The door opened.' }, { voice: 'Michael', text: 'She hesitates.' },
+    { voice: 'Bella', fallbackVoice: 'Michael', text: 'Now,' }, { voice: 'Heart', text: 'Mara said.' }]);
   const ambiguous = planCastSpeech('“Now,” Mara said.', { ...routing, characters: [...characters, { id: 'npc:other', role: 'npc', name: 'Mara Smith' }] });
   assert.equal(ambiguous[0].voice, 'Michael');
-  assert.deepEqual(planCastSpeech(content, { ...routing, usable: [] }), []);
+  assert.deepEqual(planCastSpeech('“Now,” Mara said.', { ...routing, usable: [] }), [
+    { voice: 'Bella', fallbackVoice: '', text: 'Now,' }, { voice: '', text: 'Mara said.' },
+  ]);
 });
 
 test('normalizing settings retains disabled assignments and rejects malformed provider entries', () => {

@@ -59,16 +59,19 @@ function addLegacyNotice(h, phase = "ready", id = "legacy-notice") {
 test('Cast Voices settings are chat-owned preferences and survive rebuilding the story profile', async () => {
   const h = harness(); await h.select();
   const save = { type: 'story_save_cast_voices', chatId: 'chat', requestId: 'cast', settings: {
-    enabled: true, connectionId: 'local', profiles: [{ connectionId: 'local', model: 'kokoro', main: 'm', enabled: ['m'], assignments: { 'char:ada': 'm' } }],
+    enabled: true, connectionId: 'local', showPlaybackSummaryInChat: false,
+    profiles: [{ connectionId: 'local', model: 'kokoro', main: 'm', enabled: ['m'], assignments: { 'char:ada': 'm' } }],
   } };
   await h.engine.handleFrontend(save, 'owner');
   assert.match(h.sent.at(-1).payload.error, /Media permission/);
   assert.equal((await h.engine.loadStore('chat')).castVoices.enabled, false);
+  assert.equal((await h.engine.loadStore('chat')).castVoices.showPlaybackSummaryInChat, true);
   h.permissions.add('media');
   await h.engine.handleFrontend(save, 'owner');
   const saved = h.sent.at(-1).payload.settings;
   assert.equal(saved.connectionId, 'local');
   assert.equal(saved.speakerMode, 'local');
+  assert.equal(saved.showPlaybackSummaryInChat, false);
   h.messages.get('chat')[0].content = 'The station is dark.';
   await h.engine.schedule('chat', {}, 'owner');
   assert.deepEqual((await h.engine.loadStore('chat')).castVoices, saved);
@@ -81,6 +84,86 @@ test('Cast Voices settings are chat-owned preferences and survive rebuilding the
   await h.engine.handleFrontend({ type: 'story_cast_voice_message', chatId: 'chat', messageId: 'a0', requestId: 'read' }, 'owner');
   assert.deepEqual(h.sent.at(-1).payload.message, { id: 'a0', content: 'The station is dark.', swipe_id: 0, hasAudio: false, audioId: null,
     chatNarrator: { connectionId: 'alternate', voice: '', parameters: { speed: 0.9 } } });
+});
+
+test('card TTS settings can be copied from a chosen chat while assignments and switches remain chat-owned', async () => {
+  const h = harness();
+  h.permissions.add('media');
+  await h.select();
+  const open = async chatId => h.events.get('CHAT_SWITCHED')({ chatId }, 'owner');
+  const save = async (chatId, settings, scope, previousSettings) => {
+    await h.engine.handleFrontend({ type: 'story_save_cast_voices', chatId, settings, scope, previousSettings }, 'owner');
+    const reply = h.sent.at(-1).payload;
+    assert.equal(reply.error, undefined);
+    return reply;
+  };
+  const localProfile = { connectionId: 'cast', model: 'kokoro', enabled: ['narrator', 'main', 'bella'], narrator: 'narrator', main: 'main',
+    assignments: { 'char:ada': 'bella' } };
+  const first = { enabled: true, autoPlay: true, connectionId: 'cast', speakerMode: 'decision', speakerConnectionId: 'jev',
+    profiles: [localProfile] };
+  await save('chat', first);
+  assert.equal((await h.engine.status('chat', 'owner')).castVoiceSettingsSource, 'legacy');
+  h.chats.set('second', { id: 'second', character_id: 'ada', metadata: {} });
+  h.messages.set('second', [{ id: 'b0', role: 'assistant', content: CARD.first_mes }]);
+  await open('second');
+  await h.create('second');
+  const second = { enabled: false, connectionId: 'other', profiles: [{ ...localProfile, main: 'bella', assignments: { 'char:ada': 'narrator' } }] };
+  await save('second', second);
+  assert.equal((await h.engine.status('second', 'owner')).castVoices.connectionId, 'other');
+
+  await open('chat');
+  const adopted = await save('chat', {}, 'adopt');
+  assert.equal(adopted.castVoiceSettingsSource, 'card');
+  assert.equal(adopted.canAdoptCastVoiceSettings, false);
+  assert.equal(adopted.settings.profiles[0].assignments['char:ada'], 'bella');
+  const sharedFile = [...h.files].find(([path]) => path.startsWith('cast-voices/'))?.[1];
+  assert.equal(sharedFile.cardId, 'ada');
+  assert.equal(Object.hasOwn(sharedFile.preferences, 'enabled'), false);
+  assert.equal(Object.hasOwn(sharedFile.preferences.profiles[0], 'assignments'), false);
+
+  await open('second');
+  const inherited = (await h.engine.status('second', 'owner')).castVoices;
+  assert.equal(inherited.connectionId, 'cast');
+  assert.equal(inherited.speakerConnectionId, 'jev');
+  assert.equal(inherited.enabled, false);
+  assert.equal(inherited.autoPlay, false);
+  assert.equal(inherited.profiles[0].assignments['char:ada'], 'narrator');
+  const updated = structuredClone(inherited);
+  updated.enabled = true;
+  updated.profiles[0].assignments['char:ada'] = 'main';
+  await save('second', updated, 'chat', inherited);
+  assert.equal((await h.engine.loadStore('second')).castVoices.connectionId, 'other');
+
+  const cardEdit = structuredClone(updated);
+  cardEdit.profiles[0].enabled = ['narrator', 'main'];
+  cardEdit.showPlaybackSummaryInChat = false;
+  await save('second', cardEdit, 'card', updated);
+  const restarted = createStoryEngine(h.api);
+  const firstAfter = (await restarted.status('chat', 'owner')).castVoices;
+  const secondAfter = (await restarted.status('second', 'owner')).castVoices;
+  assert.deepEqual(firstAfter.profiles[0].enabled, ['narrator', 'main']);
+  assert.equal(firstAfter.showPlaybackSummaryInChat, false);
+  assert.equal(firstAfter.profiles[0].assignments['char:ada'], 'bella');
+  assert.equal(secondAfter.profiles[0].assignments['char:ada'], 'main');
+  assert.equal((await restarted.status('second', 'other-user')).castVoices.connectionId, 'other');
+  h.chats.set('group', { id: 'group', character_id: 'ada', metadata: { group: true, character_ids: ['ada', 'another'] } });
+  const group = await restarted.status('group', 'owner');
+  assert.equal(group.castVoiceSettingsSource, 'chat');
+  assert.equal(group.castVoices.connectionId, '');
+
+  const content = 'Ada opens the door. “Ready?”';
+  h.messages.get('second').push({ id: 'b1', role: 'assistant', swipe_id: 0, content });
+  h.permissions.add('decisions');
+  h.api.host = { capabilities: { 'decisions-v1': 1 } };
+  const decisions = [];
+  h.api.decisions = { evaluate: async request => {
+    decisions.push(request);
+    return { answers: { quote_1: { type: 'choice', choice: 'cast_1', confidence: .95, probabilities: { cast_1: .99, unknown: .01 } } } };
+  } };
+  await h.engine.handleFrontend({ type: 'story_cast_voice_decide', chatId: 'second', messageId: 'b1', requestId: 'shared-decision',
+    content, swipeId: 0, connectionId: 'jev' }, 'owner');
+  assert.equal(decisions[0]?.connection_id, 'jev');
+  assert.equal(h.sent.at(-1).payload.attributions[content.indexOf('“')], 'char:ada');
 });
 
 async function castDecisionChat() {
