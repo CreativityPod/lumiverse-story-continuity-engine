@@ -1725,6 +1725,12 @@ function normalizeTrackerDiagnostics(value) {
 
 
 const CAST_VOICE_ATTRIBUTION = 'For audio playback, identify who speaks each stretch of dialogue. Use the speaker’s name or established title near the quotation, for example “Stay here,” Mara said, or Mara: “Stay here.” Identify new speakers too. Keep the story in its usual writing style.';
+const DEFAULT_CAST_PREVIEW_TEXT = 'The lantern is lit. We can find our way from here.';
+const MAX_CAST_PREVIEW_LENGTH = 500;
+
+function normalizeCastPreviewText(value) {
+  return typeof value === 'string' ? value.trim().slice(0, MAX_CAST_PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, '') : '';
+}
 
 const voiceId = value => typeof value === 'string' && value.length <= 512 ? value.trim() : '';
 const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, 512).map(voiceId).filter(Boolean))] : [];
@@ -2510,6 +2516,7 @@ function createStoryEngine(api) {
   const queues = new Map(), selected = new Map(), users = new Map(), processing = new Set(), deleted = new Set(), generating = new Set(), beginning = new Set(), cleanupTokens = new Map(), noticeIds = new Map(), roleplayRetrieval = new Map();
   const cleanedMirrors = new Set();
   const generationTargets = new Map();
+  const previewSettingsQueue = new Map();
   let registered = false;
   const userKey = userId => userId || "default";
   const safeToken = chatId => `${String(chatId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 150)}-${fingerprint(String(chatId))}`;
@@ -2968,10 +2975,10 @@ function createStoryEngine(api) {
       processing.delete(chatId); await publish(chatId, userId, options.includePrivate);
     }
   }
-  function enqueue(chatId, operation) {
-    const next = (queues.get(chatId) ?? Promise.resolve()).catch(() => undefined).then(operation);
-    queues.set(chatId, next);
-    next.finally(() => { if (queues.get(chatId) === next) queues.delete(chatId); }).catch(error => api.log.warn(String(error?.message ?? error)));
+  function enqueue(key, operation, queue = queues) {
+    const next = (queue.get(key) ?? Promise.resolve()).catch(() => undefined).then(operation);
+    queue.set(key, next);
+    next.finally(() => { if (queue.get(key) === next) queue.delete(key); }).catch(error => api.log.warn(String(error?.message ?? error)));
     return next;
   }
   const schedule = (chatId, options = {}, userId) => { if (!chatId || deleted.has(chatId)) return Promise.resolve(); if (userId) users.set(chatId, userId); return enqueue(chatId, () => reconcile(chatId, options, userId ?? users.get(chatId))); };
@@ -3189,6 +3196,25 @@ function createStoryEngine(api) {
   async function handleFrontend(payload, userId) {
     const type = payload?.type;
     if (!type?.startsWith("story_")) return;
+    if (type === "story_cast_voice_preview_get" || type === "story_cast_voice_preview_save") {
+      const reply = { type: "story_cast_voice_preview_text", requestId: payload.requestId };
+      const userStorage = api.userStorage;
+      const storage = userStorage ?? api.storage;
+      const path = userStorage ? "cast-voice-preview.json" : `settings/cast-voice-preview-${safeToken(userKey(userId))}.json`;
+      try {
+        const text = await enqueue(userKey(userId), async () => {
+          if (type === "story_cast_voice_preview_get") {
+            const saved = await storage.getJson(path, { userId, fallback: null });
+            return normalizeCastPreviewText(saved?.text);
+          }
+          const text = normalizeCastPreviewText(payload.text);
+          await storage.setJson(path, { text }, { userId });
+          return text;
+        }, previewSettingsQueue);
+        send({ ...reply, text }, userId);
+      } catch (error) { send({ ...reply, error: String(error?.message ?? error) }, userId); }
+      return;
+    }
     if (type === "story_get_connections") {
       try { send({ type: "story_connections", requestId: payload.requestId, connections: has("generation") ? await api.connections.list(userId) : [], error: has("generation") ? "" : "Generation permission is required." }, userId); }
       catch (error) { send({ type: "story_connections", requestId: payload.requestId, connections: [], error: error.message }, userId); }

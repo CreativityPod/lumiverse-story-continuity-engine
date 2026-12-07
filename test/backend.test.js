@@ -81,6 +81,23 @@ test('Cast Voices settings are chat-owned preferences and survive rebuilding the
     chatNarrator: { connectionId: 'alternate', voice: '', parameters: { speed: 0.9 } } });
 });
 
+test('preview text is saved once per user across chats and restored after a restart', async () => {
+  const h = harness(), files = new Map();
+  h.api.userStorage = {
+    getJson: async (path, { fallback, userId }) => files.get(`${userId}/${path}`) ?? fallback,
+    setJson: async (path, data, { userId }) => { files.set(`${userId}/${path}`, structuredClone(data)); },
+  };
+  await h.engine.handleFrontend({ type: 'story_cast_voice_preview_save', chatId: 'first', requestId: 'save', text: '  A custom line.  ' }, 'owner');
+  const restarted = createStoryEngine(h.api);
+  await restarted.handleFrontend({ type: 'story_cast_voice_preview_get', chatId: 'second', requestId: 'load' }, 'owner');
+  assert.deepEqual(h.sent.at(-1), { userId: 'owner', payload: { type: 'story_cast_voice_preview_text', requestId: 'load', text: 'A custom line.' } });
+  await restarted.handleFrontend({ type: 'story_cast_voice_preview_get', requestId: 'other' }, 'other-user');
+  assert.equal(h.sent.at(-1).payload.text, '');
+  await restarted.handleFrontend({ type: 'story_cast_voice_preview_save', requestId: 'clear', text: '   ' }, 'owner');
+  assert.equal(files.get('owner/cast-voice-preview.json').text, '');
+  assert.equal(files.size, 1);
+});
+
 test("tracker defaults reach generation and catch-up shares the 300-second reconciliation budget", async t => {
   let now = Date.now();
   const budgets = [];

@@ -1,4 +1,4 @@
-import { castVoiceDefaults, castVoiceGroup, normalizeCastVoices } from './cast-voices.js';
+import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_PREVIEW_LENGTH, castVoiceDefaults, castVoiceGroup, normalizeCastPreviewText, normalizeCastVoices } from './cast-voices.js';
 import { castVoiceRequest, createCastVoicePlayback } from './cast-voice-playback.js';
 
 export function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId }) {
@@ -6,6 +6,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
   let catalogRequest, connectionsRequest, playbackNotice, disposed = false, voiceLimit = 60;
   let libraryModal, previewTask;
+  let previewTextDirty = false, previewReadRequest, previewSaveRequest, previewSaveTimer;
   const pendingSaves = new Map(), messageRequests = new Map(), profileRows = [];
   const supported = typeof ctx.tts?.stop === 'function' && typeof ctx.connections?.list === 'function'
     && typeof ctx.messages?.getContent === 'function' && typeof ctx.messages?.getRecent === 'function' && typeof ctx.dom.getMessageId === 'function';
@@ -100,6 +101,20 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   const only = element('label', 'sce-check'), filter = element('input');
   filter.type = 'checkbox'; only.append(filter, 'Enabled only'); tools.append(only);
   const refresh = button(tools, 'Refresh voices', () => void loadConnections(true));
+  const sample = element('div', 'sce-cast-tools sce-cast-sample');
+  const sampleLabel = element('label', 'sce-field', 'Preview text');
+  const previewText = element('textarea', 'sce-control');
+  previewText.setAttribute('aria-label', 'Preview text');
+  previewText.rows = 2;
+  previewText.maxLength = MAX_CAST_PREVIEW_LENGTH;
+  previewText.placeholder = 'Uses the default sentence when blank';
+  previewText.value = DEFAULT_CAST_PREVIEW_TEXT;
+  sampleLabel.append(previewText); sample.append(sampleLabel);
+  button(sample, 'Reset to default', () => {
+    previewText.value = DEFAULT_CAST_PREVIEW_TEXT;
+    previewTextDirty = true;
+    savePreviewText();
+  });
   const groups = element('div', 'sce-cast-groups');
   const voiceGroups = [['female', 'Female'], ['male', 'Male'], ['other', 'Other / Unspecified']].map(([key, title]) => {
     const group = element('section', 'sce-cast-group');
@@ -111,10 +126,15 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     group.append(header, list); groups.append(group);
     return { key, count, list };
   });
-  const libraryFeedback = element('div', 'sce-cast-tools');
+  const libraryFeedback = element('div', 'sce-cast-preview-feedback');
   const libraryNotice = element('div', 'sce-hint'); libraryNotice.setAttribute('role', 'status');
-  const hiddenPreviewStop = button(libraryFeedback, 'Stop preview', stopLibraryPreview); hiddenPreviewStop.hidden = true;
-  libraryFeedback.prepend(libraryNotice);
+  libraryFeedback.append(libraryNotice);
+  const hiddenPreviewStop = previewButton(libraryFeedback, stopLibraryPreview);
+  hiddenPreviewStop.setAttribute('aria-label', 'Stop preview');
+  hiddenPreviewStop.title = 'Stop preview';
+  hiddenPreviewStop.setAttribute('data-sce-preview-playing', '');
+  hiddenPreviewStop.setAttribute('data-sce-preview-inactive', '');
+  hiddenPreviewStop.disabled = true;
   const custom = element('details', 'sce-details'), customInput = element('input', 'sce-control');
   custom.append(element('summary', '', 'Add by voice ID'));
   const form = element('form', 'sce-cast-tools');
@@ -122,7 +142,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   customInput.placeholder = 'Voice ID'; customInput.setAttribute('aria-label', 'Custom voice ID');
   form.append(customInput);
   const add = element('button', 'sce-button', 'Add voice'); add.type = 'submit'; form.append(add); custom.append(form);
-  library.append(tools, groups, libraryFeedback, custom);
+  library.append(tools, sample, groups, libraryFeedback, custom);
   const autoPlay = control('switch', fields, 'Auto-play Cast Voices', false, {
     hint: 'Turn off Lumiverse’s Auto-play responses before using cast autoplay.',
   }, value => update(draft => { draft.autoPlay = value; }));
@@ -134,6 +154,13 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   }
   search.addEventListener('input', resetVoiceView);
   filter.addEventListener('change', resetVoiceView);
+  previewText.addEventListener('input', () => {
+    previewTextDirty = true;
+    previewReadRequest = null;
+    clearTimeout(previewSaveTimer);
+    previewSaveTimer = setTimeout(savePreviewText, 400);
+  });
+  previewText.addEventListener('change', savePreviewText);
   form.addEventListener('submit', event => {
     event.preventDefault();
     const id = customInput.value.trim();
@@ -250,6 +277,38 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
 
   function voiceName(id) { return voiceEntries().find(voice => voice.id === id)?.name || id; }
 
+  function loadPreviewText() {
+    if (previewTextDirty) { savePreviewText(); return; }
+    if (previewSaveRequest) return;
+    const requestId = newRequestId();
+    previewReadRequest = requestId;
+    try { ctx.sendToBackend({ type: 'story_cast_voice_preview_get', requestId }); }
+    catch (error) { previewReadRequest = null; libraryNotice.textContent = `Could not load preview text. ${error.message}`; }
+  }
+
+  function savePreviewText() {
+    clearTimeout(previewSaveTimer);
+    if (!previewTextDirty) return;
+    previewTextDirty = false;
+    previewReadRequest = null;
+    const requestId = newRequestId();
+    previewSaveRequest = requestId;
+    try { ctx.sendToBackend({ type: 'story_cast_voice_preview_save', requestId, text: normalizeCastPreviewText(previewText.value) }); }
+    catch (error) {
+      previewSaveRequest = null;
+      previewTextDirty = true;
+      libraryNotice.textContent = `Could not save preview text. ${error.message}`;
+    }
+  }
+
+  function previewButton(root, action) {
+    const icon = button(root, '', action);
+    icon.classList.add('sce-cast-preview-button');
+    icon.innerHTML = '<svg class="sce-cast-speaker-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>'
+      + '<svg class="sce-cast-stop-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>';
+    return icon;
+  }
+
   function openLibrary() {
     if (libraryModal || !canEdit() || !settings.enabled || !activeConnection()) return;
     libraryNotice.textContent = '';
@@ -268,6 +327,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       libraryButton.after(inline);
       libraryModal = { dismiss: () => inline.remove() };
     }
+    loadPreviewText();
     renderVoices();
     search.focus();
   }
@@ -275,6 +335,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   function closeLibrary(dismiss = true) {
     const modal = libraryModal;
     if (!modal) return;
+    savePreviewText();
     libraryModal = null;
     stopLibraryPreview();
     library.remove();
@@ -288,10 +349,13 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       const active = preview.dataset.scePreviewId === previewTask?.id;
       activeVisible ||= active;
       preview.disabled = Boolean(previewTask && !active);
-      preview.textContent = active ? 'Stop' : 'Preview';
-      preview.setAttribute('aria-label', `${active ? 'Stop preview for' : 'Preview'} ${preview.dataset.scePreviewName}`);
+      const label = `${active ? 'Stop preview for' : 'Preview'} ${preview.dataset.scePreviewName}`;
+      preview.toggleAttribute('data-sce-preview-playing', active);
+      preview.setAttribute('aria-label', label);
+      preview.title = label;
     }
-    hiddenPreviewStop.hidden = !previewTask || activeVisible;
+    hiddenPreviewStop.disabled = !previewTask || activeVisible;
+    hiddenPreviewStop.toggleAttribute('data-sce-preview-inactive', hiddenPreviewStop.disabled);
   }
 
   function stopLibraryPreview() {
@@ -314,7 +378,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     libraryNotice.textContent = task.label;
     renderPreviewButtons();
     try {
-      await playback.preview({ chatId, connection }, voice.id);
+      await playback.preview({ chatId, connection }, voice.id, previewText.value);
     } catch (error) {
       if (previewTask === task) libraryNotice.textContent = error.message;
     } finally {
@@ -352,15 +416,17 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
         const tile = element('div', 'sce-cast-voice'), body = element('div');
         body.append(element('span', '', voice.name || voice.id));
         if (voice.name && voice.name !== voice.id) body.append(element('small', 'sce-hint', voice.id));
-        const preview = button(tile, 'Preview', () => void previewVoice(voice));
+        const preview = previewButton(tile, () => void previewVoice(voice));
         preview.dataset.scePreviewId = voice.id; preview.dataset.scePreviewName = voice.name || voice.id;
-        const toggle = element('input', 'sce-cast-switch');
-        toggle.type = 'checkbox'; toggle.setAttribute('role', 'switch'); toggle.checked = enabled.has(voice.id);
+        const enable = element('label', 'sce-cast-enable');
+        const toggle = element('input', 'sce-cast-checkbox');
+        toggle.type = 'checkbox'; toggle.checked = enabled.has(voice.id);
         toggle.setAttribute('aria-label', `Enable ${voice.name || voice.id}`); toggle.dataset.sceVoiceId = voice.id;
         toggle.addEventListener('change', () => updateProfile(current => {
           current.enabled = toggle.checked ? [...current.enabled, voice.id] : current.enabled.filter(id => id !== voice.id);
         }));
-        tile.prepend(body); tile.append(toggle); list.append(tile);
+        enable.append(toggle);
+        tile.prepend(body); tile.append(enable); list.append(tile);
         if (focusVoice === voice.id) toggle.focus({ preventScroll: true });
         if (focusPreview === voice.id) preview.focus({ preventScroll: true });
       }
@@ -412,7 +478,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     else if (notice.textContent.startsWith('Could not') || notice.textContent.startsWith('Cast Voices needs')) notice.textContent = '';
     if (libraryModal && libraryButton.disabled) closeLibrary();
     if (libraryModal && (connectionsError || catalogError) && !previewTask) libraryNotice.textContent = connectionsError || catalogError;
-    else if (!previewTask && libraryNotice.textContent.startsWith('Could not load')) libraryNotice.textContent = '';
+    else if (!previewTask && /^Could not load (?:voices|TTS connections)/.test(libraryNotice.textContent)) libraryNotice.textContent = '';
     renderVoices(); renderProfiles();
   }
 
@@ -471,6 +537,18 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       } else if (payload.type === 'story_cast_voice_message_result') {
         const pending = messageRequests.get(payload.requestId);
         if (pending?.chatId === payload.chatId) pending.finish(payload.error ? null : payload.message);
+      } else if (payload.type === 'story_cast_voice_preview_text') {
+        if (previewReadRequest && payload.requestId === previewReadRequest) {
+          previewReadRequest = null;
+          if (payload.error) libraryNotice.textContent = `Could not load preview text. ${payload.error}`;
+          else previewText.value = normalizeCastPreviewText(payload.text) || DEFAULT_CAST_PREVIEW_TEXT;
+        } else if (previewSaveRequest && payload.requestId === previewSaveRequest) {
+          previewSaveRequest = null;
+          if (payload.error) {
+            previewTextDirty = true;
+            libraryNotice.textContent = `Could not save preview text. ${payload.error}`;
+          } else if (libraryNotice.textContent.startsWith('Could not save preview text.')) libraryNotice.textContent = '';
+        }
       }
     },
     destroy() { disposed = true; catalogRequest?.controller.abort(); closeLibrary(); playback?.destroy(); if (playbackNotice) ctx.dom.uninject?.(playbackNotice); },

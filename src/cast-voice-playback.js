@@ -1,4 +1,4 @@
-import { inheritedCastNarrator, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
+import { DEFAULT_CAST_PREVIEW_TEXT, inheritedCastNarrator, normalizeCastPreviewText, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
 
 export async function castVoiceRequest(path, options) {
   const response = await fetch(`/api/v1${path}`, { credentials: 'include', ...options });
@@ -108,7 +108,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
         narrator = inheritedCastNarrator(routing.profile, connections, ...choices);
       }
       signal.throwIfAborted();
-      const plan = preview ? [{ connectionId: routing.connection.id, voice: preview, text: 'The lantern is lit. We can find our way from here.' }]
+      const plan = preview ? [{ connectionId: routing.connection.id, ...preview }]
         : planCastSpeech(message.content, { ...routing, narrator, speechRules: hostSettings?.speechDetectionRules });
       if (!plan.length || plan.length > 80 || plan.some(item => item.text.length > 5000)) {
         if (!automatic) forward(button, chatId);
@@ -210,9 +210,9 @@ export function createCastVoicePlayback(ctx, { context, readMessage, feedback })
   document.addEventListener('click', click, true);
   const unsubscribe = ctx.tts.subscribe?.(speaking => { if (speaking && session) stop(); });
   return {
-    preview(routing, voice) {
+    preview(routing, voice, text) {
       if (!AudioEngine) return Promise.reject(new Error('Audio preview is unavailable in this browser.'));
-      return start(routing, { preview: voice });
+      return start(routing, { preview: { voice, text: normalizeCastPreviewText(text) || DEFAULT_CAST_PREVIEW_TEXT } });
     },
     stopPreview() { if (session?.preview) stop(); },
     autoPlay(payload) {

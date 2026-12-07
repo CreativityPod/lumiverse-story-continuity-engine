@@ -1,4 +1,10 @@
 export const CAST_VOICE_ATTRIBUTION = 'For audio playback, identify who speaks each stretch of dialogue. Use the speaker’s name or established title near the quotation, for example “Stay here,” Mara said, or Mara: “Stay here.” Identify new speakers too. Keep the story in its usual writing style.';
+export const DEFAULT_CAST_PREVIEW_TEXT = 'The lantern is lit. We can find our way from here.';
+export const MAX_CAST_PREVIEW_LENGTH = 500;
+
+export function normalizeCastPreviewText(value) {
+  return typeof value === 'string' ? value.trim().slice(0, MAX_CAST_PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, '') : '';
+}
 
 const voiceId = value => typeof value === 'string' && value.length <= 512 ? value.trim() : '';
 const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, 512).map(voiceId).filter(Boolean))] : [];
