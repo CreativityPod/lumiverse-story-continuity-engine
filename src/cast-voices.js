@@ -48,12 +48,13 @@ export function updateChatCastPreferences(chat, draft) {
   const profiles = new Map(chat.profiles.map(profile => [castProfileKey(profile), profile]));
   const added = [];
   for (const profile of draft.profiles) {
-    const key = castProfileKey(profile), existing = profiles.get(key);
-    if (JSON.stringify(existing?.assignments ?? {}) === JSON.stringify(profile.assignments)) continue;
-    if (existing) profiles.set(key, { ...existing, assignments: profile.assignments });
-    else added.push({ connectionId: profile.connectionId, model: profile.model, assignments: profile.assignments });
+    const key = castProfileKey(profile);
+    if (!Object.keys(profile.assignments).length) profiles.delete(key);
+    else if (profiles.has(key)) profiles.set(key, profile);
+    else added.push(profile);
   }
-  return normalizeCastVoices({ ...chat, enabled: draft.enabled, autoPlay: draft.autoPlay, profiles: [...added, ...profiles.values()] });
+  return normalizeCastVoices({ enabled: draft.enabled, autoPlay: draft.autoPlay,
+    profiles: [...added, ...profiles.values()].map(({ connectionId, model, assignments }) => ({ connectionId, model, assignments })) });
 }
 
 export function updateCardCastPreferences(current, previous, draft) {

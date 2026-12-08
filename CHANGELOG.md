@@ -1,6 +1,6 @@
 # 1.9.1
 
-- Share Cast Voices TTS settings and the Voice Library across chats for the same character card. Copy previous settings from a chosen chat to set the card defaults.
+- Share Cast Voices TTS settings and the Voice Library across chats for the same character card. Group chats keep their own settings and library. Save voice preview text per user.
 - Keep playback enablement, auto-play, and individual voice assignments per chat. Play saved assignments hidden from the library and label them with the voice name or ID.
 
 # 1.9.0

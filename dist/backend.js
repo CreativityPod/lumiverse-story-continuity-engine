@@ -1774,12 +1774,13 @@ function updateChatCastPreferences(chat, draft) {
   const profiles = new Map(chat.profiles.map(profile => [castProfileKey(profile), profile]));
   const added = [];
   for (const profile of draft.profiles) {
-    const key = castProfileKey(profile), existing = profiles.get(key);
-    if (JSON.stringify(existing?.assignments ?? {}) === JSON.stringify(profile.assignments)) continue;
-    if (existing) profiles.set(key, { ...existing, assignments: profile.assignments });
-    else added.push({ connectionId: profile.connectionId, model: profile.model, assignments: profile.assignments });
+    const key = castProfileKey(profile);
+    if (!Object.keys(profile.assignments).length) profiles.delete(key);
+    else if (profiles.has(key)) profiles.set(key, profile);
+    else added.push(profile);
   }
-  return normalizeCastVoices({ ...chat, enabled: draft.enabled, autoPlay: draft.autoPlay, profiles: [...added, ...profiles.values()] });
+  return normalizeCastVoices({ enabled: draft.enabled, autoPlay: draft.autoPlay,
+    profiles: [...added, ...profiles.values()].map(({ connectionId, model, assignments }) => ({ connectionId, model, assignments })) });
 }
 
 function updateCardCastPreferences(current, previous, draft) {
@@ -2650,6 +2651,9 @@ function recoverSetupPreview(raw, sources) {
 }
 
 
+const defaultCastVoices = normalizeCastVoices(null);
+const defaultCastCard = castCardPreferences(defaultCastVoices);
+
 function createStoryEngine(api) {
   const queues = new Map(), selected = new Map(), users = new Map(), processing = new Set(), deleted = new Set(), generating = new Set(), beginning = new Set(), cleanupTokens = new Map(), noticeIds = new Map(), roleplayRetrieval = new Map();
   const cleanedMirrors = new Set();
@@ -2685,14 +2689,11 @@ function createStoryEngine(api) {
   const loadCastCard = async (id, userId) => {
     if (!id) return null;
     const saved = await (api.userStorage ?? api.storage).getJson(castCardPath(id, userId), { fallback: null, userId });
-    return saved?.cardId === id ? castCardPreferences(normalizeCastVoices(saved.preferences)) : null;
+    return saved?.cardId === id ? castCardPreferences(normalizeCastVoices(saved.preferences)) : defaultCastCard;
   };
-  function castPlaybackSettings(chat, local, card) {
-    const id = castCardId(chat);
-    const legacy = castCardPreferences(local);
+  function castPlaybackSettings(local, card) {
     return { castVoices: effectiveCastPreferences(local, card),
-      castVoiceSettingsSource: card ? "card" : id ? legacy.connectionId ? "legacy" : "card" : "chat",
-      canAdoptCastVoiceSettings: Boolean(id && legacy.connectionId && JSON.stringify(legacy) !== JSON.stringify(card)) };
+      castVoiceSettingsSource: card ? "card" : "chat" };
   }
   const send = (payload, userId) => api.sendToFrontend(payload, userId);
   const required = ["generation", "interceptor", "chat_mutation", "characters", "chats"];
@@ -2794,7 +2795,7 @@ function createStoryEngine(api) {
       partial: "Tracking partially updated. Valid changes are saved; some fields need attention.",
       setup: "Choose Import Saved Setup or Create From Character Card.", active: "Story continuity is current.", ready: "Checking story setup…" }[code];
     const castChat = chatId && !store?.blocked && has("media") && has("chats") ? await api.chats.get(chatId, userId).catch(() => null) : null;
-    const castCard = castChat ? await loadCastCard(castCardId(castChat), userId).catch(() => null) : null;
+    const castCard = await loadCastCard(castCardId(castChat), userId).catch(() => defaultCastCard);
     if (deleted.has(chatId)) return status(null, userId, includePrivate);
     const payload = { type: "story_status", chatId, config, code, text, processing: Boolean(busy), level: code === "active" ? "green" : "amber",
       partialUpdateCount: partialUpdates.length, partialUpdates: partialUpdates.slice(0, 32).map(update => ({ sourceMessageId: update.sourceMessageId,
@@ -2803,7 +2804,7 @@ function createStoryEngine(api) {
           reviewSource: issue.code === "review_source_section", shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
       revision: store?.revision ?? 0, lastRevisionAt: store?.lastRevisionAt ?? "", cardChanged: Boolean(store?.pendingCardFingerprint),
       snapshot: store && !store.blocked ? publicTrackerSnapshot(store.current) : null, canExport: Boolean(store?.initialSetup),
-      ...castPlaybackSettings(castChat, castChat ? store.castVoices : normalizeCastVoices(null), castCard), canUseCastVoices: Boolean(castChat),
+      ...castPlaybackSettings(castChat ? store.castVoices : defaultCastVoices, castCard), canUseCastVoices: Boolean(castChat),
       setupPreview: !store?.blocked && !store?.current && store?.setupDraft ? {
         snapshot: previewForDrawer(store.setupDraft), unavailableFields: store.setupDraft.unavailableFields, capturedAt: store.setupDraft.capturedAt,
       } : null,
@@ -3215,7 +3216,7 @@ function createStoryEngine(api) {
     const latestAssistant = history.slice(selectedContext.startIndex).findLast(message => isNarrativeMessage(message) && message.role === "assistant");
     if (!prefix.previousState) return clean;
     const castEnabled = store.castVoices.enabled && has("media") && context.generationType !== "impersonate";
-    const castCard = castEnabled ? await loadCastCard(castCardId(fresh.chat), userId).catch(() => null) : null;
+    const castCard = castEnabled ? await loadCastCard(castCardId(fresh.chat), userId).catch(() => defaultCastCard) : null;
     const options = { focusCharacterId: context.characterId ?? context.targetCharacterId ?? targetSpeaker ?? speakerId(latestAssistant),
       castVoices: castEnabled && Boolean(castCard?.connectionId ?? store.castVoices.connectionId),
       recentText: contentToText(latestAssistant?.content), sources: store.sources };
@@ -3489,32 +3490,32 @@ function createStoryEngine(api) {
       try {
         if (!chatId || deleted.has(chatId) || !has("media") || !has("chats")) throw new Error("Cast Voices needs Media permission and an open chat.");
         if (type === "story_save_cast_voices") {
+          const scope = payload.scope;
+          if (scope !== "chat" && scope !== "card") throw new Error("Invalid Cast Voices settings scope.");
           const settings = normalizeCastVoices(payload.settings);
           const view = await enqueue(chatId, async () => {
             const store = await loadStore(chatId);
             const activeChat = await api.chats.get(chatId, userId);
             if (!activeChat || store.blocked || deleted.has(chatId) || !has("media") || !has("chats"))
               throw new Error("Cast Voices is unavailable for this chat.");
-            const id = castCardId(activeChat), legacy = castCardPreferences(store.castVoices);
-            const copy = payload.scope === "adopt";
-            if (copy && (!id || !legacy.connectionId)) throw new Error("This chat has no previous TTS settings to copy to a character card.");
-            if (id && (copy || payload.scope === "card")) {
+            const id = castCardId(activeChat);
+            if (id && scope === "card") {
               const path = castCardPath(id, userId);
+              const previous = normalizeCastVoices(payload.previousSettings);
               const preferences = await enqueue(path, async () => {
                 if (deleted.has(chatId) || !has("media") || !has("chats")) throw new Error("Cast Voices is unavailable for this chat.");
                 const current = await loadCastCard(id, userId);
-                const previous = payload.previousSettings ? normalizeCastVoices(payload.previousSettings) : effectiveCastPreferences(store.castVoices, current);
-                const next = copy ? legacy : updateCardCastPreferences(current ?? legacy, previous, settings);
+                const next = updateCardCastPreferences(current, previous, settings);
                 await (api.userStorage ?? api.storage).setJson(path, { cardId: id, preferences: next }, { userId, indent: 2 });
                 return next;
               }, castCardQueue);
-              return castPlaybackSettings(activeChat, store.castVoices, preferences);
+              return castPlaybackSettings(store.castVoices, preferences);
             }
             const card = await loadCastCard(id, userId);
-            store.castVoices = id && payload.scope === "chat" ? updateChatCastPreferences(store.castVoices, settings) : settings;
+            store.castVoices = id ? updateChatCastPreferences(store.castVoices, settings) : settings;
             if (userId && !store.ownerId) store.ownerId = userId;
             await saveStore(store);
-            return castPlaybackSettings(activeChat, store.castVoices, card);
+            return castPlaybackSettings(store.castVoices, card);
           });
           const { castVoices: settingsView, ...scopeView } = view;
           send({ ...reply, ...scopeView, settings: settingsView }, userId);

@@ -3,7 +3,7 @@ import { castVoiceRequest, createCastVoicePlayback } from './cast-voice-playback
 
 export function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId }) {
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
-  let settingsSource = 'chat', canAdoptSettings = false;
+  let settingsSource = 'chat';
   let canUseDecision = false, decisionReason = '', decisionConnections = [], decisionConnectionsError = '';
   let connections = [], catalog = [], catalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
   let catalogRequest, connectionsRequest, playbackNotice, decisionSummary, disposed = false, voiceLimit = 60;
@@ -137,11 +137,6 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   fields.append(ttsDetails);
   const settingsScope = element('div', 'sce-hint');
   defaults.append(settingsScope);
-  const adoptButton = button(defaults, 'Use previous chat settings for this card', () => {
-    if (!canAdoptSettings || !canEdit() || pendingSaves.has(chatId)) return;
-    save('adopt');
-    render();
-  });
   const connectionControl = control('select', defaults, 'TTS connection', '', { options: [] }, value => update(draft => { draft.connectionId = value; }));
   const defaultFields = [['narrator', 'Default narrator voice'], ['main', 'Default main character voice'], ['npc', 'Default NPC voice']];
   const defaultsControls = Object.fromEntries(defaultFields.map(([key, label]) => [key,
@@ -544,11 +539,8 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     if (decisionSummary && Boolean(playbackNotice) !== settings.showPlaybackSummaryInChat)
       showChatPlaybackNotice(settings.showPlaybackSummaryInChat ? decisionSummary.text : '', decisionSummary.message.id, true);
     fields.disabled = !editable;
-    settingsScope.textContent = settingsSource === 'legacy' ? 'Using this chat’s previous TTS settings. Edit them or copy them to share with this character card.'
-      : settingsSource === 'card' ? 'TTS settings and the Voice Library are shared across chats for this card.'
-        : 'TTS settings and the Voice Library are saved for this chat.';
-    adoptButton.hidden = !canAdoptSettings;
-    adoptButton.disabled = !editable || pendingSaves.has(chatId);
+    settingsScope.textContent = settingsSource === 'card' ? 'TTS settings and the Voice Library are shared across chats for this card.'
+      : 'TTS settings and the Voice Library are saved for this chat.';
     const options = [{ value: '', label: 'Choose a TTS connection' }, ...connections.map(entry => ({ value: entry.id, label: [entry.name || entry.provider, entry.model].filter(Boolean).join(' · ') }))];
     if (settings.connectionId && !connection) options.push({ value: settings.connectionId, label: 'Saved connection unavailable' });
     connectionControl.options(options); connectionControl.set(settings.connectionId);
@@ -587,7 +579,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     playbackNotice = decisionSummary = null;
     catalogRequest?.controller.abort(); catalogRequest = null; attemptedCatalogKey = '';
     chatId = nextId; allowed = canUseDecision = false; characters = []; settings = authoritative = normalizeCastVoices(null);
-    settingsSource = 'chat'; canAdoptSettings = false;
+    settingsSource = 'chat';
     ttsDetails.open = false;
     search.value = ''; filter.checked = false; voiceLimit = 60; catalogError = ''; notice.textContent = ''; render();
   }
@@ -605,7 +597,6 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       if (!allowed) playback?.stop();
       characters = status.snapshot?.characters ?? [];
       settingsSource = status.castVoiceSettingsSource ?? 'chat';
-      canAdoptSettings = status.canAdoptCastVoiceSettings === true;
       authoritative = normalizeCastVoices(status.castVoices);
       settings = pendingSaves.get(chatId)?.settings ?? authoritative;
       if (!settings.enabled || settings.connectionId !== priorConnection) { closeLibrary(); playback?.stop(); }
@@ -652,7 +643,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
         if (pending?.requestId !== payload.requestId) return;
         pendingSaves.delete(payload.chatId);
         if (payload.chatId !== chatId) {
-          if (!payload.error && pending.scope !== 'chat' && payload.castVoiceSettingsSource === 'card' && chatId) requestStatus();
+          if (!payload.error && pending.scope === 'card' && payload.castVoiceSettingsSource === 'card' && chatId) requestStatus();
           return;
         }
         if (payload.error) {
@@ -661,7 +652,6 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
           const previous = settings;
           authoritative = normalizeCastVoices(payload.settings); settings = authoritative;
           settingsSource = payload.castVoiceSettingsSource ?? settingsSource;
-          canAdoptSettings = payload.canAdoptCastVoiceSettings ?? canAdoptSettings;
           if (settings.connectionId !== previous.connectionId) {
             closeLibrary(); playback?.stop(); attemptedCatalogKey = ''; catalogError = '';
             void loadCatalog();

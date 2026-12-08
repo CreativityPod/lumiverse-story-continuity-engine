@@ -109,15 +109,7 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
     const castVoices = { enabled: true, connectionId: 'local', profiles: [{ connectionId: 'local', model: 'kokoro', enabled: voices.map(voice => voice.id),
       main: 'michael', narrator: 'heart', assignments: { 'npc:mara': 'bella' } }] };
-    h.status({ snapshot, castVoices, canUseCastVoices: true, castVoiceSettingsSource: 'legacy', canAdoptCastVoiceSettings: true });
-    const adopt = h.button('Use previous chat settings for this card');
-    assert.equal(adopt.hidden, false);
-    adopt.click();
-    const copyRequest = h.sent.at(-1);
-    assert.equal(copyRequest.scope, 'adopt');
-    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: copyRequest.requestId,
-      settings: castVoices, castVoiceSettingsSource: 'card', canAdoptCastVoiceSettings: false });
-    assert.equal(adopt.hidden, true);
+    h.status({ snapshot, castVoices, canUseCastVoices: true, castVoiceSettingsSource: 'card' });
     await waitFor(() => !document.querySelector('button[aria-label="Voice library"]').disabled);
     document.querySelector('button[aria-label="Voice library"]').click();
     await waitFor(() => document.querySelector('[aria-label="Enable Bella"]'));
