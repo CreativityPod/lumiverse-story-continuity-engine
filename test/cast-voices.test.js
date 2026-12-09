@@ -9,7 +9,7 @@ const characters = [
 const routing = {
   characters,
   profile: { narrator: 'Heart', main: 'Michael', assignments: { 'char:rowan': 'Adam', 'npc:mara': 'Bella' } },
-  usable: ['Heart', 'Michael', 'Adam', 'Bella'],
+  voices: ['Heart', 'Michael', 'Adam', 'Bella'].map(id => ({ id })),
 };
 
 test('a single reply routes narration, card characters, tracked NPCs and unknown dialogue in order', () => {
@@ -22,12 +22,12 @@ test('a single reply routes narration, card characters, tracked NPCs and unknown
 
 test('hidden assignments are used while ambiguous names and host speech detection use defaults', () => {
   const content = '<p>The door opened. <internal><internal>Private tracker</internal>More private text</internal></p> *She hesitates.* “Now,” Mara said.';
-  const plan = planCastSpeech(content, { ...routing, usable: ['Heart', 'Michael'], speechRules: { asterisked: 'thought' } });
+  const plan = planCastSpeech(content, { ...routing, voices: routing.voices.slice(0, 2), speechRules: { asterisked: 'thought' } });
   assert.deepEqual(plan, [{ voice: 'Heart', text: 'The door opened.' }, { voice: 'Michael', text: 'She hesitates.' },
     { voice: 'Bella', fallbackVoice: 'Michael', text: 'Now,' }, { voice: 'Heart', text: 'Mara said.' }]);
   const ambiguous = planCastSpeech('“Now,” Mara said.', { ...routing, characters: [...characters, { id: 'npc:other', role: 'npc', name: 'Mara Smith' }] });
   assert.equal(ambiguous[0].voice, 'Michael');
-  assert.deepEqual(planCastSpeech('“Now,” Mara said.', { ...routing, usable: [] }), [
+  assert.deepEqual(planCastSpeech('“Now,” Mara said.', { ...routing, voices: [] }), [
     { voice: 'Bella', fallbackVoice: '', text: 'Now,' }, { voice: '', text: 'Mara said.' },
   ]);
 });
@@ -53,7 +53,7 @@ test('a followed narrator keeps its connection and parameters, and NPC and unatt
   assert.deepEqual(inheritedCastNarrator(profile, [connection], override, global), global);
   assert.equal(inheritedCastNarrator(routing.profile, connections, override, global), null);
   assert.deepEqual(planCastSpeech('The door opened. “Go,” said Ellis. “Wait.”\nRowan: “I’ll stay.”\nMara: “I’m ready.”', {
-    ...routing, profile, connection, connectionVoice: connection.voice, narrator,
+    ...routing, profile, connection, narrator,
   }), [
     { connectionId: 'separate', voice: '', text: 'The door opened.', parameters: { speed: 0.9 } },
     { connectionId: 'cast', voice: 'Bella', text: 'Go,' },
@@ -61,6 +61,24 @@ test('a followed narrator keeps its connection and parameters, and NPC and unatt
     { connectionId: 'cast', voice: 'Michael', text: 'Wait. I’ll stay.' },
     { connectionId: 'cast', voice: 'Bella', text: 'I’m ready.' },
   ]);
+});
+
+test('Voice Library Match prefers unused voices and keeps the earlier NPC matches as the cast grows', () => {
+  const profile = { narrator: 'amber', main: 'michael', npcAutoMatch: true, assignments: { 'npc:mara': 'bella' } };
+  const voices = [{ id: 'amber', gender: 'female' }, { id: 'bella', gender: 'female' },
+    { id: 'dina', gender: 'female' }, { id: 'clara', name: 'Clara (Female)' },
+    { id: 'michael', gender: 'male' }, { id: 'studio' }, { id: 'river', gender: 'Non-binary' }];
+  const roster = [{ ...characters[1], gender: 'Woman' }, { id: 'npc:nia', role: 'npc', name: 'Nia', gender: 'Woman' }];
+  const line = (name, cast = roster) => planCastSpeech(`${name}: “Ready.”`, { characters: cast, profile, voices })[0];
+  assert.equal(line('Mara').voice, 'bella');
+  assert.deepEqual(line('Nia'), { voice: 'clara', fallbackVoice: 'michael', text: 'Ready.' });
+
+  roster.push({ id: 'npc:eve', role: 'npc', name: 'Eve', gender: 'Female' },
+    { id: 'npc:jo', role: 'npc', name: 'Jo', gender: 'Nonbinary' },
+    { id: 'npc:ell', role: 'npc', name: 'Ell', gender: 'Unknown' });
+  assert.deepEqual(['Nia', 'Eve', 'Jo', 'Ell', 'Ellis'].map(name => line(name).voice), ['clara', 'dina', 'river', 'michael', 'michael']);
+  roster.push({ id: 'npc:may', role: 'npc', name: 'May', gender: 'Female' });
+  assert(['amber', 'bella', 'clara', 'dina'].includes(line('May').voice));
 });
 
 test('catalog grouping uses provider metadata, explicit labels and model-specific IDs without guessing names', () => {

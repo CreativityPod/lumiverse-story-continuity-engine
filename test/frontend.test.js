@@ -203,7 +203,10 @@ test('Decision can correct local speakers and playback reports partial matches a
     return controller.signal;
   });
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (url.endsWith('/voices')) return Response.json({ voices: ['narrator', 'main', 'npc'].map(id => ({ id, name: id })) });
+    if (url.endsWith('/voices')) return Response.json({ voices: [
+      { id: 'narrator', name: 'narrator' }, { id: 'main', name: 'main' }, { id: 'npc', name: 'npc', gender: 'female' },
+      { id: 'disabled', name: 'Disabled', gender: 'female' },
+    ] });
     if (url.endsWith('/voiceSettings')) return Response.json({ value: { speechDetectionRules } });
     if (url.endsWith('/synthesize')) {
       synthesis.push(JSON.parse(options.body));
@@ -218,13 +221,22 @@ test('Decision can correct local speakers and playback reports partial matches a
   });
   try {
     const snapshot = publicTrackerSnapshot(fixtureState());
-    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc', gender: 'Woman' });
     const castVoices = { enabled: true, connectionId: 'cast', profiles: [
       { connectionId: 'cast', model: 'kokoro', enabled: ['narrator', 'main', 'npc'], narrator: 'narrator', main: 'main', npc: 'npc' },
     ] };
     h.status({ canUseCastVoices: true, snapshot, castVoices, retrievalInfo: { available: true } });
     h.backend({ type: 'story_retrieval_connections', connections: [{ id: 'speaker-profile', name: 'Jev for playback' }] });
-    await waitForCast(() => document.querySelector('[aria-label="Default NPC voice"]').value === 'npc');
+    const npcDefault = document.querySelector('[aria-label="Default NPC voice"]');
+    await waitForCast(() => npcDefault.value === 'npc' && [...npcDefault.options].some(option => option.textContent === 'npc'));
+    npcDefault.value = [...npcDefault.options].find(option => option.textContent === 'Voice Library Match').value;
+    npcDefault.dispatchEvent(new window.Event('change'));
+    const npcSave = h.sent.at(-1);
+    assert.equal(npcSave.scope, 'card');
+    assert.equal(npcSave.settings.profiles[0].npcAutoMatch, true);
+    assert.equal(npcSave.settings.profiles[0].npc, '');
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: npcSave.requestId, settings: npcSave.settings });
+    assert.equal(document.querySelector('[aria-label="Voice for Mara"]').parentElement.nextElementSibling.textContent, 'Auto-matched · npc');
     const mode = document.querySelector('[aria-label="Speaker detection"]');
     const connection = document.querySelector('[aria-label="Speaker Decision connection"]');
     assert.equal(mode.value, 'local');

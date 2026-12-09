@@ -128,12 +128,15 @@ test('chats on the same card share TTS settings and keep separate assignments an
 
   const cardEdit = structuredClone(updated);
   cardEdit.profiles[0].enabled = ['narrator', 'main'];
+  cardEdit.profiles[0].npcAutoMatch = true;
   cardEdit.showPlaybackSummaryInChat = false;
   await save('second', cardEdit, 'card');
   const restarted = createStoryEngine(h.api);
   const firstAfter = (await restarted.status('chat', 'owner')).castVoices;
   const secondAfter = (await restarted.status('second', 'owner')).castVoices;
   assert.deepEqual(firstAfter.profiles[0].enabled, ['narrator', 'main']);
+  assert.equal(firstAfter.profiles[0].npcAutoMatch, true);
+  assert.equal(secondAfter.profiles[0].npcAutoMatch, true);
   assert.equal(firstAfter.showPlaybackSummaryInChat, false);
   assert.equal(firstAfter.profiles[0].assignments['char:ada'], 'bella');
   assert.equal(secondAfter.profiles[0].assignments['char:ada'], 'main');

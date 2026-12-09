@@ -26,7 +26,8 @@ export function normalizeCastVoices(value) {
       if (!connectionId) return [];
       const assignments = profile.assignments && typeof profile.assignments === 'object' ? Object.entries(profile.assignments) : [];
       return [{ connectionId, model: voiceId(profile.model), enabled: uniqueVoiceIds(profile.enabled), custom: uniqueVoiceIds(profile.custom),
-        narrator: voiceId(profile.narrator), main: voiceId(profile.main), npc: voiceId(profile.npc),
+        narrator: voiceId(profile.narrator), main: voiceId(profile.main), npc: profile.npcAutoMatch === true ? '' : voiceId(profile.npc),
+        ...(profile.npcAutoMatch === true ? { npcAutoMatch: true } : {}),
         assignments: Object.fromEntries(assignments.slice(0, 96).filter(([id, voice]) => id.length > 0 && id.length <= 256 && voiceId(voice)).map(([id, voice]) => [id, voiceId(voice)])) }];
     }),
   };
@@ -68,7 +69,11 @@ export function updateCardCastPreferences(current, previous, draft) {
     if (JSON.stringify(prior) === JSON.stringify(profile)) continue;
     if (!latest) { addedProfiles.push(profile); continue; }
     const changed = { ...latest };
-    for (const field of ['main', 'npc', 'narrator']) if (profile[field] !== prior?.[field]) changed[field] = profile[field];
+    for (const field of ['main', 'narrator']) if (profile[field] !== prior?.[field]) changed[field] = profile[field];
+    if (profile.npc !== prior?.npc || profile.npcAutoMatch !== prior?.npcAutoMatch) {
+      changed.npc = profile.npc;
+      changed.npcAutoMatch = profile.npcAutoMatch;
+    }
     for (const field of ['enabled', 'custom']) {
       const oldIds = prior?.[field] ?? [], newIds = profile[field];
       const removed = oldIds.filter(id => !newIds.includes(id));
@@ -80,11 +85,15 @@ export function updateCardCastPreferences(current, previous, draft) {
   return castCardPreferences(normalizeCastVoices({ ...result, profiles: [...addedProfiles, ...updated.values()] }));
 }
 
-export function castVoiceDefaults(profile, usable, connectionVoice) {
+export function castVoiceDefaults(profile, voices, connection, characters) {
+  const usable = voices.map(voice => voice.id);
+  const connectionVoice = connection?.voice;
   const connectionDefault = usable.includes(connectionVoice) ? connectionVoice : undefined;
   const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0] ?? (connectionVoice || undefined);
-  return { main, npc: usable.includes(profile.npc) ? profile.npc : main,
-    narrator: usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main };
+  const narrator = usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main;
+  const npc = !profile.npcAutoMatch && usable.includes(profile.npc) ? profile.npc : main;
+  const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main, narrator) : new Map();
+  return { main, npc, narrator, npcMatches };
 }
 
 export function readCastVoiceRef(value) {
@@ -103,19 +112,57 @@ export function inheritedCastNarrator(profile, connections, ...choices) {
   return null;
 }
 
-export function castVoiceGroup(voice, connection) {
-  const gender = typeof voice.gender === 'string' ? voice.gender.trim().toLowerCase() : '';
-  if (['female', 'f', 'woman', 'feminine'].includes(gender)) return 'female';
-  if (['male', 'm', 'man', 'masculine'].includes(gender)) return 'male';
-  if (gender && !['unknown', 'unspecified', 'unidentified'].includes(gender)) return 'other';
+function castGender(value) {
+  const gender = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (['female', 'f', 'woman', 'girl', 'feminine', 'trans woman', 'transgender woman'].includes(gender)) return 'female';
+  if (['male', 'm', 'man', 'boy', 'masculine', 'trans man', 'transgender man'].includes(gender)) return 'male';
+  if (['nonbinary', 'non-binary', 'non binary', 'enby'].includes(gender)) return 'nonbinary';
+  return ['unknown', 'unspecified', 'unidentified'].includes(gender) ? '' : gender;
+}
+
+function castVoiceGender(voice, connection) {
+  const gender = castGender(voice.gender);
+  if (gender) return gender;
   const name = typeof voice.name === 'string' ? voice.name.trim() : '';
-  const label = /^(female|male)$|[([](female|male)[)\]]\s*$|\s[-–·:]\s(female|male)\s*$/i.exec(name);
-  if (label) return (label[1] || label[2] || label[3]).toLowerCase();
+  const label = /^(female|male|non[ -]?binary)$|[([](female|male|non[ -]?binary)[)\]]\s*$|\s[-–·:]\s(female|male|non[ -]?binary)\s*$/i.exec(name);
+  if (label) return castGender(label[1] || label[2] || label[3]);
   if (/kokoro/i.test(`${connection?.provider ?? ''} ${connection?.model ?? ''}`)) {
     const prefix = /^[a-z]([fm])_/i.exec(voice.id)?.[1]?.toLowerCase();
     if (prefix) return prefix === 'f' ? 'female' : 'male';
   }
-  return 'other';
+  return '';
+}
+
+export function castVoiceGroup(voice, connection) {
+  const gender = castVoiceGender(voice, connection);
+  return gender === 'female' || gender === 'male' ? gender : 'other';
+}
+
+function matchCastNpcVoices(characters, profile, voices, connection, main, narrator) {
+  const byGender = new Map();
+  for (const voice of voices) {
+    const gender = castVoiceGender(voice, connection);
+    if (!gender || ['other', 'n/a', 'not applicable'].includes(gender)) continue;
+    if (!byGender.has(gender)) byGender.set(gender, []);
+    byGender.get(gender).push(voice.id);
+  }
+  for (const pool of byGender.values()) pool.sort();
+
+  const used = new Set([main, narrator]);
+  for (const { id, role } of characters) {
+    if ((role === 'main' || role === 'npc') && Object.hasOwn(profile.assignments, id)) used.add(profile.assignments[id]);
+  }
+  const matches = new Map();
+  // The tracker appends new characters, so match in roster order to keep earlier voices.
+  for (const { id, role, gender } of characters) {
+    if (role !== 'npc' || Object.hasOwn(profile.assignments, id)) continue;
+    const pool = byGender.get(castGender(gender));
+    if (!pool) continue;
+    const voice = pool.find(id => !used.has(id)) ?? pool[0];
+    matches.set(id, voice);
+    used.add(voice);
+  }
+  return matches;
 }
 
 const SPEECH_VERB = '(?:said|says|asked|asks|replied|replies|answered|answers|whispered|whispers|murmured|murmurs|shouted|shouts|added|adds|called|calls|muttered|mutters|warned|warns|continued|continues|exclaimed|exclaims|interjected|insisted|responded|told|said softly)';
@@ -197,16 +244,17 @@ export function castSpeechQuotes(segments) {
   return segments.filter(({ action, quoteIndex }) => action === 'speech' && quoteIndex !== undefined);
 }
 
-export function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator, segments }) {
-  const defaults = castVoiceDefaults(profile, usable, connectionVoice);
+export function planCastSpeech(content, { characters, profile, voices, connection, speechRules, narrator, segments }) {
+  const defaults = castVoiceDefaults(profile, voices, connection, characters);
   if (!defaults.main && !Object.keys(profile.assignments).length) return [];
   const output = [];
   for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
-    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
+    const selectedVoice = speaker?.id && Object.hasOwn(profile.assignments, speaker.id)
+      ? profile.assignments[speaker.id] : defaults.npcMatches.get(speaker?.id);
     const inherited = action === 'narration' ? narrator : null;
     const fallback = defaults[speaker?.role === 'npc' ? 'npc' : 'main'];
-    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : assigned || fallback) ?? '';
-    const fallbackVoice = action !== 'narration' && assigned && assigned !== fallback ? fallback ?? '' : undefined;
+    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : selectedVoice || fallback) ?? '';
+    const fallbackVoice = action !== 'narration' && selectedVoice && selectedVoice !== fallback ? fallback ?? '' : undefined;
     const connectionId = inherited?.connectionId ?? connection?.id;
     const parameters = inherited?.parameters;
     const last = output.at(-1);

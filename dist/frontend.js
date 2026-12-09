@@ -238,7 +238,8 @@ function normalizeCastVoices(value) {
       if (!connectionId) return [];
       const assignments = profile.assignments && typeof profile.assignments === 'object' ? Object.entries(profile.assignments) : [];
       return [{ connectionId, model: voiceId(profile.model), enabled: uniqueVoiceIds(profile.enabled), custom: uniqueVoiceIds(profile.custom),
-        narrator: voiceId(profile.narrator), main: voiceId(profile.main), npc: voiceId(profile.npc),
+        narrator: voiceId(profile.narrator), main: voiceId(profile.main), npc: profile.npcAutoMatch === true ? '' : voiceId(profile.npc),
+        ...(profile.npcAutoMatch === true ? { npcAutoMatch: true } : {}),
         assignments: Object.fromEntries(assignments.slice(0, 96).filter(([id, voice]) => id.length > 0 && id.length <= 256 && voiceId(voice)).map(([id, voice]) => [id, voiceId(voice)])) }];
     }),
   };
@@ -280,7 +281,11 @@ function updateCardCastPreferences(current, previous, draft) {
     if (JSON.stringify(prior) === JSON.stringify(profile)) continue;
     if (!latest) { addedProfiles.push(profile); continue; }
     const changed = { ...latest };
-    for (const field of ['main', 'npc', 'narrator']) if (profile[field] !== prior?.[field]) changed[field] = profile[field];
+    for (const field of ['main', 'narrator']) if (profile[field] !== prior?.[field]) changed[field] = profile[field];
+    if (profile.npc !== prior?.npc || profile.npcAutoMatch !== prior?.npcAutoMatch) {
+      changed.npc = profile.npc;
+      changed.npcAutoMatch = profile.npcAutoMatch;
+    }
     for (const field of ['enabled', 'custom']) {
       const oldIds = prior?.[field] ?? [], newIds = profile[field];
       const removed = oldIds.filter(id => !newIds.includes(id));
@@ -292,11 +297,15 @@ function updateCardCastPreferences(current, previous, draft) {
   return castCardPreferences(normalizeCastVoices({ ...result, profiles: [...addedProfiles, ...updated.values()] }));
 }
 
-function castVoiceDefaults(profile, usable, connectionVoice) {
+function castVoiceDefaults(profile, voices, connection, characters) {
+  const usable = voices.map(voice => voice.id);
+  const connectionVoice = connection?.voice;
   const connectionDefault = usable.includes(connectionVoice) ? connectionVoice : undefined;
   const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0] ?? (connectionVoice || undefined);
-  return { main, npc: usable.includes(profile.npc) ? profile.npc : main,
-    narrator: usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main };
+  const narrator = usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main;
+  const npc = !profile.npcAutoMatch && usable.includes(profile.npc) ? profile.npc : main;
+  const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main, narrator) : new Map();
+  return { main, npc, narrator, npcMatches };
 }
 
 function readCastVoiceRef(value) {
@@ -315,19 +324,57 @@ function inheritedCastNarrator(profile, connections, ...choices) {
   return null;
 }
 
-function castVoiceGroup(voice, connection) {
-  const gender = typeof voice.gender === 'string' ? voice.gender.trim().toLowerCase() : '';
-  if (['female', 'f', 'woman', 'feminine'].includes(gender)) return 'female';
-  if (['male', 'm', 'man', 'masculine'].includes(gender)) return 'male';
-  if (gender && !['unknown', 'unspecified', 'unidentified'].includes(gender)) return 'other';
+function castGender(value) {
+  const gender = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (['female', 'f', 'woman', 'girl', 'feminine', 'trans woman', 'transgender woman'].includes(gender)) return 'female';
+  if (['male', 'm', 'man', 'boy', 'masculine', 'trans man', 'transgender man'].includes(gender)) return 'male';
+  if (['nonbinary', 'non-binary', 'non binary', 'enby'].includes(gender)) return 'nonbinary';
+  return ['unknown', 'unspecified', 'unidentified'].includes(gender) ? '' : gender;
+}
+
+function castVoiceGender(voice, connection) {
+  const gender = castGender(voice.gender);
+  if (gender) return gender;
   const name = typeof voice.name === 'string' ? voice.name.trim() : '';
-  const label = /^(female|male)$|[([](female|male)[)\]]\s*$|\s[-–·:]\s(female|male)\s*$/i.exec(name);
-  if (label) return (label[1] || label[2] || label[3]).toLowerCase();
+  const label = /^(female|male|non[ -]?binary)$|[([](female|male|non[ -]?binary)[)\]]\s*$|\s[-–·:]\s(female|male|non[ -]?binary)\s*$/i.exec(name);
+  if (label) return castGender(label[1] || label[2] || label[3]);
   if (/kokoro/i.test(`${connection?.provider ?? ''} ${connection?.model ?? ''}`)) {
     const prefix = /^[a-z]([fm])_/i.exec(voice.id)?.[1]?.toLowerCase();
     if (prefix) return prefix === 'f' ? 'female' : 'male';
   }
-  return 'other';
+  return '';
+}
+
+function castVoiceGroup(voice, connection) {
+  const gender = castVoiceGender(voice, connection);
+  return gender === 'female' || gender === 'male' ? gender : 'other';
+}
+
+function matchCastNpcVoices(characters, profile, voices, connection, main, narrator) {
+  const byGender = new Map();
+  for (const voice of voices) {
+    const gender = castVoiceGender(voice, connection);
+    if (!gender || ['other', 'n/a', 'not applicable'].includes(gender)) continue;
+    if (!byGender.has(gender)) byGender.set(gender, []);
+    byGender.get(gender).push(voice.id);
+  }
+  for (const pool of byGender.values()) pool.sort();
+
+  const used = new Set([main, narrator]);
+  for (const { id, role } of characters) {
+    if ((role === 'main' || role === 'npc') && Object.hasOwn(profile.assignments, id)) used.add(profile.assignments[id]);
+  }
+  const matches = new Map();
+  // The tracker appends new characters, so match in roster order to keep earlier voices.
+  for (const { id, role, gender } of characters) {
+    if (role !== 'npc' || Object.hasOwn(profile.assignments, id)) continue;
+    const pool = byGender.get(castGender(gender));
+    if (!pool) continue;
+    const voice = pool.find(id => !used.has(id)) ?? pool[0];
+    matches.set(id, voice);
+    used.add(voice);
+  }
+  return matches;
 }
 
 const SPEECH_VERB = '(?:said|says|asked|asks|replied|replies|answered|answers|whispered|whispers|murmured|murmurs|shouted|shouts|added|adds|called|calls|muttered|mutters|warned|warns|continued|continues|exclaimed|exclaims|interjected|insisted|responded|told|said softly)';
@@ -409,16 +456,17 @@ function castSpeechQuotes(segments) {
   return segments.filter(({ action, quoteIndex }) => action === 'speech' && quoteIndex !== undefined);
 }
 
-function planCastSpeech(content, { characters, profile, usable, connection, connectionVoice, speechRules, narrator, segments }) {
-  const defaults = castVoiceDefaults(profile, usable, connectionVoice);
+function planCastSpeech(content, { characters, profile, voices, connection, speechRules, narrator, segments }) {
+  const defaults = castVoiceDefaults(profile, voices, connection, characters);
   if (!defaults.main && !Object.keys(profile.assignments).length) return [];
   const output = [];
   for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
-    const assigned = speaker?.id && Object.hasOwn(profile.assignments, speaker.id) ? profile.assignments[speaker.id] : '';
+    const selectedVoice = speaker?.id && Object.hasOwn(profile.assignments, speaker.id)
+      ? profile.assignments[speaker.id] : defaults.npcMatches.get(speaker?.id);
     const inherited = action === 'narration' ? narrator : null;
     const fallback = defaults[speaker?.role === 'npc' ? 'npc' : 'main'];
-    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : assigned || fallback) ?? '';
-    const fallbackVoice = action !== 'narration' && assigned && assigned !== fallback ? fallback ?? '' : undefined;
+    const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : selectedVoice || fallback) ?? '';
+    const fallbackVoice = action !== 'narration' && selectedVoice && selectedVoice !== fallback ? fallback ?? '' : undefined;
     const connectionId = inherited?.connectionId ?? connection?.id;
     const parameters = inherited?.parameters;
     const last = output.at(-1);
@@ -740,9 +788,9 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   const routing = () => {
     const connection = activeConnection(), profile = activeProfile();
     if (!supported || !allowed || !chatId || !settings.enabled || !connection || !profile) return null;
-    const usable = usableVoices().map(voice => voice.id);
-    if (!connection.voice && !usable.length && !Object.keys(profile.assignments).length) return null;
-    return { chatId, connection, connections, profile, usable, connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay,
+    const voices = usableVoices();
+    if (!connection.voice && !voices.length && !Object.keys(profile.assignments).length) return null;
+    return { chatId, connection, connections, profile, voices, characters, autoPlay: settings.autoPlay,
       useDecision: settings.speakerMode === 'decision', decisionAvailable: canUseDecision, speakerConnectionId: settings.speakerConnectionId };
   };
 
@@ -847,8 +895,15 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   defaults.append(settingsScope);
   const connectionControl = control('select', defaults, 'TTS connection', '', { options: [] }, value => update(draft => { draft.connectionId = value; }));
   const defaultFields = [['narrator', 'Default narrator voice'], ['main', 'Default main character voice'], ['npc', 'Default NPC voice']];
+  // A nonempty option value that cannot match a valid voice ID after trimming.
+  const npcMatchOption = { value: ' ', label: 'Voice Library Match' };
   const defaultsControls = Object.fromEntries(defaultFields.map(([key, label]) => [key,
-    control('select', defaults, label, '', { options: [] }, value => updateProfile(profile => { profile[key] = value; }))]));
+    control('select', defaults, label, '', { options: [], ...(key === 'npc' ? {
+      hint: 'Voice Library Match uses tracked gender and prefers enabled voices unused in this chat.',
+    } : {}) }, value => updateProfile(profile => {
+      if (key === 'npc') profile.npcAutoMatch = value === npcMatchOption.value;
+      profile[key] = key === 'npc' && profile.npcAutoMatch ? '' : value;
+    }))]));
   const defaultLabels = { narrator: 'Follow Lumiverse narrator', main: 'Use connection default', npc: 'Use default main character voice' };
   const speakerDetection = control('select', defaults, 'Speaker detection', 'local', { options: [
     { value: 'local', label: 'Local' }, { value: 'decision', label: 'Local + Decision' },
@@ -1222,19 +1277,21 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
 
   function renderProfiles() {
     const profile = activeProfile(), connection = activeConnection();
-    const usable = usableVoices().map(voice => voice.id);
-    const defaults = profile ? castVoiceDefaults(profile, usable, connection.voice) : {};
+    const voices = usableVoices();
+    const defaults = profile ? castVoiceDefaults(profile, voices, connection, characters) : {};
     for (const { character, select, effect } of profileRows) {
       const isNpc = character.role === 'npc';
       const fallback = isNpc ? defaults.npc : defaults.main;
+      const matched = defaults.npcMatches?.get(character.id);
       const selected = profile && Object.hasOwn(profile.assignments, character.id) ? profile.assignments[character.id] : '';
       select.replaceChildren(...voiceOptions(selected, isNpc ? 'Use default NPC voice' : 'Use default main character voice', true).map(entry => {
         const option = element('option', '', entry.label); option.value = entry.value;
         return option;
       }));
       select.value = selected;
-      select.disabled = !canEdit() || !settings.enabled || !profile || !selected && !usable.length;
+      select.disabled = !canEdit() || !settings.enabled || !profile || !selected && !voices.length;
       effect.textContent = !settings.enabled ? 'Uses Lumiverse TTS' : selected ? ''
+        : matched ? `Auto-matched · ${voiceName(matched)}`
         : fallback ? `Inherited · ${voiceName(fallback)}` : 'Uses connection default';
     }
   }
@@ -1252,10 +1309,14 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const options = [{ value: '', label: 'Choose a TTS connection' }, ...connections.map(entry => ({ value: entry.id, label: [entry.name || entry.provider, entry.model].filter(Boolean).join(' · ') }))];
     if (settings.connectionId && !connection) options.push({ value: settings.connectionId, label: 'Saved connection unavailable' });
     connectionControl.options(options); connectionControl.set(settings.connectionId);
-    const usable = usableVoices().map(voice => voice.id);
+    const voices = usableVoices();
     for (const [key, input] of Object.entries(defaultsControls)) {
-      const selected = profile?.[key] || '';
-      input.options(voiceOptions(selected, defaultLabels[key])); input.set(selected); input.disable(!connection || !usable.length);
+      const voice = profile?.[key] || '';
+      const options = voiceOptions(voice, defaultLabels[key]);
+      if (key === 'npc') options.splice(1, 0, npcMatchOption);
+      input.options(options);
+      input.set(key === 'npc' && profile?.npcAutoMatch ? npcMatchOption.value : voice);
+      input.disable(!connection || key !== 'npc' && !voices.length);
     }
     speakerDetection.set(settings.speakerMode);
     decisionFields.hidden = settings.speakerMode !== 'decision';

@@ -32,9 +32,9 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   const routing = () => {
     const connection = activeConnection(), profile = activeProfile();
     if (!supported || !allowed || !chatId || !settings.enabled || !connection || !profile) return null;
-    const usable = usableVoices().map(voice => voice.id);
-    if (!connection.voice && !usable.length && !Object.keys(profile.assignments).length) return null;
-    return { chatId, connection, connections, profile, usable, connectionVoice: connection.voice, characters, autoPlay: settings.autoPlay,
+    const voices = usableVoices();
+    if (!connection.voice && !voices.length && !Object.keys(profile.assignments).length) return null;
+    return { chatId, connection, connections, profile, voices, characters, autoPlay: settings.autoPlay,
       useDecision: settings.speakerMode === 'decision', decisionAvailable: canUseDecision, speakerConnectionId: settings.speakerConnectionId };
   };
 
@@ -139,8 +139,15 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   defaults.append(settingsScope);
   const connectionControl = control('select', defaults, 'TTS connection', '', { options: [] }, value => update(draft => { draft.connectionId = value; }));
   const defaultFields = [['narrator', 'Default narrator voice'], ['main', 'Default main character voice'], ['npc', 'Default NPC voice']];
+  // A nonempty option value that cannot match a valid voice ID after trimming.
+  const npcMatchOption = { value: ' ', label: 'Voice Library Match' };
   const defaultsControls = Object.fromEntries(defaultFields.map(([key, label]) => [key,
-    control('select', defaults, label, '', { options: [] }, value => updateProfile(profile => { profile[key] = value; }))]));
+    control('select', defaults, label, '', { options: [], ...(key === 'npc' ? {
+      hint: 'Voice Library Match uses tracked gender and prefers enabled voices unused in this chat.',
+    } : {}) }, value => updateProfile(profile => {
+      if (key === 'npc') profile.npcAutoMatch = value === npcMatchOption.value;
+      profile[key] = key === 'npc' && profile.npcAutoMatch ? '' : value;
+    }))]));
   const defaultLabels = { narrator: 'Follow Lumiverse narrator', main: 'Use connection default', npc: 'Use default main character voice' };
   const speakerDetection = control('select', defaults, 'Speaker detection', 'local', { options: [
     { value: 'local', label: 'Local' }, { value: 'decision', label: 'Local + Decision' },
@@ -514,19 +521,21 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
 
   function renderProfiles() {
     const profile = activeProfile(), connection = activeConnection();
-    const usable = usableVoices().map(voice => voice.id);
-    const defaults = profile ? castVoiceDefaults(profile, usable, connection.voice) : {};
+    const voices = usableVoices();
+    const defaults = profile ? castVoiceDefaults(profile, voices, connection, characters) : {};
     for (const { character, select, effect } of profileRows) {
       const isNpc = character.role === 'npc';
       const fallback = isNpc ? defaults.npc : defaults.main;
+      const matched = defaults.npcMatches?.get(character.id);
       const selected = profile && Object.hasOwn(profile.assignments, character.id) ? profile.assignments[character.id] : '';
       select.replaceChildren(...voiceOptions(selected, isNpc ? 'Use default NPC voice' : 'Use default main character voice', true).map(entry => {
         const option = element('option', '', entry.label); option.value = entry.value;
         return option;
       }));
       select.value = selected;
-      select.disabled = !canEdit() || !settings.enabled || !profile || !selected && !usable.length;
+      select.disabled = !canEdit() || !settings.enabled || !profile || !selected && !voices.length;
       effect.textContent = !settings.enabled ? 'Uses Lumiverse TTS' : selected ? ''
+        : matched ? `Auto-matched · ${voiceName(matched)}`
         : fallback ? `Inherited · ${voiceName(fallback)}` : 'Uses connection default';
     }
   }
@@ -544,10 +553,14 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     const options = [{ value: '', label: 'Choose a TTS connection' }, ...connections.map(entry => ({ value: entry.id, label: [entry.name || entry.provider, entry.model].filter(Boolean).join(' · ') }))];
     if (settings.connectionId && !connection) options.push({ value: settings.connectionId, label: 'Saved connection unavailable' });
     connectionControl.options(options); connectionControl.set(settings.connectionId);
-    const usable = usableVoices().map(voice => voice.id);
+    const voices = usableVoices();
     for (const [key, input] of Object.entries(defaultsControls)) {
-      const selected = profile?.[key] || '';
-      input.options(voiceOptions(selected, defaultLabels[key])); input.set(selected); input.disable(!connection || !usable.length);
+      const voice = profile?.[key] || '';
+      const options = voiceOptions(voice, defaultLabels[key]);
+      if (key === 'npc') options.splice(1, 0, npcMatchOption);
+      input.options(options);
+      input.set(key === 'npc' && profile?.npcAutoMatch ? npcMatchOption.value : voice);
+      input.disable(!connection || key !== 'npc' && !voices.length);
     }
     speakerDetection.set(settings.speakerMode);
     decisionFields.hidden = settings.speakerMode !== 'decision';
