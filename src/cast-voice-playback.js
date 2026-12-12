@@ -1,0 +1,278 @@
+import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_DECISION_TEXT, castSpeechQuotes, inheritedCastNarrator, normalizeCastPreviewText, parseCastSpeech, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
+
+export async function castVoiceRequest(path, options) {
+  const response = await fetch(`/api/v1${path}`, { credentials: 'include', ...options });
+  if (response.ok) return response;
+  const details = await response.json().catch(() => null);
+  throw new Error(typeof details?.error === 'string' ? details.error : `Lumiverse returned HTTP ${response.status}.`);
+}
+
+const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(response => response.json());
+const abortError = () => new DOMException('Playback stopped', 'AbortError');
+const rejectedVoice = /\b(?:unknown|invalid|unsupported|unrecognized)\s+voice\b|\bvoice(?:[_ -]id)?[_ -](?:not[_ -]found|does not exist)\b|\bvoice[^\n]{0,90}\b(?:not found|does not exist|is invalid|is not supported)\b/i;
+
+export function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback, decisionFeedback }) {
+  let audioContext, session, confirmation;
+  const forwarded = new WeakSet();
+  const AudioEngine = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+
+  function stop() {
+    const job = session;
+    session = null;
+    if (job) { job.unmark(); job.controller.abort(); }
+    confirmation?.dismiss();
+    confirmation = null;
+  }
+
+  function unlock() {
+    audioContext ??= new AudioEngine();
+    // Start resuming synchronously, while the speaker click still has activation.
+    const ready = audioContext.resume();
+    ready.catch(() => {});
+    return ready;
+  }
+
+  async function playClip(blob, volume, signal) {
+    const buffer = await audioContext.decodeAudioData(await blob.arrayBuffer());
+    signal.throwIfAborted();
+    const source = audioContext.createBufferSource(), gain = audioContext.createGain();
+    source.buffer = buffer;
+    gain.gain.value = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : .8;
+    source.connect(gain).connect(audioContext.destination);
+    await new Promise((resolve, reject) => {
+      const abort = () => { source.stop(); reject(abortError()); };
+      source.onended = () => { signal.removeEventListener('abort', abort); source.disconnect(); gain.disconnect(); resolve(); };
+      signal.addEventListener('abort', abort, { once: true });
+      source.start();
+    });
+  }
+
+  async function synthesize(item, speed, signal) {
+    const response = await castVoiceRequest('/tts/synthesize', {
+      method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+      headers: { 'Content-Type': 'application/json', Accept: 'audio/*' },
+      body: JSON.stringify({ connectionId: item.connectionId, voice: item.voice, text: item.text,
+        parameters: { ...(Number.isFinite(speed) ? { speed } : {}), ...item.parameters } }),
+    });
+    const clip = await response.blob();
+    if (!clip.size || clip.type && !clip.type.startsWith('audio/')) throw new Error('The TTS connection returned no audio.');
+    return clip;
+  }
+
+  async function synthesizeCastSegment(item, speed, signal, unavailableVoices) {
+    if (item.fallbackVoice === undefined) return synthesize(item, speed, signal);
+    const key = JSON.stringify([item.connectionId, item.voice]);
+    if (!unavailableVoices.has(key)) {
+      try { return await synthesize(item, speed, signal); }
+      catch (error) {
+        if (signal.aborted || !rejectedVoice.test(error.message)) throw error;
+        unavailableVoices.add(key);
+      }
+    }
+    return synthesize({ ...item, voice: item.fallbackVoice }, speed, signal);
+  }
+
+  function markButton(button) {
+    if (!button) return () => {};
+    const label = button.getAttribute('aria-label');
+    const title = button.getAttribute('title');
+    const stopLabel = 'Stop Cast Voices';
+    button.dataset.sceCastPlaying = '';
+    button.setAttribute('aria-label', stopLabel);
+    button.setAttribute('title', stopLabel);
+    return () => {
+      delete button.dataset.sceCastPlaying;
+      for (const [key, value] of [['aria-label', label], ['title', title]]) {
+        if (button.getAttribute(key) !== stopLabel) continue;
+        if (value === null) button.removeAttribute(key); else button.setAttribute(key, value);
+      }
+    };
+  }
+
+  function forward(button, chatId) {
+    if (!button?.isConnected || context()?.chatId !== chatId) return;
+    forwarded.add(button);
+    try { button.click(); } finally { forwarded.delete(button); }
+  }
+
+  async function run(job, ready, { automatic = false, preview, expectedContent } = {}) {
+    const { chatId, messageId, button, controller, routing } = job;
+    const signal = controller.signal;
+    const settingsPromise = requestJson('/settings/voiceSettings', AbortSignal.any([signal, AbortSignal.timeout(5000)]))
+      .then(setting => setting.value).catch(() => null);
+    const parts = [];
+    try {
+      const message = preview ? null : await readMessage(chatId, messageId, signal, automatic || !routing.profile.narrator);
+      job.message = message;
+      signal.throwIfAborted();
+      if (!preview && (!message || automatic && (message.hasAudio || message.content !== expectedContent))) {
+        if (!automatic) forward(button, chatId);
+        return;
+      }
+      const hostSettings = await settingsPromise;
+      signal.throwIfAborted();
+      if (automatic && (!hostSettings?.ttsEnabled || hostSettings.ttsAutoPlay)) return;
+      let narrator;
+      if (!preview && !routing.profile.narrator) {
+        const choices = [message.chatNarrator, hostSettings?.narrationVoice].map(readCastVoiceRef).filter(Boolean);
+        let connections = routing.connections;
+        if (choices.some(choice => !connections.some(connection => connection.id === choice.connectionId))) {
+          connections = await ctx.connections.list({ kind: 'tts' }).catch(() => connections);
+        }
+        narrator = inheritedCastNarrator(routing.profile, connections, ...choices);
+      }
+      signal.throwIfAborted();
+      const speechRules = hostSettings?.speechDetectionRules;
+      const segments = preview ? null : parseCastSpeech(message.content, routing.characters, speechRules).segments;
+      const validPlan = plan => plan.length > 0 && plan.length <= 80 && plan.every(item => item.text.length <= 5000);
+      const options = { ...routing, narrator, speechRules, segments };
+      let plan = preview ? [{ connectionId: routing.connection.id, ...preview }] : planCastSpeech(message.content, options);
+      if (!validPlan(plan)) {
+        if (!automatic) forward(button, chatId);
+        return;
+      }
+      if (!preview && message.hasAudio && !await confirmReplacement(signal)) return;
+      signal.throwIfAborted();
+      // Uses Lumiverse's live Media permission check and stops any native playback.
+      ctx.tts.stop();
+      await Promise.race([ready, new Promise((_, reject) => {
+        const resumeTimeout = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+        if (resumeTimeout.aborted) reject(resumeTimeout.reason);
+        else resumeTimeout.addEventListener('abort', () => reject(resumeTimeout.reason), { once: true });
+      })]);
+      signal.throwIfAborted();
+      if (!preview && routing.useDecision) {
+        const started = performance.now();
+        const quotes = castSpeechQuotes(segments);
+        const cast = new Map(routing.characters.filter(({ role }) => role === 'main' || role === 'npc').map(character => [character.id, character]));
+        let outcome = !quotes.length ? 'no_quotes' : !routing.decisionAvailable ? 'unavailable' : !cast.size ? 'no_cast'
+          : message.content.length > MAX_CAST_DECISION_TEXT ? 'oversize' : '';
+        const result = outcome ? null : await decide(chatId, message, routing.speakerConnectionId, signal);
+        signal.throwIfAborted();
+        outcome ||= result?.outcome ?? 'failed';
+        let matched = 0;
+        if (result?.attributions && Object.keys(result.attributions).length) {
+          const attributedSegments = segments.map(segment => {
+            const speaker = segment.action === 'speech' && segment.quoteIndex !== undefined
+              ? cast.get(result.attributions[segment.quoteIndex]) : undefined;
+            if (!speaker) return segment;
+            matched++;
+            return { ...segment, speaker };
+          });
+          const attributedPlan = planCastSpeech(message.content, { ...options, segments: attributedSegments });
+          if (validPlan(attributedPlan)) plan = attributedPlan;
+          else { outcome = 'audio_limit'; matched = 0; }
+        }
+        decisionFeedback({ outcome, matched, total: quotes.length, elapsedMs: performance.now() - started }, message);
+      }
+      const unavailableVoices = new Set();
+      const prepare = item => synthesizeCastSegment(item, hostSettings?.ttsSpeed, signal, unavailableVoices)
+        .then(clip => ({ clip }), error => ({ error }));
+      let pending = prepare(plan[0]);
+      for (let i = 0; i < plan.length; i++) {
+        const { clip, error } = await pending;
+        if (error) throw error;
+        signal.throwIfAborted();
+        if (i + 1 < plan.length) pending = prepare(plan[i + 1]);
+        await playClip(clip, hostSettings?.ttsVolume, signal);
+        parts.push(clip);
+      }
+      if (preview) return;
+      const current = await readMessage(chatId, messageId, signal, true);
+      if (!current || current.content !== message.content || current.swipe_id !== message.swipe_id
+        || current.hasAudio !== message.hasAudio || current.audioId !== message.audioId) return;
+      signal.throwIfAborted();
+      const form = new FormData();
+      form.append('chatId', chatId);
+      form.append('messageId', messageId);
+      form.append('swipeId', String(message.swipe_id));
+      parts.forEach((part, index) => form.append('segment', part, `cast-${index}`));
+      await castVoiceRequest('/tts/save-message-audio', { method: 'POST', body: form, signal });
+    } catch (error) {
+      if (!signal.aborted) {
+        controller.abort();
+        feedback(`Cast Voices: ${error.message ?? error}`, messageId);
+        if (!parts.length && !automatic && /connection not found|unknown TTS provider/i.test(error.message)) forward(button, chatId);
+      }
+    } finally {
+      if (session === job) { job.unmark(); session = null; }
+    }
+  }
+
+  function confirmReplacement(signal) {
+    if (!ctx.ui.showModal) return Promise.resolve(window.confirm('Regenerate the saved audio with Cast Voices?'));
+    return new Promise(resolve => {
+      const modal = ctx.ui.showModal({ title: 'Regenerate audio with Cast Voices' });
+      confirmation = modal;
+      let approved = false;
+      const close = () => modal.dismiss();
+      const copy = document.createElement('p');
+      copy.textContent = 'Replace the saved audio for this reply with the current cast voices?';
+      const actions = document.createElement('div');
+      actions.className = 'sce-actions';
+      for (const [label, approve] of [['Cancel', false], ['Regenerate Audio', true]]) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = approve ? 'sce-button sce-primary' : 'sce-button'; button.textContent = label;
+        button.addEventListener('click', () => { approved = approve; close(); });
+        actions.append(button);
+      }
+      modal.root.append(copy, actions);
+      modal.onDismiss(() => {
+        signal.removeEventListener('abort', close);
+        if (confirmation === modal) confirmation = null;
+        resolve(approved && !signal.aborted);
+      });
+      signal.addEventListener('abort', close, { once: true });
+    });
+  }
+
+  function start(routing, { button, messageId, preview, automatic = false, expectedContent }) {
+    stop();
+    if (!preview) feedback('', messageId);
+    const ready = unlock();
+    const job = { chatId: routing.chatId, routing, button, messageId, preview: Boolean(preview), controller: new AbortController(), unmark: markButton(button) };
+    session = job;
+    return run(job, ready, { preview, automatic, expectedContent });
+  }
+
+  function click(event) {
+    const routing = context();
+    if (event.isTrusted && AudioEngine && routing?.autoPlay && audioContext?.state !== 'running') unlock();
+    const button = event.target?.closest?.('button[aria-pressed]');
+    if (!button || forwarded.has(button) || !button.hasAttribute('title')
+      || !button.querySelector('svg.lucide-volume2, svg.lucide-volume-2') || button.getAttribute('aria-pressed') === 'true') return;
+    const messageId = ctx.dom.getMessageId?.(button);
+    if (!AudioEngine || !messageId || !routing || !ctx.messages.getContent(messageId)?.trim()) return;
+    const message = ctx.messages.getRecent(200).find(item => item.id === messageId);
+    if (message?.is_user || message?.is_system || message?.hidden || message?.extra?.hidden || button.closest('[data-part="user"], [data-part="streaming"]')) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (session?.messageId === messageId) { stop(); return; }
+    void start(routing, { messageId, button }).catch(error => feedback(error.message, messageId));
+  }
+
+  document.addEventListener('click', click, true);
+  const unsubscribe = ctx.tts.subscribe?.(speaking => { if (speaking && session) stop(); });
+  return {
+    preview(routing, voice, text) {
+      if (!AudioEngine) return Promise.reject(new Error('Audio preview is unavailable in this browser.'));
+      return start(routing, { preview: { voice, text: normalizeCastPreviewText(text) || DEFAULT_CAST_PREVIEW_TEXT } });
+    },
+    stopPreview() { if (session?.preview) stop(); },
+    autoPlay(payload) {
+      const routing = context();
+      if (routing?.autoPlay && payload?.chatId === routing.chatId && payload.messageId && typeof payload.content === 'string'
+        && payload.generationType !== 'impersonate' && !payload.impersonateDraft && !payload.error && audioContext?.state === 'running' && !session) {
+        void start(routing, { messageId: payload.messageId, automatic: true, expectedContent: payload.content }).catch(error => feedback(error.message, payload.messageId));
+      }
+    },
+    messageChanged(type, payload) {
+      if (!session?.messageId || session.messageId !== (payload.messageId ?? payload.message?.id)) return;
+      if (type === 'MESSAGE_DELETED' || type === 'MESSAGE_SWIPED' || type === 'SWIPE_EDITED') stop();
+      else if (type === 'MESSAGE_EDITED' && session.message && payload.message &&
+        (payload.message.content !== session.message.content || (payload.message.swipe_id ?? 0) !== session.message.swipe_id)) stop();
+    },
+    stop,
+    destroy() { document.removeEventListener('click', click, true); unsubscribe?.(); stop(); audioContext?.close().catch(() => {}); },
+  };
+}

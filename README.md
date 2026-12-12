@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.8.4** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.9.1** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.8.4.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.9.1.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode, then select **Save Settings**. Without a selection, the host's default connection is used.
@@ -51,6 +51,25 @@ Deleting a chat automatically removes its tracking profile, including saved stat
 - The widget matches Image Browser's **48 × 48** footprint and **32 × 32** artwork. A purple/indigo/cyan book with a gold bookmark stays colorful in every state; its small indicator is amber for setup, cyan while processing, green when ready and rose with an exclamation mark for attention. Keyboard focus remains visible and reduced-motion settings disable the indicator pulse and hover transition.
 
 “Private” means omitted from ordinary replies and the default snapshot. The model receives private state, the user can inspect it, and Lumiverse's prompt inspection can show the injected block. It is not encryption. The tracker is instructed to classify private facts correctly, but extraction accuracy still depends on the selected model.
+
+## Cast Voices
+
+1. Grant SCE **Media** permission and enable text-to-speech in Lumiverse so replies show the speaker icon. Create a TTS connection in Lumiverse if needed.
+2. In the Story Continuity drawer, enable **Use Cast Voices in this chat** and select a connection under **TTS settings**. Open **Voice library** to search the Female, Male, and Other / Unspecified lists, enable voices with the checkboxes, or add a custom voice ID. The speaker icon previews one voice at a time and becomes a stop icon while active. Edit **Preview text** to audition your own sentence across chats, or use **Reset to default**. OpenVox voices are available for the model configured on the connection.
+3. Set the defaults for narrator, main character, and NPC voices. **Follow Lumiverse narrator** uses the chat's Lumiverse narrator override or the global narrator setting, including its own TTS connection. **Default NPC voice** is used for unassigned NPCs and clearly attributed new speakers. It inherits the main character default when unset. Dialogue without a clear speaker uses the main character default. Each profile in **Continuity snapshot** can choose an enabled voice.
+4. Use the existing speaker icon on an assistant reply. SCE identifies explicit speaker attributions in quotes, sends the passages through the selected connection, and saves the completed audio to that swipe. Use the message's audio player to replay it, or the speaker icon to regenerate it with the current choices. **Auto-play Cast Voices** uses its own setting. Turn off Lumiverse’s **Auto-play responses** before using it, and interact with the chat once to enable browser audio.
+
+Chats with the same character card share **TTS settings** and the **Voice Library**. Cast Voices enablement, auto-play, and individual main character and NPC assignments are per chat and inherit on a fork. Group chats keep their own TTS settings and library. Preview text is saved per user. **Export Initial Setup** contains the portable story profile. Cast Voices works with Lumiverse hosts that expose message reading, TTS connection listing, and Media controls to extensions. The current integration uses the speaker icon in the Bubble and Minimal chat layouts.
+
+An existing voice assignment still uses its saved ID on the same connection and model when hidden from the library. The selector shows the voice name or ID followed by **hidden from library**. If the provider rejects the assigned voice ID, playback tries the role default.
+
+Choose **Voice Library Match** under **Default NPC voice** to match tracked NPCs to enabled voices on the selected connection and model. SCE uses the NPC’s recorded gender and prefers a matching voice that nobody else in the chat is using. If every matching voice is taken, it reuses one. NPCs with unknown gender or no match use the main character default. Individual voice assignments take priority.
+
+**Speaker detection** defaults to **Local**. To help identify speakers in less explicitly attributed replies, grant SCE **Decisions** permission and select **Local + Decision** under **Cast Voices → TTS settings**. Choose a **Speaker Decision connection** or use Lumiverse’s default. These choices follow the TTS settings scope and work independently of Jev-assisted tracker retrieval.
+
+**Local + Decision** sends the cleaned reply and tracked cast names in a single batch covering every spoken quote. Confident Decision matches take precedence. Each remaining quote uses local detection, and unattributed dialogue uses the main character default. If the batch fails, exceeds the request limits, or takes more than three seconds, playback uses local detection throughout. The playback summary shows how many quotes used Decision and local attribution, how long the request took, and any fallback reason. Turn off **Show playback summary in chat** under **TTS settings** to see it only in the Story Continuity drawer.
+
+SCE caches recent accepted matches for the same reply and swipe so voice changes can reuse them. Voice previews and replay of saved audio require no attribution call.
 
 ## Original setup import/export
 

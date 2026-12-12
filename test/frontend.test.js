@@ -3,9 +3,10 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { setup } from "../src/frontend.js";
 import { publicTrackerSnapshot } from "../src/schemas.js";
+import { DEFAULT_CAST_PREVIEW_TEXT } from "../src/cast-voices.js";
 import { fixtureState } from "./fixtures.js";
 
-function mountHarness(native = false) {
+function mountHarness(native = false, extensions = {}) {
   const dom = new JSDOM("<!doctype html><html><body><main></main></body></html>", { url: "http://localhost" });
   const before = { window: globalThis.window, document: globalThis.document };
   globalThis.window = dom.window; globalThis.document = dom.window.document;
@@ -35,11 +36,12 @@ function mountHarness(native = false) {
   const ctx = { components, ui: { registerDrawerTab: options => { assert.equal(options.shortName, "Story Continuity"); return tab; },
     createFloatWidget() { const root = document.createElement("div"); document.body.append(root); const widget = { root, destroy() { root.remove(); }, onDragEnd() { return () => {}; } }; widgets.push(widget); return widget; } },
     dom: { addStyle: css => { const style = document.createElement("style"); style.textContent = css; document.head.append(style); return () => style.remove(); },
+      getMessageId: target => target.closest('[data-message-id]')?.dataset.messageId ?? null,
       findMessageElement: id => bubbles.get(id) ?? null,
       inject(target, html) { const wrapper = document.createElement("div"); wrapper.innerHTML = html; target.append(wrapper); injections.push(wrapper); return wrapper; },
       uninject: wrapper => wrapper.remove(), cleanup() {} },
     sendToBackend: payload => sent.push(payload), onBackendMessage: handler => { backend = handler; return () => {}; },
-    events: { on: (name, handler) => { events.set(name, handler); return () => {}; } }, getActiveChat: () => ({ chatId: "chat" }), ready() {}, uploads: { pickFile: async () => [] } };
+    events: { on: (name, handler) => { events.set(name, handler); return () => {}; } }, getActiveChat: () => ({ chatId: "chat" }), ready() {}, uploads: { pickFile: async () => [] }, ...extensions };
   const destroy = setup(ctx);
   const status = overrides => backend({ type: "story_status", chatId: "chat",
     code: "active", level: "green", text: "Story continuity is current.", revision: 2, lastRevisionAt: "2026-10-13T16:00:00Z", snapshot: publicTrackerSnapshot(fixtureState()), canImport: true, canExport: true, canBegin: false, ...overrides,
@@ -49,6 +51,435 @@ function mountHarness(native = false) {
   return { dom, ctx, sent, status, backend: payload => backend(payload), events, button, mounts, destroyed, widgets, injections, message, activated: () => activated,
     restore: () => { destroy(); dom.window.close(); globalThis.window = before.window; globalThis.document = before.document; } };
 }
+
+async function waitForCast(predicate) {
+  for (let i = 0; i < 40 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve));
+  assert(predicate(), 'timed out waiting for Cast Voices');
+}
+
+function mockCastAudio(t, start = source => queueMicrotask(() => source.onended())) {
+  const before = globalThis.AudioContext;
+  globalThis.AudioContext = class {
+    state = 'running';
+    destination = {};
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    decodeAudioData() { return Promise.resolve({}); }
+    createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
+    createBufferSource() {
+      return { connect(gain) { return gain; }, disconnect() {}, start() { start(this); }, stop() { queueMicrotask(() => this.onended()); } };
+    }
+  };
+  t.after(() => { globalThis.AudioContext = before; });
+}
+
+function castSpeaker(h, messageId, iconClass = 'lucide-volume2') {
+  const speaker = document.createElement('button');
+  speaker.innerHTML = `<svg class="lucide ${iconClass}"></svg>`;
+  speaker.title = 'Play with TTS'; speaker.setAttribute('aria-label', 'Play with TTS'); speaker.setAttribute('aria-pressed', 'false');
+  const bubble = h.message(messageId); bubble.dataset.messageId = messageId; bubble.append(speaker);
+  return speaker;
+}
+
+test('Cast Voices uses the existing speaker click, and saves ordered clips to the verified swipe', async t => {
+  let started = 0, nativeClicks = 0, nativeAutoPlay = false, rejectBella = false;
+  mockCastAudio(t, source => { started++; queueMicrotask(() => source.onended()); });
+  const text = 'The door clicked. “I’ll watch,” Mara said. “Keep going,” Ellis said.';
+  const message = { id: 'reply', content: text, is_user: false, swipe_id: 2 };
+  const calls = [], voices = [{ id: 'heart', name: 'Heart' }, { id: 'michael', name: 'Michael' }, { id: 'bella', name: 'Bella' }];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, body: options?.body });
+    if (url.endsWith('/voices')) return Response.json({ voices });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true, ttsAutoPlay: nativeAutoPlay, ttsVolume: 0.8 } });
+    if (url.endsWith('/synthesize')) {
+      if (rejectBella && JSON.parse(options.body).voice === 'bella') return Response.json({ error: 'Voice bella not found' }, { status: 400 });
+      return new Response(new Blob(['fake audio'], { type: 'audio/mpeg' }));
+    }
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 2 });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'local', name: 'OpenVox', provider: 'openvox_tts', model: 'kokoro', voice: 'michael' }] },
+    messages: { getContent: id => id === message.id ? message.content : null, getRecent: () => [message] },
+    tts: { stop() {} },
+  });
+  const waitFor = waitForCast;
+  try {
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+    const castVoices = { enabled: true, connectionId: 'local', profiles: [{ connectionId: 'local', model: 'kokoro', enabled: voices.map(voice => voice.id),
+      main: 'michael', narrator: 'heart', assignments: { 'npc:mara': 'bella' } }] };
+    h.status({ snapshot, castVoices, canUseCastVoices: true, castVoiceSettingsSource: 'card' });
+    await waitFor(() => !document.querySelector('button[aria-label="Voice library"]').disabled);
+    document.querySelector('button[aria-label="Voice library"]').click();
+    await waitFor(() => document.querySelector('[aria-label="Enable Bella"]'));
+    const profile = document.querySelector('[aria-label="Voice for Mara"]');
+    assert.equal(profile.value, 'bella');
+    const speaker = castSpeaker(h, 'reply', 'lucide-volume-2');
+    speaker.addEventListener('click', () => { nativeClicks++; });
+    speaker.click();
+    assert.equal(nativeClicks, 0);
+    assert.equal(speaker.getAttribute('aria-label'), 'Stop Cast Voices');
+    await waitFor(() => h.sent.some(entry => entry.type === 'story_cast_voice_message'));
+    const request = h.sent.find(entry => entry.type === 'story_cast_voice_message');
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: request.requestId, message: { ...message, hasAudio: false, audioId: null } });
+    await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(started, 5);
+    assert(!h.sent.some(entry => entry.type === 'story_cast_voice_decide'));
+    assert.deepEqual(calls.filter(call => call.url.endsWith('/synthesize')).map(call => JSON.parse(call.body).voice), ['heart', 'bella', 'heart', 'michael', 'heart']);
+    const save = calls.find(call => call.url.endsWith('/save-message-audio')).body;
+    assert.equal(save.get('swipeId'), '2');
+    assert.equal(save.get('messageId'), 'reply');
+    assert.equal(save.getAll('segment').length, 5);
+
+    const synthesisCount = () => calls.filter(call => call.url.endsWith('/synthesize')).length;
+    const savedCount = () => calls.filter(call => call.url.endsWith('/save-message-audio')).length;
+    message.extra = { attachments: [{ type: 'audio', image_id: 'original', swipe_id: 2 }] };
+    window.confirm = () => false;
+    speaker.click();
+    await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(synthesisCount(), 5);
+    window.confirm = () => true;
+    speaker.click();
+    await waitFor(() => h.sent.filter(entry => entry.type === 'story_cast_voice_message').length === 2);
+    const regenerate = h.sent.filter(entry => entry.type === 'story_cast_voice_message').at(-1);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: regenerate.requestId, message: { ...message, hasAudio: true, audioId: 'replaced-by-another-session' } });
+    await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(synthesisCount(), 10);
+    assert.equal(savedCount(), 1, 'a regeneration must not overwrite audio that changed while playing');
+
+    nativeAutoPlay = true;
+    h.status({ snapshot, castVoices: { ...castVoices, autoPlay: true }, canUseCastVoices: true });
+    h.events.get('GENERATION_ENDED')({ chatId: 'chat', messageId: 'reply', content: text });
+    await waitFor(() => h.sent.filter(entry => entry.type === 'story_cast_voice_message').length === 3);
+    const automatic = h.sent.filter(entry => entry.type === 'story_cast_voice_message').at(-1);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: automatic.requestId, message: { ...message, hasAudio: false, audioId: null } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(synthesisCount(), 10, 'Lumiverse autoplay takes priority');
+
+    document.querySelector('[aria-label="Enable Bella"]').click();
+    const currentProfile = document.querySelector('[aria-label="Voice for Mara"]');
+    assert.equal(currentProfile.value, 'bella');
+    assert.equal(currentProfile.selectedOptions[0].textContent, 'Bella · hidden from library');
+    assert.equal(h.sent.at(-1).scope, 'card');
+    assert.equal(h.sent.at(-1).settings.profiles[0].assignments['npc:mara'], 'bella');
+    voices.splice(voices.findIndex(voice => voice.id === 'bella'), 1);
+    h.button('Refresh voices').click();
+    await waitFor(() => currentProfile.selectedOptions[0].textContent === 'bella · hidden from library');
+    window.confirm = () => true;
+    const synthesizeVoices = () => calls.filter(call => call.url.endsWith('/synthesize')).map(call => JSON.parse(call.body).voice);
+    for (const rejected of [false, true]) {
+      rejectBella = rejected;
+      const from = synthesisCount(), previousReads = h.sent.filter(entry => entry.type === 'story_cast_voice_message').length;
+      speaker.click();
+      await waitFor(() => h.sent.filter(entry => entry.type === 'story_cast_voice_message').length === previousReads + 1);
+      const request = h.sent.filter(entry => entry.type === 'story_cast_voice_message').at(-1);
+      h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: request.requestId,
+        message: { ...message, hasAudio: true, audioId: 'original' } });
+      await waitFor(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+      assert.deepEqual(synthesizeVoices().slice(from), rejected ? ['heart', 'bella', 'michael', 'heart', 'michael', 'heart']
+        : ['heart', 'bella', 'heart', 'michael', 'heart']);
+      assert.equal(currentProfile.value, 'bella');
+    }
+    document.querySelector('[aria-label="Use Cast Voices in this chat"]').click();
+    speaker.click();
+    assert.equal(nativeClicks, 1);
+  } finally {
+    h.restore();
+  }
+});
+
+test('Decision can correct local speakers and playback reports partial matches and deadline fallback', async t => {
+  mockCastAudio(t);
+  const content = 'Ada looks at Mara. “Do we go now?” Mara answered, “Wait here.”';
+  const message = { id: 'reply', content, swipe_id: 2, hasAudio: false, audioId: null };
+  const synthesis = [];
+  let speechDetectionRules;
+  const decisionDeadlines = [], realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms !== 3000) return realTimeout(ms);
+    const controller = new AbortController();
+    decisionDeadlines.push(controller);
+    return controller.signal;
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/voices')) return Response.json({ voices: [
+      { id: 'narrator', name: 'narrator' }, { id: 'main', name: 'main' }, { id: 'npc', name: 'npc', gender: 'female' },
+      { id: 'disabled', name: 'Disabled', gender: 'female' },
+    ] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { speechDetectionRules } });
+    if (url.endsWith('/synthesize')) {
+      synthesis.push(JSON.parse(options.body));
+      return new Response(new Blob(['audio'], { type: 'audio/mpeg' }));
+    }
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 2 });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cast', model: 'kokoro', voice: 'main' }] },
+    messages: { getContent: () => message.content, getRecent: () => [message] }, tts: { stop() {} },
+  });
+  try {
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc', gender: 'Woman' });
+    const castVoices = { enabled: true, connectionId: 'cast', profiles: [
+      { connectionId: 'cast', model: 'kokoro', enabled: ['narrator', 'main', 'npc'], narrator: 'narrator', main: 'main', npc: 'npc' },
+    ] };
+    h.status({ canUseCastVoices: true, snapshot, castVoices, retrievalInfo: { available: true } });
+    h.backend({ type: 'story_retrieval_connections', connections: [{ id: 'speaker-profile', name: 'Jev for playback' }] });
+    const npcDefault = document.querySelector('[aria-label="Default NPC voice"]');
+    await waitForCast(() => npcDefault.value === 'npc' && [...npcDefault.options].some(option => option.textContent === 'npc'));
+    npcDefault.value = [...npcDefault.options].find(option => option.textContent === 'Voice Library Match').value;
+    npcDefault.dispatchEvent(new window.Event('change'));
+    const npcSave = h.sent.at(-1);
+    assert.equal(npcSave.scope, 'card');
+    assert.equal(npcSave.settings.profiles[0].npcAutoMatch, true);
+    assert.equal(npcSave.settings.profiles[0].npc, '');
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: npcSave.requestId, settings: npcSave.settings });
+    assert.equal(document.querySelector('[aria-label="Voice for Mara"]').parentElement.nextElementSibling.textContent, 'Auto-matched · npc');
+    const mode = document.querySelector('[aria-label="Speaker detection"]');
+    const connection = document.querySelector('[aria-label="Speaker Decision connection"]');
+    assert.equal(mode.value, 'local');
+    assert(connection.closest('[hidden]'));
+    mode.value = 'decision';
+    mode.dispatchEvent(new window.Event('change'));
+    assert.equal(connection.closest('[hidden]'), null);
+    connection.value = 'speaker-profile';
+    connection.dispatchEvent(new window.Event('change'));
+    const save = h.sent.filter(entry => entry.type === 'story_save_cast_voices').at(-1);
+    assert.equal(save.settings.speakerMode, 'decision');
+    assert.equal(save.settings.speakerConnectionId, 'speaker-profile');
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: save.requestId, settings: save.settings });
+
+    const requests = type => h.sent.filter(entry => entry.type === type);
+    const speaker = castSpeaker(h, 'reply');
+    speaker.click();
+    assert.equal(speaker.getAttribute('aria-label'), 'Stop Cast Voices');
+    await waitForCast(() => requests('story_cast_voice_decide').length === 1);
+    const request = requests('story_cast_voice_decide')[0];
+    assert.equal(request.connectionId, 'speaker-profile');
+    assert.equal(request.swipeId, 2);
+    assert.equal(synthesis.length, 0);
+    const answer = { type: 'story_cast_voice_decision_result', chatId: 'chat', outcome: 'evaluated', attributions: { [content.indexOf('“Do we go now?')]: 'char:ada' } };
+    h.backend({ ...answer, requestId: request.requestId });
+    await waitForCast(() => requests('story_cast_voice_message').length === 1);
+    const read = requests('story_cast_voice_message')[0];
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read.requestId, message });
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.deepEqual(synthesis.map(entry => entry.voice), ['narrator', 'main', 'narrator', 'npc']);
+    const summary = () => speaker.parentElement.querySelector('[data-sce-decision-summary]')?.textContent;
+    assert.match(summary(), /Decision matches 1\/2 quotes · Local fallback 1 · [\d.]+ s/);
+    const showSummary = document.querySelector('[aria-label="Show playback summary in chat"]');
+    assert.equal(showSummary.closest('details').querySelector('summary').textContent, 'TTS settings');
+    assert.equal(showSummary.checked, true);
+    const drawerSummary = () => showSummary.closest('section').querySelector('[role="status"]').textContent;
+    const firstSummary = summary();
+    assert.equal(drawerSummary(), firstSummary);
+    showSummary.click();
+    assert.equal(summary(), undefined);
+    assert.equal(drawerSummary(), firstSummary);
+    const hidden = requests('story_save_cast_voices').at(-1);
+    assert.equal(hidden.settings.showPlaybackSummaryInChat, false);
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: hidden.requestId, settings: hidden.settings });
+    h.status({ canUseCastVoices: true, snapshot, castVoices: hidden.settings, retrievalInfo: { available: true } });
+    assert.equal(showSummary.checked, false);
+
+    speaker.click();
+    await waitForCast(() => requests('story_cast_voice_decide').length === 2);
+    assert.equal(synthesis.length, 4);
+    decisionDeadlines[1].abort();
+    const timedOut = requests('story_cast_voice_decide')[1];
+    assert.equal(requests('story_cast_voice_decision_cancel').at(-1).requestId, timedOut.requestId);
+    h.backend({ ...answer, requestId: timedOut.requestId });
+    await waitForCast(() => requests('story_cast_voice_message').length === 2);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: requests('story_cast_voice_message')[1].requestId, message });
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.deepEqual(synthesis.slice(4).map(entry => entry.voice), ['narrator', 'npc', 'narrator', 'npc']);
+    assert.equal(summary(), undefined);
+    assert.match(drawerSummary(), /Decision matches 0\/2 quotes · Local fallback 2 · Decision timed out/);
+    showSummary.click();
+    assert.equal(summary(), drawerSummary());
+    assert.equal(requests('story_save_cast_voices').at(-1).settings.showPlaybackSummaryInChat, true);
+
+    speaker.click();
+    await waitForCast(() => requests('story_cast_voice_decide').length === 3);
+    speaker.click();
+    h.backend({ ...answer, requestId: requests('story_cast_voice_decide')[2].requestId });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests('story_cast_voice_decision_cancel').length, 2);
+    assert.equal(synthesis.length, 8);
+    assert.equal(summary(), undefined);
+
+    speechDetectionRules = { quoted: 'narration' };
+    speaker.click();
+    await waitForCast(() => requests('story_cast_voice_message').length === 3);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: requests('story_cast_voice_message')[2].requestId, message });
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(requests('story_cast_voice_decide').length, 3);
+    assert.equal(synthesis.at(-1).voice, 'narrator');
+    assert.match(summary(), /No spoken quotes/);
+  } finally {
+    h.restore();
+  }
+});
+
+test('followed narration synthesizes on its Lumiverse connection while dialogue uses the Cast Voices connection', async t => {
+  mockCastAudio(t);
+  const content = 'The door clicked. “I’ll watch,” Ada said. “Wait,” Ellis said.';
+  const message = { id: 'reply', content, is_user: false, swipe_id: 0, hasAudio: false, audioId: null,
+    chatNarrator: { connectionId: 'cloud', voice: '', parameters: { speed: 0.9 } } };
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'main', name: 'Michael' }, { id: 'npc', name: 'Heart' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsSpeed: 1.1, narrationVoice: { connectionId: 'cast', voice: 'main' } } });
+    if (url.endsWith('/synthesize')) { calls.push(JSON.parse(options.body)); return new Response(new Blob(['audio'], { type: 'audio/mpeg' })); }
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 0 });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cast', model: 'kokoro', voice: 'main' }, { id: 'cloud', voice: 'narrator' }] },
+    messages: { getContent: () => content, getRecent: () => [message] }, tts: { stop() {} },
+  });
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'cast', profiles: [
+      { connectionId: 'cast', model: 'kokoro', narrator: '', main: 'main', npc: 'npc', enabled: ['main', 'npc'] },
+    ] } });
+    await waitForCast(() => document.querySelector('[aria-label="Default NPC voice"]').value === 'npc');
+    const speaker = castSpeaker(h, 'reply');
+    speaker.click();
+    const requests = () => h.sent.filter(payload => payload.type === 'story_cast_voice_message');
+    function respond(request) { h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: request.requestId, message }); }
+    await waitForCast(() => requests().length === 1);
+    respond(requests()[0]);
+    await waitForCast(() => requests().length === 2);
+    respond(requests()[1]);
+    await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+    assert.deepEqual(calls.map(({ connectionId, voice, parameters }) => [connectionId, voice, parameters.speed]), [
+      ['cloud', '', 0.9], ['cast', 'main', 1.1], ['cloud', '', 0.9], ['cast', 'npc', 1.1], ['cloud', '', 0.9],
+    ]);
+  } finally { h.restore(); }
+});
+
+test('the grouped library uses a Lumiverse modal and allows only one preview through synthesis, playback and dismissal', async t => {
+  const activeClips = [], pending = [];
+  mockCastAudio(t, source => activeClips.push(source));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/voices')) return Response.json({ voices: [
+      { id: 'bella', name: 'Bella', gender: 'female' }, { id: 'george', name: 'George', gender: 'male' }, { id: 'studio', name: 'Studio' },
+    ] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: {} });
+    if (!url.endsWith('/synthesize')) throw new Error(`Unexpected request ${url}`);
+    return new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+      pending.push({ signal: options.signal, body: JSON.parse(options.body), resolve: () => resolve(new Response(new Blob(['audio'], { type: 'audio/mpeg' }))) });
+    });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cast', model: 'kokoro', voice: 'bella' }] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const get = label => document.querySelector(`[aria-label="${label}"]`);
+  let modal;
+  h.ctx.ui.showModal = options => {
+    const root = document.createElement('div'); document.body.append(root);
+    let onDismiss;
+    modal = { root, onDismiss(fn) { onDismiss = fn; }, dismiss() { root.remove(); onDismiss(); } };
+    assert.equal(options.title, 'Voice library');
+    return modal;
+  };
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'cast' } });
+    await waitForCast(() => !get('Voice library').disabled);
+    assert.equal(get('Default NPC voice').closest('details').querySelector('summary').textContent, 'TTS settings');
+    assert(get('TTS connection').closest('details').contains(get('Default narrator voice')));
+    get('Voice library').click();
+    await waitForCast(() => get('Preview George'));
+    assert(modal.root.contains(get('Female voices')));
+    assert(get('Female voices').contains(get('Preview Bella')));
+    assert(get('Male voices').contains(get('Preview George')));
+    assert(get('Other / Unspecified voices').contains(get('Preview Studio')));
+    const sample = get('Preview text');
+    assert.equal(sample.value, DEFAULT_CAST_PREVIEW_TEXT);
+    const load = h.sent.find(entry => entry.type === 'story_cast_voice_preview_get');
+    h.backend({ type: 'story_cast_voice_preview_text', requestId: load.requestId, text: 'A quiet morning at the station.' });
+    assert.equal(sample.value, 'A quiet morning at the station.');
+    sample.value = 'The train leaves soon.';
+    sample.dispatchEvent(new window.Event('input'));
+    sample.dispatchEvent(new window.Event('change'));
+    const save = h.sent.at(-1);
+    assert.equal(save.type, 'story_cast_voice_preview_save');
+    assert.equal(save.chatId, undefined);
+    assert.equal(save.text, 'The train leaves soon.');
+    h.backend({ type: 'story_cast_voice_preview_text', requestId: save.requestId, text: save.text });
+    const enableBella = get('Enable Bella');
+    assert.equal(enableBella.type, 'checkbox');
+    assert.equal(enableBella.getAttribute('role'), null);
+    const bella = get('Preview Bella'), feedback = modal.root.querySelector('.sce-cast-preview-feedback');
+    const geometry = node => { const css = window.getComputedStyle(node); return [css.inlineSize, css.blockSize, css.display]; };
+    const idleButton = geometry(bella), idleFeedback = geometry(feedback);
+    assert.deepEqual(idleButton, ['30px', '30px', 'grid']);
+    assert.equal(idleFeedback[1], '30px');
+    assert.equal(bella.querySelectorAll('svg').length, 2);
+    bella.click();
+    assert(bella.hasAttribute('data-sce-preview-playing'));
+    assert.equal(get('Stop preview for Bella'), bella);
+    assert.deepEqual(geometry(bella), idleButton);
+    assert.deepEqual(geometry(feedback), idleFeedback);
+    assert(get('Preview George').disabled);
+    assert(get('Preview Studio').disabled);
+    get('Preview George').click();
+    await waitForCast(() => pending.length === 1);
+    assert.equal(pending[0].body.text, 'The train leaves soon.');
+    pending[0].resolve();
+    await waitForCast(() => activeClips.length === 1);
+    assert(get('Preview George').disabled);
+    activeClips[0].onended();
+    await waitForCast(() => !get('Preview George').disabled);
+    assert.deepEqual(geometry(bella), idleButton);
+    sample.value = '';
+    sample.dispatchEvent(new window.Event('input'));
+    get('Preview George').click();
+    await waitForCast(() => pending.length === 2);
+    assert.equal(pending[1].body.text, DEFAULT_CAST_PREVIEW_TEXT);
+    get('Stop preview for George').click();
+    assert(pending[1].signal.aborted);
+    assert.deepEqual(geometry(feedback), idleFeedback);
+    assert.equal(get('Preview Bella').disabled, false);
+    h.button('Reset to default').click();
+    assert.equal(sample.value, DEFAULT_CAST_PREVIEW_TEXT);
+    assert.equal(h.sent.at(-1).text, DEFAULT_CAST_PREVIEW_TEXT);
+    get('Preview Studio').click();
+    await waitForCast(() => pending.length === 3);
+    modal.dismiss();
+    assert(pending[2].signal.aborted);
+    assert.equal(get('Preview Studio'), null);
+  } finally { h.restore(); }
+});
+
+test('a voice catalog can populate and accept assignments before a connection has a saved default', async t => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    return Response.json({ voices: [{ id: 'custom-b', name: 'Voice B' }] });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cloud', name: 'Cloud', provider: 'elevenlabs', model: 'v2', voice: '' }] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+    uuid: { v4: () => 'host-cast-request-id' },
+  });
+  try {
+    h.status({ castVoices: { enabled: true, connectionId: 'cloud' }, canUseCastVoices: true });
+    for (let i = 0; i < 30 && document.querySelector('button[aria-label="Voice library"]').disabled; i++) await new Promise(resolve => setImmediate(resolve));
+    document.querySelector('button[aria-label="Voice library"]').click();
+    for (let i = 0; i < 30 && !document.querySelector('[aria-label="Enable Voice B"]'); i++) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/voices']);
+    document.querySelector('[aria-label="Enable Voice B"]').click();
+    assert.equal(h.sent.at(-1).requestId, 'host-cast-request-id');
+    assert.equal(h.sent.at(-1).settings.profiles[0].connectionId, 'cloud');
+    assert.deepEqual(h.sent.at(-1).settings.profiles[0].enabled, ['custom-b']);
+    assert.match(document.querySelector('[aria-label="Voice for Ada"]').closest('.sce-record').textContent, /Inherited · Voice B/);
+  } finally { h.restore(); }
+});
 
 for (const native of [false, true]) test(`drawer ${native ? "native" : "fallback"} controls show observable facts and hide private state`, () => {
   const h = mountHarness(native);
