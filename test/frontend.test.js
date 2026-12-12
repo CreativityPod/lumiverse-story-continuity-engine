@@ -507,12 +507,11 @@ for (const native of [false, true]) test(`Jev settings and unavailable saved Dec
     h.backend({ type: "story_retrieval_connections", connections: [{ id: "decision", name: "Jev profile" }] });
     assert.equal(connection.value, "saved-missing");
     connection.value = "decision"; connection.dispatchEvent(new window.Event("change"));
+    const saved = h.sent.at(-1);
+    assert.equal(saved.type, "story_save_config");
+    assert.deepEqual(saved.config, { retrievalConnectionId: "decision" });
     h.status({ config: { retrievalMode: "local", retrievalConnectionId: "" } });
-    assert.equal(mode.value, "jev"); assert.equal(connection.value, "decision");
-    h.button("Save Settings").click();
-    const saved = h.sent.at(-1).config;
-    assert.equal(saved.retrievalMode, "jev"); assert.equal(saved.retrievalConnectionId, "decision");
-    assert.equal(saved.connectionId, "");
+    assert.equal(mode.value, "local"); assert.equal(connection.value, "decision");
     h.button("Refresh Connections").click();
     assert.deepEqual(h.sent.slice(-2).map(message => message.type), ["story_get_connections", "story_get_retrieval_connections"]);
   } finally { h.restore(); }
@@ -596,14 +595,37 @@ test("shortened summary warnings use character names and disappear after a compl
   }
 });
 
-test("drawer preserves unsaved settings and sends one concrete settings payload", () => {
+test("tracker numeric edits autosave together and survive stale status updates", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const h = mountHarness();
   try {
-    h.status(); const tokens = document.querySelector('[aria-label="Maximum tracker output tokens"]');
+    h.status({ configRevision: 1 });
+    const tokens = document.querySelector('[aria-label="Maximum tracker output tokens"]');
+    const timeout = document.querySelector('[aria-label="Tracker timeout in seconds"]');
     assert.equal(tokens.value, "16384"); assert.equal(tokens.max, "32768");
-    assert.equal(document.querySelector('[aria-label="Tracker timeout in seconds"]').value, "300");
-    tokens.value = "32768"; tokens.dispatchEvent(new window.Event("change")); h.status({ revision: 3 }); assert.equal(tokens.value, "32768");
-    h.button("Save Settings").click(); const payload = h.sent.at(-1); assert.equal(payload.type, "story_save_config"); assert.equal(payload.config.maxTokens, 32768); assert.equal(payload.config.timeoutMs, 300000);
+    tokens.value = "32768"; tokens.dispatchEvent(new window.Event("change"));
+    timeout.value = "60"; timeout.dispatchEvent(new window.Event("change"));
+    h.status({ configRevision: 1 });
+    assert.equal(tokens.value, "32768");
+    assert.equal(timeout.value, "60");
+    assert.equal(h.button("Save Settings"), undefined);
+    t.mock.timers.tick(350);
+    const payload = h.sent.at(-1);
+    assert.equal(payload.type, "story_save_config");
+    assert.deepEqual(payload.config, { maxTokens: 32768, timeoutMs: 60000 });
+    h.backend({ type: "story_config_saved", requestId: payload.requestId, configRevision: 2,
+      config: { enabled: true, showStatusWidget: false, connectionId: "", outputMode: "auto", ...payload.config } });
+    h.status({ configRevision: 1 });
+    assert.equal(tokens.value, "32768");
+    assert.equal(timeout.value, "60");
+
+    const enabled = document.querySelector('[aria-label="Tracking enabled"]');
+    enabled.click();
+    const toggle = h.sent.at(-1);
+    assert.deepEqual(toggle.config, { enabled: false });
+    h.backend({ type: "story_action_result", requestId: toggle.requestId, ok: false, message: "Storage unavailable." });
+    assert.equal(enabled.checked, true);
+    assert.match(document.body.textContent, /Could not save tracker settings\. Storage unavailable/);
   } finally { h.restore(); }
 });
 
@@ -911,7 +933,8 @@ test("enabled floating widget is visible before a snapshot and updates through s
     assert.equal(h.widgets.length, 1); assert.equal(icon.dataset.state, "processing");
     h.status({ config: { showStatusWidget: true } }); assert.equal(icon.dataset.state, "active");
     const preference = document.querySelector('[aria-label="Show Widget"]'); preference.checked = false; preference.dispatchEvent(new window.Event("change"));
-    assert.equal(h.widgets[0].root.isConnected, false); assert.equal(h.sent.at(-1).showStatusWidget, false);
+    assert.equal(h.widgets[0].root.isConnected, false);
+    assert.deepEqual(h.sent.at(-1).config, { showStatusWidget: false });
   } finally { h.restore(); }
 });
 

@@ -1,13 +1,13 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.9.1** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.9.2** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.9.1.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.9.2.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
-4. Optionally select a tracker connection and structured-output mode, then select **Save Settings**. Without a selection, the host's default connection is used.
+4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
 
 Built entries are included; installation does not require npm or the development dependencies. Core tracking uses the Lumiverse extension APIs. Optional Jev retrieval requires a host exposing the Decision API (`decisions-v1`); it is off by default and falls back to local selection when unavailable. A public repository has not been created or published.
 
@@ -29,7 +29,7 @@ Turn updates include consecutive player messages and the recorded group speaker.
 
 Jev can bring additional saved characters, relationships, places, and objectives into roleplay prompts and tracker updates. It sends saved story state, including private details, and recent turn text to the configured Decision model. It only selects records. Core tracking uses local selection by default and falls back to it when Jev is unavailable.
 
-To enable Jev, use a Lumiverse host with the Decision API (`decisions-v1`), configure a Decision connection, and grant the extension **decisions** permission. In **Tracker settings → Connection settings**, set **Context retrieval** to **Jev-assisted selection**, choose a Decision connection or keep the default, then select **Save Settings**. [Retrieval details](ARCHITECTURE.md#jev-assisted-context-retrieval)
+To enable Jev, use a Lumiverse host with the Decision API (`decisions-v1`), configure a Decision connection, and grant the extension **decisions** permission. In **Tracker settings → Connection settings**, set **Context retrieval** to **Jev-assisted selection** and choose a Decision connection or keep the default. [Retrieval details](ARCHITECTURE.md#jev-assisted-context-retrieval)
 
 ## Drawer and widget
 
@@ -37,7 +37,7 @@ The drawer uses Lumiverse native switches, selects, numeric inputs, checkbox, an
 
 Deleting a chat automatically removes its tracking profile, including saved state, checkpoints and diagnostics, and clears that chat from the drawer. Removal starts immediately even when tracking is still running; a final cleanup after pending work prevents an already-started storage write from restoring the file. **Clean Unused Tracking Files** can remove older leftovers, for chats the host confirms are gone under the recorded owner. Opening a live chat establishes ownership for older tracking files. Cleanup retains files whose owner cannot be verified.
 
-- **Tracking enabled**, **Show Widget**, tracker connection, output mode, output budget, timeout, **Save Settings**, and **Refresh Connections**.
+- **Tracking enabled**, **Show Widget**, tracker connection, output mode, output budget, and timeout save automatically. Use **Refresh Connections** to reload the available connections.
 - Startup **Import Saved Setup** / **Create From Character Card** choices beneath the opening message, with matching drawer actions and running setup stages/elapsed time. Failure details remain in the drawer; inline controls show the available profile or paused status and offer **Retry Setup**. While a file picker or setup request is pending, both actions are disabled to avoid duplicate choices.
 - An observable snapshot of the world, characters/NPCs, public relationships, and recurring places.
 - **Fill Missing Age / Gender** extracts only missing age/gender from saved card sources. It leaves known values, scenes, identity prose and other tracking intact. It does not reread newly edited card definitions; use Refresh Card Profiles for a deliberate full refresh.
@@ -87,7 +87,7 @@ The secure-browser Save As API is used when available. Otherwise, **Download JSO
 - Original-source retrieval uses local keywords and topic matching, capped at eight excerpts and 6,000 serialized characters per update. Long passages are marked partial. Matching is conservative and may miss a relevant detail; it does not make an extra LLM call to search. Use **Refresh Card Profiles** for deliberate re-extraction when needed.
 - Schema 3 is the minimum supported story state. The engine resumes v1.8.2 checkpoints and imports its initial setup files directly. Stable participant data includes identity, disposition, preferences, relationship context, and boundaries. The starting scene is saved in the world and character baseline. **Fill Missing Age / Gender** can backfill unknown values from saved sources.
 - `story_continuity.state_v3` contains the full state. Use `story_continuity.public_v2` for observable JSON with age and gender, or `story_continuity.visual_text_v1` for ImageGen text. Update presets that read the retired `state_v1`, `state_v2`, or `public_v1` keys. The engine removes those variables when it checks a chat, including an imported chat when it is opened. Lumiverse hosts with chat variable history cleanup also remove the keys from saved swipe snapshots.
-- Tracker output supports 400–32,768 tokens (default 16,384). Timeout supports 5–300 seconds (default 300). Existing saved settings retain their chosen values; change them in the drawer and select **Save Settings** to use the new defaults in an existing installation. Original output and its one repair share a deadline, capped by the remaining 300-second reconciliation budget. Large existing chats can require another reprocess pass after that budget; completed checkpoints are retained.
+- Tracker output supports 400–32,768 tokens (default 16,384). Timeout supports 5–300 seconds (default 300). Original output and its one repair share a deadline, capped by the remaining 300-second reconciliation budget. Large existing chats can require another reprocess pass after that budget; completed checkpoints are retained.
 - **Auto**, **OpenAI-compatible JSON Schema**, **OpenAI Responses JSON Schema**, **Anthropic Tool**, **Google JSON Schema**, and **Plain JSON (prompt only)** are selectable. Auto selects a structured mode for recognized providers; other providers use prompt-only JSON. Quiet tracker requests clear narrative stop sequences and pin a resolved default connection. OpenAI mode uses Responses formatting when the selected preset requests it and is readable, otherwise Chat Completions formatting. Explicit Responses mode works without the additional host Presets permission. The drawer records the effective mode. Schemas enumerate entity aliases and permitted field paths; strict local validation owns cross-record dependencies, field bounds, role protection and provenance.
 - The engine records continuity. It does not autonomously simulate off-screen actions, forecast real weather, invent missing history, or replace the host's character definition.
 

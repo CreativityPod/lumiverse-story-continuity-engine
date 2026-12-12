@@ -23,7 +23,9 @@ const SETUP_STAGE_TEXT = { setup: "Preparing setup", reading: "Reading character
 export function setup(ctx) {
   const cleanups = [], mounts = [];
   const pendingActions = new Map();
-  let activeChatId, latestStatus = null, showPrivate = false, disposed = false, dirty = false, widget = null, widgetButton = null;
+  const pendingTrackerSettings = new Map();
+  let savedTrackerConfig, savedConfigRevision = -1, trackerSaveTimer;
+  let activeChatId, latestStatus = null, showPrivate = false, disposed = false, widget = null, widgetButton = null;
   let connectionOptions = [{ value: "", label: "Active default connection" }], pendingSetup = null, downloadText = null, cleanupToken = null;
   let retrievalConnectionOptions = [{ value: "", label: "Default Decision connection" }];
   let routeGeneration = 0, generationBusy = false, lastPrivateRevision = -1;
@@ -147,7 +149,7 @@ export function setup(ctx) {
   advanced.append(element("summary", "", "Advanced settings"), advancedBody);
   const field = (root, label, hint) => { const row = element("div", "sce-field"), slot = element("div"); row.append(element("label", "", label), slot); if (hint) row.append(element("div", "sce-hint", hint)); root.append(row); return slot; };
   const native = ["mountSelect", "mountSwitch", "mountCheckbox", "mountNumericInput", "mountBadge"].every(method => typeof ctx.components?.[method] === "function");
-  function control(kind, root, label, value, props = {}, onChange = () => { dirty = true; }) {
+  function control(kind, root, label, value, props, onChange) {
     const slot = field(root, label, props.hint);
     if (kind === "switch") slot.parentElement.classList.add("sce-toggle");
     if (native) {
@@ -165,33 +167,89 @@ export function setup(ctx) {
     const options = entries => { input.replaceChildren(); for (const entry of entries) { const option = element("option", "", entry.label); option.value = entry.value; input.append(option); } };
     if (kind === "select") options(props.options ?? []);
     const set = next => { if (kind === "switch" || kind === "checkbox") input.checked = next; else input.value = next; };
-    set(value); input.addEventListener("change", () => onChange(kind === "switch" || kind === "checkbox" ? input.checked : input.value)); slot.append(input);
+    set(value); input.addEventListener("change", () => onChange(kind === "switch" || kind === "checkbox" ? input.checked : kind === "number" ? input.valueAsNumber : input.value)); slot.append(input);
     return { get: () => kind === "switch" || kind === "checkbox" ? input.checked : kind === "number" ? Number(input.value) : input.value, set, options, disable: next => { input.disabled = next; } };
   }
-  const enabled = control("switch", settings, "Tracking enabled", true);
-  const widgetPreference = control("switch", settings, "Show Widget", true, {}, value => {
-    widgetConfig = { ...(widgetConfig ?? {}), showStatusWidget: value };
-    if (latestStatus) latestStatus.config.showStatusWidget = value;
-    if (!value) destroyWidget(); else updateWidget(latestStatus ?? { chatId: activeChatId, config: widgetConfig, code: "loading", text: "Loading chat continuity…" });
-    send({ type: "story_set_widget_visibility", showStatusWidget: value });
-  });
+  const editTrackerSetting = field => value => saveTrackerSetting(field, value);
+  const editTrackerNumber = (field, multiplier = 1) => value => {
+    if (value === null || value === "" || !Number.isFinite(Number(value))) { renderTrackerSettings(); return; }
+    saveTrackerSetting(field, Number(value) * multiplier, true);
+  };
+  const enabled = control("switch", settings, "Tracking enabled", true, {}, editTrackerSetting("enabled"));
+  const widgetPreference = control("switch", settings, "Show Widget", true, {}, editTrackerSetting("showStatusWidget"));
   const connectionSettings = element("details", "sce-details"), connectionBody = element("div", "sce-details-body");
   connectionSettings.append(element("summary", "", "Connection settings"), connectionBody); settings.append(connectionSettings);
-  const connection = control("select", connectionBody, "Tracker connection", "", { options: connectionOptions });
+  const connection = control("select", connectionBody, "Tracker connection", "", { options: connectionOptions }, editTrackerSetting("connectionId"));
   const connectionHint = element("div", "sce-hint"); connectionBody.append(connectionHint);
   const effectiveMode = element("div", "sce-hint"), trackingHint = element("div", "sce-hint"); connectionBody.append(effectiveMode);
   const retrievalMode = control("select", connectionBody, "Context retrieval", "local", { options: [
     { value: "local", label: "Local selection" }, { value: "jev", label: "Jev-assisted selection" }],
-    hint: "Jev can add relevant saved context for chat and tracking. Private knowledge, beliefs and motivations remain attributed to their characters. Save Settings to apply." });
-  const retrievalConnection = control("select", connectionBody, "Retrieval Decision connection", "", { options: retrievalConnectionOptions });
+    hint: "Jev can add relevant saved context for chat and tracking. Private knowledge, beliefs and motivations remain attributed to their characters." }, editTrackerSetting("retrievalMode"));
+  const retrievalConnection = control("select", connectionBody, "Retrieval Decision connection", "", { options: retrievalConnectionOptions }, editTrackerSetting("retrievalConnectionId"));
   const retrievalHint = element("div", "sce-hint"), retrievalStatus = element("div", "sce-hint"); connectionBody.append(retrievalHint, retrievalStatus);
   settings.append(trackingHint);
   const savedRetrievalOptions = value => value && !retrievalConnectionOptions.some(entry => entry.value === value)
     ? [...retrievalConnectionOptions, { value, label: "Unavailable saved Decision connection" }] : retrievalConnectionOptions;
-  const output = control("select", advancedBody, "Structured output mode", "auto", { options: OUTPUT_OPTIONS });
-  const tokens = control("number", advancedBody, "Maximum tracker output tokens", 16384, { min: 400, max: 32768, step: 100, integer: true });
-  const timeout = control("number", advancedBody, "Tracker timeout in seconds", 300, { min: 5, max: 300, step: 5, integer: true });
-  settings.append(advanced);
+  const output = control("select", advancedBody, "Structured output mode", "auto", { options: OUTPUT_OPTIONS }, editTrackerSetting("outputMode"));
+  const tokens = control("number", advancedBody, "Maximum tracker output tokens", 16384, { min: 400, max: 32768, step: 100, integer: true }, editTrackerNumber("maxTokens"));
+  const timeout = control("number", advancedBody, "Tracker timeout in seconds", 300, { min: 5, max: 300, step: 5, integer: true }, editTrackerNumber("timeoutMs", 1000));
+  const trackerSaveStatus = element("div", "sce-hint");
+  trackerSaveStatus.setAttribute("role", "status");
+  settings.append(advanced, trackerSaveStatus);
+
+  function renderTrackerSettings(config, revision = savedConfigRevision) {
+    if (config && revision >= savedConfigRevision) {
+      savedConfigRevision = revision;
+      savedTrackerConfig = config;
+    }
+    const visible = { ...savedTrackerConfig };
+    for (const [field, { value }] of pendingTrackerSettings) visible[field] = value;
+    if (savedTrackerConfig) {
+      enabled.set(visible.enabled); widgetPreference.set(visible.showStatusWidget);
+      output.set(visible.outputMode); tokens.set(visible.maxTokens); timeout.set(visible.timeoutMs / 1000);
+      connection.options(connectionOptions); connection.set(visible.connectionId);
+      retrievalMode.set(visible.retrievalMode ?? "local");
+      const decision = visible.retrievalConnectionId ?? "";
+      retrievalConnection.options(savedRetrievalOptions(decision)); retrievalConnection.set(decision);
+    }
+    widgetConfig = visible;
+    updateWidget({ chatId: activeChatId, code: "loading", text: "Loading chat continuity…", ...latestStatus, config: widgetConfig });
+  }
+
+  function finishTrackerSave(payload) {
+    const fields = [...pendingTrackerSettings].filter(([, edit]) => edit.requestId === payload.requestId && payload.requestId);
+    if (!fields.length && payload.type !== "story_config_saved") return false;
+    for (const [field] of fields) pendingTrackerSettings.delete(field);
+    if (payload.ok === false) trackerSaveStatus.textContent = `Could not save tracker settings. ${payload.message}`;
+    else if (!pendingTrackerSettings.size && trackerSaveStatus.textContent === "Saving tracker settings…") trackerSaveStatus.textContent = "Tracker settings saved.";
+    renderTrackerSettings(payload.config, payload.configRevision);
+    return true;
+  }
+
+  function flushTrackerSettings() {
+    clearTimeout(trackerSaveTimer);
+    const unsent = [...pendingTrackerSettings].filter(([, edit]) => !edit.requestId);
+    if (!unsent.length) return;
+    const id = requestId();
+    const config = {};
+    for (const [field, edit] of unsent) {
+      config[field] = edit.value;
+      edit.requestId = id;
+    }
+    try { send({ type: "story_save_config", requestId: id, config, includePrivate: showPrivate }); }
+    catch (error) { finishTrackerSave({ requestId: id, ok: false, message: error.message }); }
+  }
+
+  function saveTrackerSetting(field, value, delay = false) {
+    const previous = pendingTrackerSettings.get(field);
+    if ((previous ? previous.value : savedTrackerConfig?.[field]) === value) return;
+    pendingTrackerSettings.set(field, { value });
+    trackerSaveStatus.textContent = "Saving tracker settings…";
+    if (field === "showStatusWidget") renderTrackerSettings();
+    clearTimeout(trackerSaveTimer);
+    if (delay) trackerSaveTimer = setTimeout(flushTrackerSettings, 350);
+    else flushTrackerSettings();
+  }
   let badge;
   if (native) { badge = ctx.components.mountBadge(badgeSlot, { text: "Checking", color: "neutral", size: "pill" }); mounts.push(badge); }
   else { const text = element("span", "sce-hint", "Checking"); badgeSlot.append(text); badge = { update: props => { text.textContent = props.text; } }; }
@@ -211,26 +269,22 @@ export function setup(ctx) {
     diagnosticText.textContent = ""; diagnosticDetails.hidden = !showPrivate;
     privateText.textContent = showPrivate ? "Loading private state…" : "Private state is hidden."; requestStatus();
   }); privateBody.append(privateText, diagnosticDetails);
-  const actionReply = { story_save_config: "story_config_saved", story_get_connections: "story_connections",
+  const actionReply = { story_get_connections: "story_connections",
     story_get_retrieval_connections: "story_retrieval_connections", story_scan_cleanup: "story_cleanup_scan" };
-  function actionButton(label, pendingText, buildRequests, { primary = false, chatScoped = false } = {}) {
+  function actionButton(label, pendingText, buildRequests, { chatScoped = false } = {}) {
     const control = button(actions, label, () => {
       if (control.disabled) return;
+      if (chatScoped) flushTrackerSettings();
       const id = requestId(), requests = buildRequests();
       pendingActions.set(id, { control, chatId: chatScoped ? activeChatId : undefined,
         replies: new Set(requests.map(request => actionReply[request.type] ?? "story_action_result")) });
       feedback.textContent = pendingText; updateButtons();
       try { for (const request of requests) send({ ...request, requestId: id }); }
       catch (error) { pendingActions.delete(id); feedback.textContent = error.message; updateButtons(); }
-    }, primary);
+    });
     return control;
   }
   const trackingAction = (label, pendingText, type) => actionButton(label, pendingText, () => [{ type, includePrivate: showPrivate }], { chatScoped: true });
-  actionButton("Save Settings", "Saving settings…", () => {
-    dirty = false;
-    return [{ type: "story_save_config", config: { enabled: enabled.get(), showStatusWidget: widgetPreference.get(), connectionId: connection.get(), outputMode: output.get(), maxTokens: tokens.get(), timeoutMs: Number(timeout.get()) * 1000,
-      retrievalMode: retrievalMode.get(), retrievalConnectionId: retrievalConnection.get() } }];
-  }, { primary: true });
   actionButton("Refresh Connections", "Refreshing connections…", () => [{ type: "story_get_connections" }, { type: "story_get_retrieval_connections" }]);
   const reprocess = trackingAction("Reprocess Latest Turn", "Reprocessing latest turn…", "story_reprocess");
   const retryPartial = trackingAction("Retry Incomplete Tracking", "Retrying incomplete tracking; later turns may be replayed…", "story_retry_partial");
@@ -268,6 +322,7 @@ export function setup(ctx) {
     return crypto.getRandomValues(new Uint32Array(4)).join("-");
   }
   function createFromCard() {
+    flushTrackerSettings();
     if (pendingSetup || !latestStatus?.canCreate || generationBusy) return;
     pendingSetup = { id: requestId(), kind: "create", chatId: activeChatId, route: routeGeneration };
     startupFeedback = setupFeedback.textContent = "Generating initial profiles and story state…";
@@ -432,7 +487,7 @@ export function setup(ctx) {
     castVoices.showStatus(status);
     progressReceivedAt = Date.now(); syncProgressTimer(); renderSetupProgress();
     if (!sceneChoiceDirty) fillMissingSceneDetails = status.fillMissingSceneDetails === true;
-    widgetConfig = { ...status.config };
+    renderTrackerSettings(status.config, status.configRevision);
     statusText.textContent = status.text;
     const info = status.trackerInfo;
     effectiveMode.textContent = info ? `Effective output: ${info.outputMode}${info.outputMode === "plain" ? " (prompt-only JSON; select a structured mode if supported)" : ""}${info.provider ? ` · ${info.provider}` : ""}${info.model ? ` · ${info.model}` : ""}` : "";
@@ -446,9 +501,6 @@ export function setup(ctx) {
     revisionText.textContent = `Revision ${status.revision}${status.lastRevisionAt ? ` · Last revised ${new Date(status.lastRevisionAt).toLocaleString()}` : ""}`;
     badge.update({ text: status.processing ? "Updating" : status.code === "partial" ? "Partial" : status.code === "active" ? "Ready" : status.code === "setup" ? "Choose setup" : status.code === "idle" ? "Idle" : "Attention", color: status.level === "green" ? "success" : "warning" });
     tab.setBadge(status.level === "green" || status.code === "idle" ? null : "!");
-    if (!dirty) { enabled.set(status.config.enabled); widgetPreference.set(status.config.showStatusWidget); output.set(status.config.outputMode); tokens.set(status.config.maxTokens); timeout.set(status.config.timeoutMs / 1000); connection.options(connectionOptions); connection.set(status.config.connectionId);
-      retrievalMode.set(status.config.retrievalMode ?? "local"); const savedDecision = status.config.retrievalConnectionId ?? "";
-      retrievalConnection.options(savedRetrievalOptions(savedDecision)); retrievalConnection.set(savedDecision); }
     const retrievalInfo = status.retrievalInfo;
     retrievalHint.textContent = status.config.retrievalMode === "jev"
       ? retrievalInfo?.available ? "Uses the selected Decision connection; failures fall back to local selection." : retrievalInfo?.reason || "Decision availability will be checked when context is needed."
@@ -461,7 +513,7 @@ export function setup(ctx) {
     cardNotice.textContent = "The card changed. Use Refresh Card Profiles to rebuild continuity from the edited card and selected history.";
     previewNotice.hidden = Boolean(status.snapshot || !status.setupPreview);
     previewNotice.textContent = previewNotice.hidden ? "" : `Setup incomplete — showing validated profiles and available scene details. ${status.setupPreview.unavailableFields?.length ? `Needs repair: ${status.setupPreview.unavailableFields.join(", ")}. ` : ""}These results are a preview until setup completes.`;
-    renderSnapshot(status.snapshot ?? status.setupPreview?.snapshot); renderSetupChoices(); updateButtons(); updateWidget(status);
+    renderSnapshot(status.snapshot ?? status.setupPreview?.snapshot); renderSetupChoices(); updateButtons();
     const diagnosticKey = `${info?.lastAttemptAt ?? 0}:${info?.outcome ?? ""}`;
     if (!showPrivate) { privateText.textContent = "Private state is hidden."; diagnosticText.textContent = ""; diagnosticDetails.hidden = true; }
     else if (status.privateStateIncluded) {
@@ -494,10 +546,11 @@ export function setup(ctx) {
   }
   function changeChat(chatId) {
     if (chatId === activeChatId) return;
+    flushTrackerSettings();
     clearSetupChoices();
     stopProgressTimer(); drawerProgress.root.hidden = true; drawerProgress.details.open = false; drawerProgress.error.textContent = "";
     activeChatId = chatId; castVoices.setChat(chatId); routeGeneration++; latestStatus = null; pendingSetup = null; downloadText = null; download.hidden = true; startupFeedback = "";
-    generationBusy = false; dirty = false; lastPrivateRevision = -1; cleanupToken = null; fillMissingSceneDetails = false; sceneChoiceDirty = false;
+    generationBusy = false; lastPrivateRevision = -1; cleanupToken = null; fillMissingSceneDetails = false; sceneChoiceDirty = false;
     cleanupButton.textContent = cleanupLabel; feedback.textContent = "";
     privateText.textContent = showPrivate ? "Loading private state…" : "Private state is hidden.";
     diagnosticText.textContent = ""; diagnosticDetails.hidden = true; diagnosticDetails.open = false; privateDiagnosticKey = ""; effectiveMode.textContent = trackingHint.textContent = "";
@@ -510,6 +563,7 @@ export function setup(ctx) {
   }
   cleanups.push(ctx.onBackendMessage(payload => {
     if (payload?.type?.startsWith("story_cast_voice")) { castVoices.receive(payload); return; }
+    if ((payload?.type === "story_config_saved" || payload?.type === "story_action_result" && payload.ok === false) && finishTrackerSave(payload)) return;
     const pending = pendingActions.get(payload?.requestId);
     const actionFailed = payload?.type === "story_action_result" && payload.ok === false;
     const actionReplyReceived = pending && (!payload.chatId || pending.chatId === undefined || payload.chatId === pending.chatId)
@@ -517,7 +571,7 @@ export function setup(ctx) {
     const showActionReply = !payload?.requestId || actionReplyReceived && (pending.chatId === undefined || pending.chatId === activeChatId);
     if (actionReplyReceived && (!pending.replies.size || actionFailed)) {
       pendingActions.delete(payload.requestId); updateButtons();
-      if (showActionReply) feedback.textContent = payload.message ?? (payload.type === "story_config_saved" ? "Settings saved." : "Connections refreshed.");
+      if (showActionReply) feedback.textContent = payload.message ?? "Connections refreshed.";
     }
     if (payload?.type === "story_chat_deleted" && payload.chatId === activeChatId) changeChat(null);
     if (payload?.type === "story_status") renderStatus(payload);
@@ -529,10 +583,9 @@ export function setup(ctx) {
       castVoices.setDecisionConnections(payload);
       retrievalConnectionOptions = [{ value: "", label: "Default Decision connection" }, ...(payload.connections ?? []).map(entry => ({ value: entry.id, label: entry.name ?? entry.id }))];
       const current = retrievalConnection.get(); retrievalConnection.options(savedRetrievalOptions(current)); retrievalConnection.set(current);
-      retrievalHint.textContent = payload.error || "Choose a Decision connection in Lumiverse, then enable Jev-assisted selection and save.";
+      retrievalHint.textContent = payload.error || "Choose a Decision connection in Lumiverse, then enable Jev-assisted selection.";
     }
     if (payload?.type === "story_setup_result") handleSetupResult(payload);
-    if (payload?.type === "story_config_saved") requestStatus();
     if (payload?.type === "story_cleanup_scan" && showActionReply) { feedback.textContent = payload.message; cleanupToken = payload.count ? payload.token : null; cleanupButton.textContent = cleanupToken ? `Delete ${payload.count} Unused Files` : cleanupLabel; }
     if (payload?.type === "story_action_result" && showActionReply && (!payload.chatId || payload.chatId === activeChatId)) { feedback.textContent = payload.message; requestStatus(); }
   }));
@@ -546,5 +599,5 @@ export function setup(ctx) {
   try { if (typeof ctx.getActiveChat === "function") changeChat(ctx.getActiveChat()?.chatId ?? null); else requestStatus(); } catch { requestStatus(); }
   send({ type: "story_get_connections" });
   send({ type: "story_get_retrieval_connections" });
-  return () => { disposed = true; routeGeneration++; clearSetupChoices(); destroyWidget(); for (const handle of mounts.reverse()) { try { handle.destroy(); } catch { /* host teardown */ } } for (const cleanup of cleanups.reverse()) { try { cleanup(); } catch { /* host teardown */ } } ctx.dom.cleanup(); };
+  return () => { flushTrackerSettings(); disposed = true; routeGeneration++; clearSetupChoices(); destroyWidget(); for (const handle of mounts.reverse()) { try { handle.destroy(); } catch { /* host teardown */ } } for (const cleanup of cleanups.reverse()) { try { cleanup(); } catch { /* host teardown */ } } ctx.dom.cleanup(); };
 }

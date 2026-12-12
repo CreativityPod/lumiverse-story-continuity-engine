@@ -1,3 +1,8 @@
+# 1.9.2
+
+- Save tracker settings automatically as they change.
+- Add **Voice Library Match** for NPCs. Match tracked gender to enabled voices and prefer unused voices in the chat.
+
 # 1.9.1
 
 - Share Cast Voices TTS settings and the Voice Library across chats for the same character card. Group chats keep their own settings and library. Save voice preview text per user.
