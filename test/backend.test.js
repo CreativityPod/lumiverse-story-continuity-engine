@@ -1517,8 +1517,12 @@ test("Decision connection listing is permission scoped and optional settings per
   h.permissions.delete("decisions");
   await h.engine.handleFrontend({ type: "story_get_retrieval_connections" }, "owner");
   assert.deepEqual(h.sent.at(-1).payload.connections, []); assert.match(h.sent.at(-1).payload.error, /Decisions permission/);
-  await h.engine.handleFrontend({ type: "story_set_widget_visibility", chatId: "chat", showStatusWidget: false }, "owner");
+  await Promise.all([
+    h.engine.handleFrontend({ type: "story_save_config", chatId: "chat", config: { showStatusWidget: false } }, "owner"),
+    h.engine.handleFrontend({ type: "story_save_config", chatId: "chat", config: { maxTokens: 8192 } }, "owner"),
+  ]);
   const config = h.files.get("config.json");
+  assert.equal(config.showStatusWidget, false); assert.equal(config.maxTokens, 8192);
   assert.equal(config.retrievalMode, "jev"); assert.equal(config.retrievalConnectionId, "decision");
   assert.equal((await h.engine.status("chat", "owner")).code, "active");
 });

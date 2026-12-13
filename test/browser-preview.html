@@ -32,7 +32,7 @@ const ctx={
     setTimeout(()=>{if(run!==epoch)return;ready=true;processing=false;setStage('ready',2);finishPending(true,'Initial profiles and story state are ready.')},3000);
   }
   if(payload.type==='story_set_widget_visibility'){config.showStatusWidget=payload.showStatusWidget;sendStatus()}
-  if(payload.type==='story_save_config'){Object.assign(config,payload.config);receive({type:'story_config_saved',config:{...config}})}
+  if(payload.type==='story_save_config'){Object.assign(config,payload.config);receive({type:'story_config_saved',requestId:payload.requestId,config:{...config}});sendStatus(payload.includePrivate)}
   if(payload.type==='story_get_connections')receive({type:'story_connections',connections:[{id:'local',name:'Local tracker'}]});
  })}
 };
