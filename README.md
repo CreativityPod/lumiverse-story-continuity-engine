@@ -61,6 +61,8 @@ Deleting a chat automatically removes its tracking profile, including saved stat
 
 Chats with the same character card share **TTS settings** and the **Voice Library**. Cast Voices enablement, auto-play, and individual main character and NPC assignments are per chat and inherit on a fork. Group chats keep their own TTS settings and library. Preview text is saved per user. **Export Initial Setup** contains the portable story profile. Cast Voices works with Lumiverse hosts that expose message reading, TTS connection listing, and Media controls to extensions. The current integration uses the speaker icon in the Bubble and Minimal chat layouts.
 
+If a TTS provider is unavailable, the Voice Library shows your saved voices and enabled count. Names come from the last catalog loaded in this browser, with voice IDs as a fallback. Reopen the library or select **Refresh voices** to check the provider again.
+
 An existing voice assignment still uses its saved ID on the same connection and model when hidden from the library. The selector shows the voice name or ID followed by **hidden from library**. If the provider rejects the assigned voice ID, playback tries the role default.
 
 Choose **Voice Library Match** under **Default NPC voice** to match tracked NPCs to enabled voices on the selected connection and model. SCE uses the NPC’s recorded gender and prefers a matching voice that nobody else in the chat is using. If every matching voice is taken, it reuses one. NPCs with unknown gender or no match use the main character default. Individual voice assignments take priority.

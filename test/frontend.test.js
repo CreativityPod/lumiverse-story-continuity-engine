@@ -435,7 +435,7 @@ test('the grouped library uses a Lumiverse modal and allows only one preview thr
     assert(get('Preview George').disabled);
     activeClips[0].onended();
     await waitForCast(() => !get('Preview George').disabled);
-    assert.deepEqual(geometry(bella), idleButton);
+    assert.deepEqual(geometry(get('Preview Bella')), idleButton);
     sample.value = '';
     sample.dispatchEvent(new window.Event('input'));
     get('Preview George').click();
@@ -469,16 +469,89 @@ test('a voice catalog can populate and accept assignments before a connection ha
   });
   try {
     h.status({ castVoices: { enabled: true, connectionId: 'cloud' }, canUseCastVoices: true });
-    for (let i = 0; i < 30 && document.querySelector('button[aria-label="Voice library"]').disabled; i++) await new Promise(resolve => setImmediate(resolve));
+    await waitForCast(() => h.sent.some(entry => entry.type === 'story_save_cast_voices'));
     document.querySelector('button[aria-label="Voice library"]').click();
     for (let i = 0; i < 30 && !document.querySelector('[aria-label="Enable Voice B"]'); i++) await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/voices']);
+    assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/voices', '/api/v1/tts-connections/cloud/voices']);
     document.querySelector('[aria-label="Enable Voice B"]').click();
     assert.equal(h.sent.at(-1).requestId, 'host-cast-request-id');
     assert.equal(h.sent.at(-1).settings.profiles[0].connectionId, 'cloud');
     assert.deepEqual(h.sent.at(-1).settings.profiles[0].enabled, ['custom-b']);
     assert.match(document.querySelector('[aria-label="Voice for Ada"]').closest('.sce-record').textContent, /Inherited · Voice B/);
   } finally { h.restore(); }
+});
+
+test('the voice library keeps saved selections and names across an outage and retries on open', async t => {
+  const voices = [{ id: 'heart', name: 'Heart' }, { id: 'michael', name: 'Michael', gender: 'male' }, { id: 'bella', name: 'Bella', gender: 'female' }];
+  const connection = { id: 'local', name: 'OpenVox', provider: 'openvox_tts', model: 'kokoro', voice: 'michael' };
+  const castVoices = { enabled: true, connectionId: connection.id, profiles: [
+    { connectionId: connection.id, model: connection.model, enabled: voices.map(voice => voice.id), main: 'bella' },
+  ] };
+  let online = false, attempts = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert(url.endsWith('/voices'));
+    attempts++;
+    return Response.json(online ? { voices } : { error: 'Service offline' });
+  });
+  const mount = () => mountHarness(false, {
+    connections: { list: async () => [connection] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const get = label => document.querySelector(`[aria-label="${label}"]`);
+  const ready = () => !get('Voice library').disabled && document.body.textContent.includes('Service offline');
+  const libraryButton = () => get('Voice library');
+  const showStatus = h => h.status({ castVoices, canUseCastVoices: true, castVoiceSettingsSource: 'card' });
+  let browserCache;
+  const first = mount();
+  try {
+    showStatus(first);
+    await waitForCast(ready);
+    assert.equal(libraryButton().textContent, 'Voice library · 3 enabled');
+    assert(get('Use Cast Voices in this chat').checked);
+    libraryButton().click();
+    assert(get('Enable bella').checked);
+    assert.match(document.body.textContent, /OpenVox is unavailable\. Showing saved voices\./);
+    await waitForCast(() => attempts === 2);
+    await new Promise(resolve => setImmediate(resolve));
+    online = true;
+    first.button('Refresh voices').click();
+    await waitForCast(() => get('Enable Bella'));
+    assert.equal(attempts, 3);
+    assert(!first.sent.some(entry => entry.type === 'story_save_cast_voices'));
+    browserCache = Object.entries(window.localStorage);
+  } finally { first.restore(); }
+
+  online = false;
+  const reloaded = mount();
+  try {
+    for (const [key, value] of browserCache) window.localStorage.setItem(key, value);
+    showStatus(reloaded);
+    await waitForCast(ready);
+    assert.equal(libraryButton().textContent, 'Voice library · 3 enabled');
+    assert.equal(get('Default main character voice').selectedOptions[0].textContent, 'Bella');
+    libraryButton().click();
+    assert(get('Female voices').contains(get('Enable Bella')));
+    await waitForCast(() => attempts === 5);
+    await new Promise(resolve => setImmediate(resolve));
+    reloaded.button('Close voice library').click();
+    online = true;
+    voices.push({ id: 'new', name: 'New voice' });
+    libraryButton().click();
+    await waitForCast(() => get('Enable New voice'));
+    assert.equal(attempts, 6);
+    assert.equal(libraryButton().textContent, 'Voice library · 3 enabled');
+    assert(!document.body.textContent.includes('Showing saved voices.'));
+    assert(!reloaded.sent.some(entry => entry.type === 'story_save_cast_voices'));
+
+    online = false;
+    const toggle = get('Use Cast Voices in this chat');
+    toggle.click();
+    assert(libraryButton().disabled);
+    toggle.click();
+    await waitForCast(() => attempts === 7 && ready());
+    assert(toggle.checked);
+    assert.equal(libraryButton().textContent, 'Voice library · 3 enabled');
+    assert.deepEqual(reloaded.sent.filter(entry => entry.type === 'story_save_cast_voices').map(entry => entry.settings.enabled), [false, true]);
+  } finally { reloaded.restore(); }
 });
 
 for (const native of [false, true]) test(`drawer ${native ? "native" : "fallback"} controls show observable facts and hide private state`, () => {
