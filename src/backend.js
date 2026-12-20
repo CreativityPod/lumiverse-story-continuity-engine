@@ -8,7 +8,7 @@ import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
 import { buildVisualContext } from "./context.js";
 import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
-import { CAST_DECISION_TIMEOUT_MS, MAX_CAST_DECISION_TEXT, castCardPreferences, effectiveCastPreferences, normalizeCastPreviewText, normalizeCastVoices,
+import { CAST_DECISION_TIMEOUT_MS, MAX_CAST_DECISION_TEXT, castCardPreferences, castProfileKey, checkCastProfileLimit, effectiveCastPreferences, normalizeCastPreviewText, normalizeCastVoices,
   readCastVoiceRef, updateCardCastPreferences, updateChatCastPreferences } from "./cast-voices.js";
 import { rememberCastSpeakers, resolveCastSpeakers } from "./cast-speaker-decision.js";
 
@@ -867,6 +867,7 @@ export function createStoryEngine(api) {
         if (type === "story_save_cast_voices") {
           const scope = payload.scope;
           if (scope !== "chat" && scope !== "card") throw new Error("Invalid Cast Voices settings scope.");
+          checkCastProfileLimit(payload.settings?.profiles);
           const settings = normalizeCastVoices(payload.settings);
           const view = await enqueue(chatId, async () => {
             const store = await loadStore(chatId);
@@ -887,6 +888,13 @@ export function createStoryEngine(api) {
               return castPlaybackSettings(store.castVoices, preferences);
             }
             const card = await loadCastCard(id, userId);
+            if (!id) {
+              // Group chats store settings and assignments together. Keep profiles
+              // added by another open window since this draft was created.
+              const keys = new Set(settings.profiles.map(castProfileKey));
+              settings.profiles.push(...store.castVoices.profiles.filter(profile => !keys.has(castProfileKey(profile))));
+              checkCastProfileLimit(settings.profiles);
+            }
             store.castVoices = id ? updateChatCastPreferences(store.castVoices, settings) : settings;
             if (userId && !store.ownerId) store.ownerId = userId;
             await saveStore(store);

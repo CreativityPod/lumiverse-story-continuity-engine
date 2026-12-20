@@ -61,7 +61,7 @@ test('group chats keep their Cast Voices settings when the story profile is rebu
   h.chats.get('chat').metadata = { group: true, character_ids: ['ada'] };
   await h.select();
   const save = { type: 'story_save_cast_voices', chatId: 'chat', scope: 'card', requestId: 'cast', settings: {
-    enabled: true, connectionId: 'local', showPlaybackSummaryInChat: false,
+    enabled: true, connectionId: 'local', modelOverride: 'kokoro', showPlaybackSummaryInChat: false,
     profiles: [{ connectionId: 'local', model: 'kokoro', main: 'm', enabled: ['m'], assignments: { 'char:ada': 'm' } }],
   } };
   await h.engine.handleFrontend(save, 'owner');
@@ -73,6 +73,7 @@ test('group chats keep their Cast Voices settings when the story profile is rebu
   const saved = h.sent.at(-1).payload.settings;
   assert.equal(h.sent.at(-1).payload.castVoiceSettingsSource, 'chat');
   assert.equal(saved.connectionId, 'local');
+  assert.equal(saved.modelOverride, 'kokoro');
   assert.equal(saved.speakerMode, 'local');
   assert.equal(saved.showPlaybackSummaryInChat, false);
   h.messages.get('chat')[0].content = 'The station is dark.';
@@ -102,7 +103,7 @@ test('chats on the same card share TTS settings and keep separate assignments an
   };
   const localProfile = { connectionId: 'cast', model: 'kokoro', enabled: ['narrator', 'main', 'bella'], narrator: 'narrator', main: 'main',
     assignments: { 'char:ada': 'bella' } };
-  const first = { enabled: true, autoPlay: true, connectionId: 'cast', speakerMode: 'decision', speakerConnectionId: 'jev',
+  const first = { enabled: true, autoPlay: true, connectionId: 'cast', modelOverride: 'kokoro', speakerMode: 'decision', speakerConnectionId: 'jev',
     profiles: [localProfile] };
   await save('chat', first, 'card');
   await save('chat', first, 'chat');
@@ -116,6 +117,7 @@ test('chats on the same card share TTS settings and keep separate assignments an
   await open('second');
   const inherited = (await h.engine.status('second', 'owner')).castVoices;
   assert.equal(inherited.connectionId, 'cast');
+  assert.equal(inherited.modelOverride, 'kokoro');
   assert.equal(inherited.speakerConnectionId, 'jev');
   assert.equal(inherited.enabled, false);
   assert.equal(inherited.autoPlay, false);
@@ -133,6 +135,7 @@ test('chats on the same card share TTS settings and keep separate assignments an
   await save('second', cardEdit, 'card');
   const restarted = createStoryEngine(h.api);
   const firstAfter = (await restarted.status('chat', 'owner')).castVoices;
+  assert.equal(firstAfter.modelOverride, 'kokoro');
   const secondAfter = (await restarted.status('second', 'owner')).castVoices;
   assert.deepEqual(firstAfter.profiles[0].enabled, ['narrator', 'main']);
   assert.equal(firstAfter.profiles[0].npcAutoMatch, true);
@@ -141,6 +144,32 @@ test('chats on the same card share TTS settings and keep separate assignments an
   assert.equal(firstAfter.profiles[0].assignments['char:ada'], 'bella');
   assert.equal(secondAfter.profiles[0].assignments['char:ada'], 'main');
   assert.equal((await restarted.status('second', 'other-user')).castVoices.connectionId, '');
+  await save('second', { ...secondAfter, modelOverride: '' }, 'card');
+  assert.equal((await h.engine.status('chat', 'owner')).castVoices.modelOverride, '');
+});
+
+for (const group of [false, true]) test(`a full ${group ? 'group chat' : 'card'} rejects oversized and stale profile additions without eviction`, async () => {
+  const h = harness();
+  h.permissions.add('media');
+  h.chats.get('chat').metadata.group = group;
+  await h.select();
+  const save = async (settings, previousSettings) => {
+    await h.engine.handleFrontend({ type: 'story_save_cast_voices', chatId: 'chat', settings, previousSettings, scope: 'card' }, 'owner');
+    return h.sent.at(-1).payload;
+  };
+  const profiles = Array.from({ length: 16 }, (_, i) => ({ connectionId: 'cast', model: 'm' + i, enabled: ['v' + i] }));
+  const initial = { connectionId: 'cast', modelOverride: 'm0', profiles };
+  const saved = (await save(initial, {})).settings;
+  assert.equal(saved.profiles.length, 16);
+  const extra = { connectionId: 'cast', model: 'extra' };
+  for (const incoming of [[extra, ...profiles], [extra, ...profiles.slice(1)]]) {
+    const reply = await save({ ...initial, modelOverride: 'extra', profiles: incoming }, { profiles: profiles.slice(1) });
+    assert.match(reply.error, /16 Cast Voices profiles/);
+    assert.deepEqual((await h.engine.status('chat', 'owner')).castVoices, saved);
+  }
+  const switched = await save({ ...saved, modelOverride: 'm15' }, saved);
+  assert.equal(switched.settings.modelOverride, 'm15');
+  assert.deepEqual(switched.settings.profiles, saved.profiles);
 });
 
 async function castDecisionChat() {
