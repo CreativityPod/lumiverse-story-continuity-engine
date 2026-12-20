@@ -542,12 +542,76 @@ for (const native of [false, true]) test(`a card pin routes the library, preview
     assert.equal(spoken.length, 2);
     assert.equal(saves().length, 1);
     choose('TTS model', '');
-    await waitForCast(() => get('Default main character voice').value === 'voice-c');
+    await waitForCast(() => get('Default main character voice').querySelector('option[value="voice-c"]'));
+    assert.equal(get('Default main character voice').selectedOptions[0].textContent, 'Use connection default');
     assert.equal(saves().at(-1).settings.modelOverride, '');
     assert.match(document.body.textContent, /Currently using c from/);
     choose('TTS model', 'a');
     assert.equal(get('Voice for Ada').value, 'voice-a');
     assert.equal(saves().at(-1).settings.profiles.find(p => p.model === 'b').assignments['char:ada'], 'custom-b');
+  } finally { h.restore(); }
+});
+
+test('Use connection default follows the live voice and model with an empty library and after a rejected assignment', async t => {
+  mockCastAudio(t);
+  const connection = { id: 'local', provider: 'openvox_tts', model: 'kokoro', voice: 'bella' };
+  const message = { id: 'reply', content: 'Ada: “Ready?”\nMara: “Yes.”', swipe_id: 0, hasAudio: false, audioId: null };
+  const spoken = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'pinned' }, { id: connection.model }] });
+    if (url.endsWith('/voices/preview')) return Response.json({ voices: [{ id: 'alt', name: 'Alternate' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: {} });
+    if (url.endsWith('/synthesize')) {
+      const body = JSON.parse(options.body);
+      // Lumiverse resolves both values from the saved connection at synthesis time.
+      spoken.push([body.connectionId, body.model || connection.model, body.voice || connection.voice, body.text]);
+      if (body.voice === 'missing') return Response.json({ error: 'Voice missing not found' }, { status: 400 });
+      return new Response(new Blob(['clip'], { type: 'audio/mpeg' }));
+    }
+    if (url.endsWith('/save-message-audio')) return Response.json({});
+    throw new Error(url);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ ...connection }] },
+    messages: { getContent: () => message.content, getRecent: () => [message] }, tts: { stop() {} },
+  });
+  const snapshot = publicTrackerSnapshot(fixtureState());
+  snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+  const show = profile => h.status({ snapshot, canUseCastVoices: true, castVoices: {
+    enabled: true, connectionId: 'local', modelOverride: 'pinned',
+    profiles: [{ connectionId: 'local', model: 'pinned', ...profile }],
+  } });
+  const speaker = castSpeaker(h, 'reply');
+  const reads = () => h.sent.filter(p => p.type === 'story_cast_voice_message');
+  const play = async () => {
+    const count = reads().length;
+    speaker.click();
+    for (let i = 1; i <= 2; i++) {
+      await waitForCast(() => reads().length === count + i);
+      h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: reads().at(-1).requestId, message });
+    }
+    await waitForCast(() => speaker.title === 'Play with TTS');
+  };
+  try {
+    show({ enabled: [] });
+    const main = document.querySelector('[aria-label="Default main character voice"]');
+    await waitForCast(() => !main.disabled && !h.button('Refresh models').disabled);
+    assert.deepEqual([...main.options].map(o => o.textContent), ['Use connection default']);
+    await play();
+    assert.deepEqual(spoken.splice(0), [['local', 'kokoro', 'bella', 'Ready? Yes.']]);
+    connection.model = 'ming'; connection.voice = 'sophia';
+    show({ main: 'alt', enabled: ['alt'], assignments: { 'npc:mara': 'missing' } });
+    assert.equal(main.value, 'alt');
+    main.value = ''; main.dispatchEvent(new window.Event('change'));
+    const save = h.sent.at(-1);
+    assert.equal(save.settings.profiles[0].main, '');
+    assert.equal(save.settings.modelOverride, 'pinned');
+    await play();
+    assert.deepEqual(spoken, [
+      ['local', 'ming', 'sophia', 'Ready?'],
+      ['local', 'pinned', 'missing', 'Yes.'],
+      ['local', 'ming', 'sophia', 'Yes.'],
+    ]);
   } finally { h.restore(); }
 });
 
@@ -588,7 +652,8 @@ test('switching models discards stale voices, keeps new profiles separate and cl
     choose('TTS connection', 'two');
     assert.equal(lastSave().modelOverride, '');
     assert.equal(get('TTS model').value, '');
-    assert.equal(get('Default main character voice').value, 'v1');
+    assert.equal(get('Default main character voice').value, '');
+    assert.match(get('Voice for Ada').closest('.sce-record').textContent, /Connection default · original · v1/);
     assert(!get('Enable Second'));
     assert.deepEqual(lastSave().profiles.find(p => p.model === 'original' && p.connectionId === 'one').enabled, ['v1']);
   } finally { h.restore(); }
@@ -639,6 +704,10 @@ test('a voice catalog can populate and accept assignments before a connection ha
     assert.equal(h.sent.at(-1).requestId, 'host-cast-request-id');
     assert.equal(h.sent.at(-1).settings.profiles[0].connectionId, 'cloud');
     assert.deepEqual(h.sent.at(-1).settings.profiles[0].enabled, ['custom-b']);
+    const main = document.querySelector('[aria-label="Default main character voice"]');
+    assert.equal(main.selectedOptions[0].textContent, 'Use connection default');
+    main.value = 'custom-b';
+    main.dispatchEvent(new window.Event('change'));
     assert.match(document.querySelector('[aria-label="Voice for Ada"]').closest('.sce-record').textContent, /Inherited · Voice B/);
   } finally { h.restore(); }
 });

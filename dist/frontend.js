@@ -323,12 +323,12 @@ function updateCardCastPreferences(current, previous, draft) {
 
 function castVoiceDefaults(profile, voices, connection, characters) {
   const usable = voices.map(voice => voice.id);
-  const connectionVoice = connection?.voice;
-  const connectionDefault = usable.includes(connectionVoice) ? connectionVoice : undefined;
-  const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0] ?? (connectionVoice || undefined);
-  const narrator = usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main;
+  // An empty voice delegates both voice and model to the saved Lumiverse connection.
+  const main = usable.includes(profile.main) ? profile.main : '';
+  const narrator = usable.includes(profile.narrator) ? profile.narrator
+    : !profile.narrator && usable.includes(connection?.voice) ? connection.voice : main;
   const npc = !profile.npcAutoMatch && usable.includes(profile.npc) ? profile.npc : main;
-  const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main, narrator) : new Map();
+  const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main || connection?.voice, narrator) : new Map();
   return { main, npc, narrator, npcMatches };
 }
 
@@ -482,7 +482,7 @@ function castSpeechQuotes(segments) {
 
 function planCastSpeech(content, { characters, profile, voices, connection, speechRules, narrator, segments }) {
   const defaults = castVoiceDefaults(profile, voices, connection, characters);
-  if (!defaults.main && !Object.keys(profile.assignments).length) return [];
+  if (!connection?.id && !defaults.main && !Object.keys(profile.assignments).length) return [];
   const output = [];
   for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
     const selectedVoice = speaker?.id && Object.hasOwn(profile.assignments, speaker.id)
@@ -492,7 +492,7 @@ function planCastSpeech(content, { characters, profile, voices, connection, spee
     const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : selectedVoice || fallback) ?? '';
     const fallbackVoice = action !== 'narration' && selectedVoice && selectedVoice !== fallback ? fallback ?? '' : undefined;
     const connectionId = inherited?.connectionId ?? connection?.id;
-    const model = inherited ? undefined : connection?.modelOverride;
+    const model = inherited || !voice ? undefined : connection?.modelOverride;
     const parameters = inherited?.parameters;
     const last = output.at(-1);
     if (last?.voice === voice && last.connectionId === connectionId && last.model === model && last.parameters === parameters
@@ -573,8 +573,7 @@ function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback, 
         unavailableVoices.add(key);
       }
     }
-    if (item.model && !item.fallbackVoice) throw new Error('Choose a fallback voice for the selected TTS model.');
-    return synthesize({ ...item, voice: item.fallbackVoice }, speed, signal);
+    return synthesize({ ...item, voice: item.fallbackVoice, model: item.fallbackVoice ? item.model : undefined }, speed, signal);
   }
 
   function markButton(button) {
@@ -817,6 +816,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   const supported = typeof ctx.tts?.stop === 'function' && typeof ctx.connections?.list === 'function'
     && typeof ctx.messages?.getContent === 'function' && typeof ctx.messages?.getRecent === 'function' && typeof ctx.dom.getMessageId === 'function';
   const activeConnection = () => resolveCastConnection(settings, connections);
+  const savedConnection = () => connections.find(entry => entry.id === settings.connectionId);
   const currentModels = () => modelList?.id === settings.connectionId ? modelList : null;
   const unavailableModel = () => Boolean(settings.modelOverride && currentModels()?.models?.length
     && !modelList.models.some(model => model.id === settings.modelOverride));
@@ -855,8 +855,6 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     if (!profile && connection && settings.profiles.length >= MAX_CAST_PROFILES) return { blocked: CAST_PROFILE_LIMIT_NOTICE };
     if (!connection || !profile) return settings.modelOverride ? { blocked: 'Check the saved TTS connection and model in Cast Voices.' } : null;
     const voices = usableVoices();
-    if (!connection.voice && !voices.length && !Object.keys(profile.assignments).length)
-      return settings.modelOverride ? { blocked: 'Enable a voice for the selected model in the Voice Library.' } : null;
     return { chatId, connection, connections, profile, voices, characters, autoPlay: settings.autoPlay,
       useDecision: settings.speakerMode === 'decision', decisionAvailable: canUseDecision, speakerConnectionId: settings.speakerConnectionId };
   };
@@ -976,7 +974,9 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   // A nonempty option value that cannot match a valid voice ID after trimming.
   const npcMatchOption = { value: ' ', label: 'Voice Library Match' };
   const defaultsControls = Object.fromEntries(defaultFields.map(([key, label]) => [key,
-    control('select', defaults, label, '', { options: [], ...(key === 'npc' ? {
+    control('select', defaults, label, '', { options: [], ...(key === 'main' ? {
+      hint: 'Choose “Use connection default” to follow both the voice and model saved on the TTS connection.',
+    } : key === 'npc' ? {
       hint: 'Voice Library Match uses tracked gender and prefers enabled voices unused in this chat.',
     } : {}) }, value => updateProfile(profile => {
       if (key === 'npc') profile.npcAutoMatch = value === npcMatchOption.value;
@@ -1127,7 +1127,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     if (!profile) {
       if (draft.profiles.length >= MAX_CAST_PROFILES) return null;
       const voice = connection.voice || '';
-      profile = { connectionId: connection.id, model: connection.model ?? '', enabled: voice ? [voice] : [], custom: [], narrator: '', main: voice, npc: '', assignments: {} };
+      profile = { connectionId: connection.id, model: connection.model ?? '', enabled: voice ? [voice] : [], custom: [], narrator: '', main: '', npc: '', assignments: {} };
       draft.profiles.unshift(profile);
     }
     return profile;
@@ -1422,6 +1422,8 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
 
   function renderProfiles() {
     const profile = activeProfile(), connection = activeConnection();
+    const saved = savedConnection();
+    const connectionLabel = ['Connection default', saved?.model, saved?.voice].filter(Boolean).join(' · ');
     const voices = usableVoices();
     const defaults = profile ? castVoiceDefaults(profile, voices, connection, characters) : {};
     for (const { character, select, effect } of profileRows) {
@@ -1437,7 +1439,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       select.disabled = !canEdit() || !settings.enabled || !profile || unavailableModel() || !selected && !voices.length;
       effect.textContent = !settings.enabled ? 'Uses Lumiverse TTS' : selected ? ''
         : matched ? `Auto-matched · ${voiceName(matched)}`
-        : fallback ? `Inherited · ${voiceName(fallback)}` : settings.modelOverride ? 'Enable a voice in the Voice Library.' : 'Uses connection default';
+        : fallback ? `Inherited · ${voiceName(fallback)}` : connectionLabel;
     }
   }
 
@@ -1445,7 +1447,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const list = currentModels();
     const choices = new Map([['', 'Default model']]);
     for (const model of list?.models ?? []) choices.set(model.id, model.label || model.id);
-    const defaultModel = connections.find(entry => entry.id === settings.connectionId)?.model;
+    const defaultModel = savedConnection()?.model;
     if (defaultModel && !choices.has(defaultModel) && !list?.models?.length) choices.set(defaultModel, defaultModel);
     for (const profile of settings.profiles) {
       if (profile.connectionId === settings.connectionId && profile.model && !choices.has(profile.model))
@@ -1460,8 +1462,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const selection = pin ? 'This model stays selected when the connection default changes.'
       : defaultModel ? `Currently using ${defaultModel} from the selected connection.` : 'Uses the connection’s default model.';
     modelHint.textContent = !connection ? '' : unavailableModel() ? missingModelMessage()
-      : list?.error ? `${selection} Could not refresh models. ${list.error}`
-      : pin && !connection.voice && !activeProfile()?.enabled.length ? `${selection} Enable a voice in the Voice Library.` : selection;
+      : list?.error ? `${selection} Could not refresh models. ${list.error}` : selection;
     profileLimit.hidden = settings.profiles.length < MAX_CAST_PROFILES;
     profileLimit.textContent = profileLimit.hidden ? '' : CAST_PROFILE_LIMIT_NOTICE;
   }
@@ -1484,11 +1485,11 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const voices = usableVoices();
     for (const [key, input] of Object.entries(defaultsControls)) {
       const voice = profile?.[key] || '';
-      const options = voiceOptions(voice, key === 'main' && settings.modelOverride && !connection?.voice ? 'First enabled voice' : defaultLabels[key]);
+      const options = voiceOptions(voice, defaultLabels[key]);
       if (key === 'npc') options.splice(1, 0, npcMatchOption);
       input.options(options);
       input.set(key === 'npc' && profile?.npcAutoMatch ? npcMatchOption.value : voice);
-      input.disable(!connection || blocked || key !== 'npc' && !voices.length);
+      input.disable(!connection || blocked || key === 'narrator' && !voice && !voices.length);
     }
     speakerDetection.set(settings.speakerMode);
     decisionFields.hidden = settings.speakerMode !== 'decision';

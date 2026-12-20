@@ -111,12 +111,12 @@ export function updateCardCastPreferences(current, previous, draft) {
 
 export function castVoiceDefaults(profile, voices, connection, characters) {
   const usable = voices.map(voice => voice.id);
-  const connectionVoice = connection?.voice;
-  const connectionDefault = usable.includes(connectionVoice) ? connectionVoice : undefined;
-  const main = usable.includes(profile.main) ? profile.main : connectionDefault ?? usable[0] ?? (connectionVoice || undefined);
-  const narrator = usable.includes(profile.narrator) ? profile.narrator : !profile.narrator ? connectionDefault ?? main : main;
+  // An empty voice delegates both voice and model to the saved Lumiverse connection.
+  const main = usable.includes(profile.main) ? profile.main : '';
+  const narrator = usable.includes(profile.narrator) ? profile.narrator
+    : !profile.narrator && usable.includes(connection?.voice) ? connection.voice : main;
   const npc = !profile.npcAutoMatch && usable.includes(profile.npc) ? profile.npc : main;
-  const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main, narrator) : new Map();
+  const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main || connection?.voice, narrator) : new Map();
   return { main, npc, narrator, npcMatches };
 }
 
@@ -270,7 +270,7 @@ export function castSpeechQuotes(segments) {
 
 export function planCastSpeech(content, { characters, profile, voices, connection, speechRules, narrator, segments }) {
   const defaults = castVoiceDefaults(profile, voices, connection, characters);
-  if (!defaults.main && !Object.keys(profile.assignments).length) return [];
+  if (!connection?.id && !defaults.main && !Object.keys(profile.assignments).length) return [];
   const output = [];
   for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
     const selectedVoice = speaker?.id && Object.hasOwn(profile.assignments, speaker.id)
@@ -280,7 +280,7 @@ export function planCastSpeech(content, { characters, profile, voices, connectio
     const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : selectedVoice || fallback) ?? '';
     const fallbackVoice = action !== 'narration' && selectedVoice && selectedVoice !== fallback ? fallback ?? '' : undefined;
     const connectionId = inherited?.connectionId ?? connection?.id;
-    const model = inherited ? undefined : connection?.modelOverride;
+    const model = inherited || !voice ? undefined : connection?.modelOverride;
     const parameters = inherited?.parameters;
     const last = output.at(-1);
     if (last?.voice === voice && last.connectionId === connectionId && last.model === model && last.parameters === parameters

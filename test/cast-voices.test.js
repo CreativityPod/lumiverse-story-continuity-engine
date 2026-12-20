@@ -59,6 +59,22 @@ test('a pinned model stays separate from a followed narrator on the same connect
   ]);
 });
 
+test('inherited dialogue follows the connection while library voices and matches keep the card model', () => {
+  const connection = resolveCastConnection({ connectionId: 'cast', modelOverride: 'pinned' },
+    [{ id: 'cast', voice: 'Bella', model: 'other' }]);
+  const options = { connection, characters: [...characters, { id: 'npc:jo', name: 'Jo', role: 'npc', gender: 'female' }],
+    voices: [{ id: 'Bella', gender: 'female' }, { id: 'Adam', gender: 'male' }] };
+  const profile = { main: '', npcAutoMatch: true, assignments: { 'char:rowan': 'Adam' } };
+  const plan = planCastSpeech('“Hello.”\nMara: “Hi.”\nJo: “Wait.”\nRowan: “Go.”', { ...options, profile });
+  assert.deepEqual(plan, [
+    { connectionId: 'cast', voice: '', text: 'Hello. Hi.' },
+    { connectionId: 'cast', model: 'pinned', voice: 'Bella', fallbackVoice: '', text: 'Wait.' },
+    { connectionId: 'cast', model: 'pinned', voice: 'Adam', fallbackVoice: '', text: 'Go.' },
+  ]);
+  assert.deepEqual(planCastSpeech('“Hello.”\nMara: “Hi.”', { ...options, profile: { main: 'Bella', assignments: {} } }),
+    [{ connectionId: 'cast', model: 'pinned', voice: 'Bella', text: 'Hello. Hi.' }]);
+});
+
 test('model edits keep their connection across concurrent card changes and protect a full assignment store', () => {
   const before = normalizeCastVoices({ connectionId: 'a' });
   const current = normalizeCastVoices({ connectionId: 'b', modelOverride: 'model-b' });

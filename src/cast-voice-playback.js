@@ -69,8 +69,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
         unavailableVoices.add(key);
       }
     }
-    if (item.model && !item.fallbackVoice) throw new Error('Choose a fallback voice for the selected TTS model.');
-    return synthesize({ ...item, voice: item.fallbackVoice }, speed, signal);
+    return synthesize({ ...item, voice: item.fallbackVoice, model: item.fallbackVoice ? item.model : undefined }, speed, signal);
   }
 
   function markButton(button) {
