@@ -1,5 +1,6 @@
 # 1.9.3
 
+- Add **Save Library** and **Load Library** for reusable voice selections. Review exact ID matches, missing voices and unverified custom IDs before merging or replacing selections. Preserve assigned voices and role defaults.
 - Choose a **TTS model** per character card or group chat. **Default model** follows the Lumiverse connection and preserves existing behavior. A named model stays selected when the connection default changes.
 - Use the selected model for the Voice Library, previews and explicitly assigned voices. **Follow Lumiverse narrator** retains the narrator's own settings.
 - **Use connection default** under **Default main character voice** follows the connection's voice and model, even with an empty Voice Library. NPCs inheriting that default follow both settings too.

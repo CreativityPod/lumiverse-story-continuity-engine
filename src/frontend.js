@@ -41,6 +41,8 @@ export function setup(ctx) {
     .sce-cast-settings,.sce-cast-library-inline{border:1px solid var(--lumiverse-border);border-radius:9px;padding:9px}
     .sce-cast-library{display:grid;gap:12px;color:var(--lumiverse-text)}.sce-cast-library-inline{display:grid;gap:9px}
     .sce-cast-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.sce-cast-tools>.sce-control{width:auto;flex:1 1 150px;min-width:0}
+    .sce-library-files>.sce-hint{flex:1 1 150px}.sce-library-review{display:grid;gap:12px;font-size:.8rem;overflow-wrap:anywhere;min-width:0}
+    .sce-library-review dl{margin:0}.sce-library-review ul{max-height:130px;overflow:auto;padding-left:20px}.sce-library-review .sce-actions{justify-content:flex-end}
     .sce-cast-sample{align-items:flex-end}.sce-cast-sample>.sce-field{flex:1 1 210px;min-width:0}.sce-cast-sample textarea{box-sizing:border-box;block-size:3.5em;resize:none;overflow-y:auto}
     .sce-cast-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.sce-cast-group{min-width:0;overflow:hidden;border:1px solid var(--lumiverse-border);border-radius:9px}.sce-cast-group:last-child{grid-column:1/-1}
     .sce-cast-group-header{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-bottom:1px solid var(--lumiverse-border);background:var(--lumiverse-bg-elevated,var(--lumiverse-bg))}.sce-cast-group-header h4{margin:0;font-size:.78rem;font-weight:600}
@@ -254,7 +256,7 @@ export function setup(ctx) {
   if (native) { badge = ctx.components.mountBadge(badgeSlot, { text: "Checking", color: "neutral", size: "pill" }); mounts.push(badge); }
   else { const text = element("span", "sce-hint", "Checking"); badgeSlot.append(text); badge = { update: props => { text.textContent = props.text; } }; }
 
-  const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus, requestId });
+  const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus, requestId, downloadJson });
   cleanups.push(() => castVoices.destroy());
   const snapshotSection = section("Continuity snapshot"), snapshotContent = element("div", "sce-field"), previewNotice = element("div", "sce-hint");
   previewNotice.hidden = true; snapshotSection.append(previewNotice, snapshotContent);
@@ -297,11 +299,14 @@ export function setup(ctx) {
     cleanupToken = null; cleanupButton.textContent = cleanupLabel;
     return [request];
   });
+  function downloadJson(filename, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename;
+    try { document.body.append(anchor); anchor.click(); }
+    finally { anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  }
   const download = button(setupSection, "Download JSON File", () => {
-    if (!downloadText) return;
-    const url = URL.createObjectURL(new Blob([downloadText], { type: "application/json" }));
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = "story-continuity-initial-setup.json";
-    document.body.append(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (downloadText) downloadJson("story-continuity-initial-setup.json", downloadText);
   }, true); download.hidden = true;
   const createButton = button(setupActions, "Create From Character Card", createFromCard, true);
   const importButton = button(setupActions, "Import Setup — Choose File", chooseImport);

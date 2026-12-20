@@ -54,31 +54,43 @@ Deleting a chat automatically removes its tracking profile, including saved stat
 
 ## Cast Voices
 
-1. Grant SCE **Media** permission and enable text-to-speech in Lumiverse so replies show the speaker icon. Create a TTS connection in Lumiverse if needed.
-2. In the Story Continuity drawer, enable **Use Cast Voices in this chat** and select a connection under **TTS settings**. In **TTS model**, keep **Default model** to follow the Lumiverse connection, or choose a specific model to keep using it for this card when the connection default changes. Existing cards start on **Default model**. Changing the connection in SCE resets the dropdown to **Default model**.
-3. Open **Voice library** to search the Female, Male, and Other / Unspecified lists, enable voices with the checkboxes, or add a custom voice ID. Previews use the selected model. The speaker icon previews one voice at a time and becomes a stop icon while active. Edit **Preview text** to audition your own sentence across chats, or use **Reset to default**.
-4. Set the defaults for narrator, main character, and NPC voices. Under **Default main character voice**, choose **Use connection default** to follow both the voice and model saved on the selected Lumiverse connection, even with an empty Voice Library. To use the card’s selected model, choose a specific library voice. **Follow Lumiverse narrator** keeps the chat or global narrator's own settings.
-5. Use the existing speaker icon on an assistant reply. SCE identifies explicit speaker attributions in quotes, sends the passages through the selected connection, and saves the completed audio to that swipe. Use the message's audio player to replay it, or the speaker icon to regenerate it with the current choices. **Auto-play Cast Voices** uses its own setting. Turn off Lumiverse’s **Auto-play responses** before using it, and interact with the chat once to enable browser audio.
+Cast Voices reads assistant replies aloud using separate voices for narration, the main character, and NPCs.
 
-Unattributed dialogue uses the main character default. Unassigned NPCs and clearly attributed new speakers use **Default NPC voice**, which inherits both the main character's voice and model when unset. Individual voices chosen in **Continuity snapshot** and voices assigned by **Voice Library Match** use the card's selected model.
+1. Enable text-to-speech (TTS) in Lumiverse, set up a TTS connection, and grant SCE **Media** permission.
+2. In the Story Continuity drawer, open **Cast Voices** and enable **Use Cast Voices in this chat**.
+3. Under **TTS settings**, select a connection. Keep **Default model** to follow the connection’s current model, or select a specific model for this card. Switching connections resets this choice to **Default model**.
+4. Open **Voice library** to preview and enable voices or add a custom voice ID. Then set the defaults for each role.
 
-Chats with the same character card share **TTS settings** and the **Voice Library**. Cast Voices enablement, auto-play, and individual main character and NPC assignments are per chat and inherit on a fork. Group chats keep their own TTS settings and library. Preview text is saved per user. **Export Initial Setup** contains the portable story profile. Cast Voices works with Lumiverse hosts that expose message reading, TTS connection listing, and Media controls to extensions. The current integration uses the speaker icon in the Bubble and Minimal chat layouts.
+| Role | Voice and model |
+| --- | --- |
+| Narrator | **Follow Lumiverse narrator** uses the chat or global narrator’s voice and model. |
+| Main character | **Use connection default** uses the connection’s voice and model, even with an empty library. Choose a library voice to use the card’s selected model. |
+| NPCs | Leave **Default NPC voice** unset to inherit the main character’s voice and model. **Voice Library Match** selects voices by recorded gender and uses the main character default if no match is available. |
 
-Each card or group chat can save up to 16 connection and model combinations. Returning to a saved combination restores its library, voice defaults and the current chat's assignments. Selecting a model explicitly and following that same model through **Default model** share one profile. At the limit, SCE warns you and blocks new profiles to protect existing ones.
+Individual assignments in **Continuity snapshot** override role defaults. Both individual assignments and **Voice Library Match** use the card’s selected model.
 
-Use **Refresh models** to check for changes in Lumiverse. If the provider's model list no longer includes a pinned model, SCE keeps the selection and pauses Cast Voices playback until the model returns or you choose another. Available models depend on the provider.
+**Playback**
 
-If a TTS provider is unavailable, the Voice Library shows your saved voices and enabled count. Names come from the last catalog loaded in this browser, with voice IDs as a fallback. Reopen the library or select **Refresh voices** to check the provider again.
+Select the speaker icon on a reply to generate or regenerate audio for that swipe. Use the message player to replay saved audio. Before enabling **Auto-play Cast Voices**, turn off Lumiverse’s **Auto-play responses** and interact with the chat once to allow browser audio.
 
-An existing voice assignment still uses its saved ID on the same connection and model when hidden from the library. The selector shows the voice name or ID followed by **hidden from library**. If the provider rejects the assigned voice ID, playback tries the role default.
+**Speaker detection**
 
-Choose **Voice Library Match** under **Default NPC voice** to match tracked NPCs to enabled voices on the selected connection and model. SCE uses the NPC’s recorded gender and prefers a matching voice that nobody else in the chat is using. If every matching voice is taken, it reuses one. NPCs with unknown gender or no match use the main character default. Individual voice assignments take priority.
+SCE identifies speakers locally by default. For additional help, grant SCE **Decisions** permission and choose **Local + Decision** under **TTS settings → Speaker detection**. SCE sends the cleaned reply and tracked cast names to the Decision connection in one request. It falls back to local detection for uncertain matches, failed requests, or timeouts after three seconds. Unattributed dialogue uses the main character default.
 
-**Speaker detection** defaults to **Local**. To help identify speakers in less explicitly attributed replies, grant SCE **Decisions** permission and select **Local + Decision** under **Cast Voices → TTS settings**. Choose a **Speaker Decision connection** or use Lumiverse’s default. These choices follow the TTS settings scope and work independently of Jev-assisted tracker retrieval.
+**Saved settings**
 
-**Local + Decision** sends the cleaned reply and tracked cast names in a single batch covering every spoken quote. Confident Decision matches take precedence. Each remaining quote uses local detection, and unattributed dialogue uses the main character default. If the batch fails, exceeds the request limits, or takes more than three seconds, playback uses local detection throughout. The playback summary shows how many quotes used Decision and local attribution, how long the request took, and any fallback reason. Turn off **Show playback summary in chat** under **TTS settings** to see it only in the Story Continuity drawer.
+Chats on the same card share TTS settings and the Voice Library. You can enable Cast Voices, turn on auto-play, and assign individual voices separately for each chat.
 
-SCE caches recent accepted matches for the same reply and swipe so voice changes can reuse them. Voice previews and replay of saved audio require no attribution call.
+Each card or group chat stores up to 16 connection and model combinations. Switching back restores the library, role defaults, and that chat’s assignments. If a selected model becomes unavailable, playback pauses until it returns or you choose another model.
+
+### Reuse a Voice Library
+
+1. In **Cast Voices → Voice library**, select **Save Library** to export enabled voice IDs, voice details, provider, and model as JSON. The file excludes audio, credentials, character data, assignments, and role defaults.
+2. In the destination library, select **Load Library** and choose the file. SCE checks exact, case-sensitive IDs against the live catalog. Use **Refresh voices** if the catalog is unavailable.
+3. Review **Missing voices**. SCE skips duplicates and missing IDs by default. Unverified custom IDs are optional and may fail during playback. SCE warns you if the model differs and asks for confirmation if the provider differs.
+4. Keep **Merge** to add voices or choose **Replace** to enable only imported voices. Select **Load Voices**. If no IDs qualify, the library stays unchanged.
+
+Imports are limited to 4 MiB and 512 unique voice IDs. They affect only the current connection and model. Assignments and role defaults stay intact, but **Voice Library Match** may select different NPC voices.
 
 ## Original setup import/export
 

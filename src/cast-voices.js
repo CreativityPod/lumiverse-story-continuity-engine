@@ -4,6 +4,7 @@ export const MAX_CAST_PREVIEW_LENGTH = 500;
 export const CAST_DECISION_TIMEOUT_MS = 3000;
 export const MAX_CAST_DECISION_TEXT = 24000;
 export const MAX_CAST_PROFILES = 16;
+export const MAX_CAST_VOICES = 512;
 export const CAST_PROFILE_LIMIT_NOTICE = `All ${MAX_CAST_PROFILES} Cast Voices profiles are in use. Choose a saved connection and model to keep your existing settings.`;
 
 export function normalizeCastPreviewText(value) {
@@ -11,7 +12,7 @@ export function normalizeCastPreviewText(value) {
 }
 
 const voiceId = value => typeof value === 'string' && value.length <= 512 ? value.trim() : '';
-const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, 512).map(voiceId).filter(Boolean))] : [];
+const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, MAX_CAST_VOICES).map(voiceId).filter(Boolean))] : [];
 export const castProfileKey = profile => JSON.stringify([profile.id ?? profile.connectionId, profile.model ?? '']);
 
 export function checkCastProfileLimit(profiles) {
@@ -101,6 +102,7 @@ export function updateCardCastPreferences(current, previous, draft) {
       const removed = oldIds.filter(id => !newIds.includes(id));
       const added = newIds.filter(id => !oldIds.includes(id));
       changed[field] = [...new Set([...changed[field].filter(id => !removed.includes(id)), ...added])];
+      if (changed[field].length > MAX_CAST_VOICES) throw new Error(`The Voice Library would exceed ${MAX_CAST_VOICES} ${field} voices. Refresh and try again.`);
     }
     updated.set(key, changed);
   }
@@ -111,11 +113,13 @@ export function updateCardCastPreferences(current, previous, draft) {
 
 export function castVoiceDefaults(profile, voices, connection, characters) {
   const usable = voices.map(voice => voice.id);
+  // A saved role can keep using a voice hidden by a library change, like a character assignment.
+  const assigned = id => id && (usable.includes(id) || profile.enabled && !profile.enabled.includes(id));
   // An empty voice delegates both voice and model to the saved Lumiverse connection.
-  const main = usable.includes(profile.main) ? profile.main : '';
-  const narrator = usable.includes(profile.narrator) ? profile.narrator
+  const main = assigned(profile.main) ? profile.main : '';
+  const narrator = assigned(profile.narrator) ? profile.narrator
     : !profile.narrator && usable.includes(connection?.voice) ? connection.voice : main;
-  const npc = !profile.npcAutoMatch && usable.includes(profile.npc) ? profile.npc : main;
+  const npc = !profile.npcAutoMatch && assigned(profile.npc) ? profile.npc : main;
   const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main || connection?.voice, narrator) : new Map();
   return { main, npc, narrator, npcMatches };
 }

@@ -216,6 +216,7 @@ const MAX_CAST_PREVIEW_LENGTH = 500;
 const CAST_DECISION_TIMEOUT_MS = 3000;
 const MAX_CAST_DECISION_TEXT = 24000;
 const MAX_CAST_PROFILES = 16;
+const MAX_CAST_VOICES = 512;
 const CAST_PROFILE_LIMIT_NOTICE = `All ${MAX_CAST_PROFILES} Cast Voices profiles are in use. Choose a saved connection and model to keep your existing settings.`;
 
 function normalizeCastPreviewText(value) {
@@ -223,7 +224,7 @@ function normalizeCastPreviewText(value) {
 }
 
 const voiceId = value => typeof value === 'string' && value.length <= 512 ? value.trim() : '';
-const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, 512).map(voiceId).filter(Boolean))] : [];
+const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, MAX_CAST_VOICES).map(voiceId).filter(Boolean))] : [];
 const castProfileKey = profile => JSON.stringify([profile.id ?? profile.connectionId, profile.model ?? '']);
 
 function checkCastProfileLimit(profiles) {
@@ -313,6 +314,7 @@ function updateCardCastPreferences(current, previous, draft) {
       const removed = oldIds.filter(id => !newIds.includes(id));
       const added = newIds.filter(id => !oldIds.includes(id));
       changed[field] = [...new Set([...changed[field].filter(id => !removed.includes(id)), ...added])];
+      if (changed[field].length > MAX_CAST_VOICES) throw new Error(`The Voice Library would exceed ${MAX_CAST_VOICES} ${field} voices. Refresh and try again.`);
     }
     updated.set(key, changed);
   }
@@ -323,11 +325,13 @@ function updateCardCastPreferences(current, previous, draft) {
 
 function castVoiceDefaults(profile, voices, connection, characters) {
   const usable = voices.map(voice => voice.id);
+  // A saved role can keep using a voice hidden by a library change, like a character assignment.
+  const assigned = id => id && (usable.includes(id) || profile.enabled && !profile.enabled.includes(id));
   // An empty voice delegates both voice and model to the saved Lumiverse connection.
-  const main = usable.includes(profile.main) ? profile.main : '';
-  const narrator = usable.includes(profile.narrator) ? profile.narrator
+  const main = assigned(profile.main) ? profile.main : '';
+  const narrator = assigned(profile.narrator) ? profile.narrator
     : !profile.narrator && usable.includes(connection?.voice) ? connection.voice : main;
-  const npc = !profile.npcAutoMatch && usable.includes(profile.npc) ? profile.npc : main;
+  const npc = !profile.npcAutoMatch && assigned(profile.npc) ? profile.npc : main;
   const npcMatches = profile.npcAutoMatch ? matchCastNpcVoices(characters, profile, voices, connection, main || connection?.voice, narrator) : new Map();
   return { main, npc, narrator, npcMatches };
 }
@@ -501,6 +505,132 @@ function planCastSpeech(content, { characters, profile, voices, connection, spee
       ...(fallbackVoice !== undefined ? { fallbackVoice } : {}) });
   }
   return output;
+}
+
+
+const MAX_LIBRARY_BYTES = 4 * 1024 * 1024;
+const LIBRARY_FORMAT = 'sce_voice_library';
+const LIBRARY_VERSION = 1;
+
+function exportVoiceLibrary(connection, profile, catalog) {
+  const custom = new Set(profile.custom);
+  const voices = profile.enabled.map(id => {
+    const voice = catalog.get(id);
+    return { id, name: typeof voice?.name === 'string' ? voice.name.slice(0, 256) : id,
+      ...(typeof voice?.gender === 'string' ? { gender: voice.gender.slice(0, 64) } : {}),
+      ...(custom.has(id) ? { custom: true } : {}) };
+  });
+  return { format: LIBRARY_FORMAT, version: LIBRARY_VERSION, provider: connection.provider ?? '', model: connection.model ?? '', voices };
+}
+
+function readVoiceLibrary(bytes) {
+  if (bytes.byteLength > MAX_LIBRARY_BYTES) throw new Error('Voice Library files must be 4 MB or smaller.');
+  let file;
+  try { file = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+  catch { throw new Error('Choose a valid JSON file saved with Save Library.'); }
+  if (file?.format !== LIBRARY_FORMAT || file.version !== LIBRARY_VERSION || !Array.isArray(file.voices)
+    || ![file.provider, file.model].every(value => typeof value === 'string' && value.length <= 512))
+    throw new Error('Unsupported Voice Library file or version. Choose a file saved with Save Library.');
+
+  const voices = new Map();
+  for (const entry of file.voices) {
+    const id = entry?.id;
+    if (typeof id !== 'string' || !id || id.length > 512 || id.trim() !== id)
+      throw new Error('The file contains an invalid voice ID. No selections changed.');
+    if (voices.has(id)) continue;
+    if (voices.size >= MAX_CAST_VOICES) throw new Error(`A library can contain up to ${MAX_CAST_VOICES} distinct voices.`);
+    voices.set(id, { id, name: typeof entry.name === 'string' ? entry.name.slice(0, 256) : '', custom: entry.custom === true });
+  }
+  return { provider: file.provider, model: file.model, voices: [...voices.values()], duplicates: file.voices.length - voices.size };
+}
+
+// Only the live destination catalog verifies IDs. Saved names never establish a match.
+function matchVoiceLibrary(file, catalog) {
+  const matched = [], missing = [], unverified = [];
+  for (const voice of file.voices) {
+    if (catalog.has(voice.id)) matched.push(voice.id);
+    else if (voice.custom) unverified.push(voice);
+    else missing.push(voice);
+  }
+  return { matched, missing, unverified };
+}
+
+function planVoiceImport(profile, matches, { replace = false, includeCustom = false } = {}) {
+  const selected = new Set(matches.matched);
+  const custom = new Set(profile.custom);
+  if (includeCustom) for (const { id } of matches.unverified) {
+    selected.add(id);
+    custom.add(id);
+  }
+  const previous = new Set(profile.enabled);
+  const enabled = replace && selected.size ? selected : new Set([...previous, ...selected]);
+  const added = [...selected].filter(id => !previous.has(id)).length;
+  const removed = previous.size + added - enabled.size;
+  const skipped = matches.missing.length + (includeCustom ? 0 : matches.unverified.length);
+  let error = '';
+  if (!selected.size) error = 'No matching voices to load. Your current selections will stay unchanged.';
+  else if (enabled.size > MAX_CAST_VOICES) error = `Merging would exceed ${MAX_CAST_VOICES} enabled voices. Choose Replace or load fewer voices.`;
+  else if (custom.size > MAX_CAST_VOICES) error = `This would exceed ${MAX_CAST_VOICES} custom voices. Leave unverified IDs unchecked.`;
+  return { enabled: [...enabled], custom: [...custom], added, removed, skipped, existing: selected.size - added, error };
+}
+
+function voiceLibraryReview({ file, connection, profile, catalog, element, button, cancel, apply }) {
+  const matches = matchVoiceLibrary(file, catalog);
+  const root = element('section', 'sce-library-review');
+  const label = source => [source.provider, source.model].filter(Boolean).join(' · ') || 'Unspecified';
+  const source = element('dl', 'sce-record');
+  for (const [title, value] of [['From file', label(file)], ['Current library', label(connection)]]) {
+    const row = element('div', 'sce-row');
+    row.append(element('dt', '', title), element('dd', '', value));
+    source.append(row);
+  }
+  root.append(element('h4', 'sce-heading', 'Load Voice Library'), source);
+  const differentProvider = file.provider !== (connection.provider ?? '');
+  if (differentProvider || file.model !== (connection.model ?? '')) {
+    root.append(element('div', 'sce-hint sce-notice',
+      `Different ${differentProvider ? 'provider' : 'model'}. The same voice ID may sound different here. Only exact IDs match.`));
+  }
+  const counts = [`${file.voices.length + file.duplicates} in file`, `${matches.matched.length} matched`, `${matches.missing.length} missing`];
+  if (file.duplicates) counts.push(`${file.duplicates} duplicate${file.duplicates === 1 ? '' : 's'} ignored`);
+  root.append(element('div', '', counts.join(' · ')));
+  for (const [title, entries] of [['Missing voices', matches.missing], ['Unverified custom IDs', matches.unverified]]) {
+    if (!entries.length) continue;
+    const details = element('details', 'sce-details'), list = element('ul');
+    for (const { id, name } of entries) list.append(element('li', '', name && name !== id ? `${name} · ${id}` : id));
+    details.append(element('summary', '', `${title} (${entries.length})`), list);
+    root.append(details);
+  }
+
+  const choice = (text, radio = false) => {
+    const row = element('label', 'sce-check'), input = element('input', 'sce-cast-checkbox');
+    input.type = radio ? 'radio' : 'checkbox';
+    if (radio) input.name = 'sce-library-action';
+    row.append(input, text);
+    root.append(row);
+    return input;
+  };
+  const merge = choice('Merge with current selections', true);
+  merge.checked = true;
+  const replace = choice('Replace current selections', true);
+  const include = matches.unverified.length ? choice('Include unverified custom voice IDs') : null;
+  const confirm = differentProvider ? choice('I want to load voices from a different provider') : null;
+  const result = element('div', 'sce-hint'), actions = element('div', 'sce-actions');
+  result.setAttribute('role', 'status');
+  root.append(result, actions);
+  button(actions, 'Cancel', cancel);
+  const submit = button(actions, 'Load Voices', () => {
+    const plan = preview();
+    if (!submit.disabled) apply(plan);
+  }, true);
+  function preview() {
+    const plan = planVoiceImport(profile, matches, { replace: replace.checked, includeCustom: include?.checked });
+    result.textContent = plan.error || `${plan.added} to add · ${plan.existing} already enabled · ${plan.removed} to disable · ${plan.skipped} to skip. Voice defaults and assignments stay unchanged.`;
+    submit.disabled = Boolean(plan.error || (confirm && !confirm.checked));
+    return plan;
+  }
+  root.addEventListener('change', preview);
+  preview();
+  return root;
 }
 
 
@@ -803,13 +933,13 @@ function cacheVoices(connection, voices, enabled) {
   catch { /* Keep the catalog in memory if browser storage is unavailable. */ }
 }
 
-function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId }) {
+function createCastVoicesUI(ctx, section, { element, control, button, requestStatus, requestId: newRequestId, downloadJson }) {
   let chatId, settings = normalizeCastVoices(null), authoritative = settings, allowed = false, characters = [];
   let settingsSource = 'chat';
   let canUseDecision = false, decisionReason = '', decisionConnections = [], decisionConnectionsError = '';
   let connections = [], liveCatalogKey = '', attemptedCatalogKey = '', catalogError = '', connectionsError = '';
   let catalogRequest, connectionsRequest, playbackNotice, decisionSummary, disposed = false, voiceLimit = 60;
-  let libraryModal, previewTask, modelList;
+  let libraryModal, previewTask, modelList, libraryImport;
   let previewTextDirty = false, previewReadRequest, previewSaveRequest, previewSaveTimer;
   const pendingSaves = new Map(), messageRequests = new Map(), decisionRequests = new Map(), profileRows = [];
   const knownCatalogs = new Map();
@@ -1001,6 +1131,13 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   const libraryButton = button(fields, 'Voice library', openLibrary);
   libraryButton.setAttribute('aria-haspopup', 'dialog');
   const library = element('div', 'sce-cast-library');
+  const fileTools = element('div', 'sce-cast-tools sce-library-files');
+  const fileSummary = element('div', 'sce-hint');
+  fileTools.append(fileSummary);
+  const saveLibrary = button(fileTools, 'Save Library', downloadLibrary);
+  const loadLibrary = button(fileTools, 'Load Library', chooseLibrary);
+  const fileNotice = element('div', 'sce-hint');
+  fileNotice.setAttribute('role', 'status');
   const tools = element('div', 'sce-cast-tools'), search = element('input', 'sce-control');
   search.type = 'search'; search.placeholder = 'Search voices'; search.setAttribute('aria-label', 'Search voices'); tools.append(search);
   const only = element('label', 'sce-check'), filter = element('input');
@@ -1050,7 +1187,8 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   customInput.placeholder = 'Voice ID'; customInput.setAttribute('aria-label', 'Custom voice ID');
   form.append(customInput);
   const add = element('button', 'sce-button', 'Add voice'); add.type = 'submit'; form.append(add); custom.append(form);
-  library.append(tools, catalogNotice, sample, groups, libraryFeedback, custom);
+  const libraryContents = [fileTools, fileNotice, tools, catalogNotice, sample, groups, libraryFeedback, custom];
+  library.append(...libraryContents);
   const autoPlay = control('switch', fields, 'Auto-play Cast Voices', false, {
     hint: 'Turn off Lumiverse’s Auto-play responses before using cast autoplay.',
   }, value => update(draft => { draft.autoPlay = value; }, 'chat'));
@@ -1081,6 +1219,77 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
   });
 
   function canEdit() { return Boolean(supported && allowed && chatId && !disposed); }
+
+  function fileMessage(text) {
+    fileNotice.textContent = text;
+    fileNotice.hidden = !text;
+  }
+
+  function downloadLibrary() {
+    const connection = activeConnection(), profile = activeProfile();
+    if (!libraryModal || !connection || !profile?.enabled.length) return;
+    try {
+      const file = exportVoiceLibrary(connection, profile, knownVoices(connection));
+      const suffix = (file.model || file.provider || 'default').replace(/[^\p{L}\p{N}_.-]+/gu, '_').slice(0, 80);
+      downloadJson(`SCE_Voice_Library_${suffix}.json`, JSON.stringify(file, null, 2));
+      fileMessage(`Exported ${file.voices.length} enabled voice${file.voices.length === 1 ? '' : 's'}.`);
+    } catch (error) { fileMessage(`Could not save the library. ${error.message}`); }
+  }
+
+  function canLoadLibrary(connection) {
+    return Boolean(libraryModal && canEdit() && connection && activeProfile() && !connectionsError && !catalogError
+      && !connectionsRequest && !catalogRequest && liveCatalogKey === castProfileKey(connection) && !unavailableModel());
+  }
+
+  function importCurrent(task) {
+    const connection = activeConnection(), profile = activeProfile();
+    return libraryImport === task && canLoadLibrary(connection) && task.catalog === knownVoices(connection)
+      && task.provider === connection.provider && task.selection === JSON.stringify([profile.enabled, profile.custom]);
+  }
+
+  function endImport(message = '') {
+    libraryImport = null;
+    library.replaceChildren(...libraryContents);
+    fileMessage(message);
+    loadLibrary.disabled = !canLoadLibrary(activeConnection());
+    loadLibrary.focus();
+  }
+
+  async function chooseLibrary() {
+    const connection = activeConnection(), profile = activeProfile();
+    if (libraryImport || !canLoadLibrary(connection)) return;
+    const task = { catalog: knownVoices(connection), provider: connection.provider, selection: JSON.stringify([profile.enabled, profile.custom]) };
+    libraryImport = task;
+    loadLibrary.disabled = true;
+    fileMessage('');
+    stopLibraryPreview();
+    try {
+      const files = await ctx.uploads.pickFile({ accept: ['.json', 'application/json'], multiple: false, maxSizeBytes: MAX_LIBRARY_BYTES });
+      if (libraryImport !== task) return;
+      if (!files?.length) return endImport();
+      if (!importCurrent(task)) return endImport('The library changed. Choose the file again.');
+      const file = readVoiceLibrary(files[0].bytes);
+      const review = voiceLibraryReview({ file, connection, profile, catalog: task.catalog, element, button,
+        cancel: () => { if (libraryImport === task) endImport(); },
+        apply(plan) {
+          if (libraryImport !== task) return;
+          if (!importCurrent(task)) return endImport('The library changed. Choose the file again.');
+          endImport();
+          search.value = ''; filter.checked = false;
+          updateProfile(current => { current.enabled = plan.enabled; current.custom = plan.custom; });
+          resetVoiceView();
+          const pending = pendingSaves.get(chatId);
+          if (!pending) return fileMessage(notice.textContent || 'Could not save voice selections.');
+          pending.libraryModal = libraryModal;
+          fileMessage(`${plan.added} added · ${plan.existing} already enabled · ${plan.removed} disabled · ${plan.skipped} skipped.`);
+        },
+      });
+      library.replaceChildren(review);
+      review.querySelector('input').focus();
+    } catch (error) {
+      if (libraryImport === task) endImport(error.name === 'AbortError' ? '' : `Could not load library. ${error.message}`);
+    }
+  }
 
   const selectionChanged = (before, after) => before.connectionId !== after.connectionId || before.modelOverride !== after.modelOverride;
 
@@ -1244,11 +1453,11 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     }
   }
 
-  function voiceOptions(current, label, savedAssignment = false) {
+  function voiceOptions(current, label) {
     const options = [{ value: '', label }];
     const voices = usableVoices();
     if (current && !voices.some(voice => voice.id === current)) {
-      const hidden = savedAssignment && !activeProfile()?.enabled.includes(current);
+      const hidden = !activeProfile()?.enabled.includes(current);
       options.push({ value: current, label: `${voiceName(current)} · ${hidden ? 'hidden from library' : 'unavailable'}` });
     }
     return [...options, ...voices.map(voice => ({ value: voice.id, label: voice.name || voice.id }))];
@@ -1295,6 +1504,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const connection = activeConnection();
     if (libraryModal || !canEdit() || !settings.enabled || !connection) return;
     libraryNotice.textContent = '';
+    fileMessage('');
     if (ctx.ui.showModal) {
       const modal = ctx.ui.showModal({ title: 'Voice library', width: 720, maxHeight: 700 });
       libraryModal = modal;
@@ -1321,6 +1531,8 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     if (!modal) return;
     savePreviewText();
     libraryModal = null;
+    libraryImport = null;
+    library.replaceChildren(...libraryContents);
     stopLibraryPreview();
     library.remove();
     if (dismiss) modal.dismiss();
@@ -1383,6 +1595,10 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     const query = search.value.trim().toLowerCase();
     const { sceVoiceId: focusVoice, scePreviewId: focusPreview } = document.activeElement?.dataset ?? {};
     const connection = activeConnection();
+    if (libraryImport && !importCurrent(libraryImport)) endImport('The library changed. Choose the file again.');
+    fileSummary.textContent = `${connection?.model || connection?.provider || 'Default model'} · ${enabled.size} enabled`;
+    saveLibrary.disabled = !enabled.size;
+    loadLibrary.disabled = Boolean(libraryImport) || !canLoadLibrary(connection);
     const matches = { female: [], male: [], other: [] };
     for (const voice of voiceEntries(true)) {
       if ((!filter.checked || enabled.has(voice.id)) && `${voice.name || ''} ${voice.id}`.toLowerCase().includes(query)) {
@@ -1431,7 +1647,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
       const fallback = isNpc ? defaults.npc : defaults.main;
       const matched = defaults.npcMatches?.get(character.id);
       const selected = profile && Object.hasOwn(profile.assignments, character.id) ? profile.assignments[character.id] : '';
-      select.replaceChildren(...voiceOptions(selected, isNpc ? 'Use default NPC voice' : 'Use default main character voice', true).map(entry => {
+      select.replaceChildren(...voiceOptions(selected, isNpc ? 'Use default NPC voice' : 'Use default main character voice').map(entry => {
         const option = element('option', '', entry.label); option.value = entry.value;
         return option;
       }));
@@ -1510,6 +1726,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
     if (libraryModal && libraryButton.disabled) closeLibrary();
     const provider = connection?.provider === 'openvox_tts' ? 'OpenVox' : 'The TTS provider';
     catalogNotice.textContent = connectionsError || (catalogError ? `${provider} is unavailable. Showing saved voices.` : '');
+    if (catalogNotice.textContent) catalogNotice.textContent += ' Refresh voices before loading a library.';
     catalogNotice.hidden = !catalogNotice.textContent;
     renderVoices(); renderProfiles();
   }
@@ -1592,6 +1809,7 @@ function createCastVoicesUI(ctx, section, { element, control, button, requestSta
           return;
         }
         if (payload.error) {
+          if (libraryModal && pending.libraryModal === libraryModal) fileMessage(`Could not save voice selections. ${payload.error}`);
           if (selectionChanged(settings, authoritative)) resetVoiceSelection();
           settings = authoritative; render(); notice.textContent = payload.error; requestStatus();
         } else {
@@ -1668,6 +1886,8 @@ export function setup(ctx) {
     .sce-cast-settings,.sce-cast-library-inline{border:1px solid var(--lumiverse-border);border-radius:9px;padding:9px}
     .sce-cast-library{display:grid;gap:12px;color:var(--lumiverse-text)}.sce-cast-library-inline{display:grid;gap:9px}
     .sce-cast-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.sce-cast-tools>.sce-control{width:auto;flex:1 1 150px;min-width:0}
+    .sce-library-files>.sce-hint{flex:1 1 150px}.sce-library-review{display:grid;gap:12px;font-size:.8rem;overflow-wrap:anywhere;min-width:0}
+    .sce-library-review dl{margin:0}.sce-library-review ul{max-height:130px;overflow:auto;padding-left:20px}.sce-library-review .sce-actions{justify-content:flex-end}
     .sce-cast-sample{align-items:flex-end}.sce-cast-sample>.sce-field{flex:1 1 210px;min-width:0}.sce-cast-sample textarea{box-sizing:border-box;block-size:3.5em;resize:none;overflow-y:auto}
     .sce-cast-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.sce-cast-group{min-width:0;overflow:hidden;border:1px solid var(--lumiverse-border);border-radius:9px}.sce-cast-group:last-child{grid-column:1/-1}
     .sce-cast-group-header{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-bottom:1px solid var(--lumiverse-border);background:var(--lumiverse-bg-elevated,var(--lumiverse-bg))}.sce-cast-group-header h4{margin:0;font-size:.78rem;font-weight:600}
@@ -1881,7 +2101,7 @@ export function setup(ctx) {
   if (native) { badge = ctx.components.mountBadge(badgeSlot, { text: "Checking", color: "neutral", size: "pill" }); mounts.push(badge); }
   else { const text = element("span", "sce-hint", "Checking"); badgeSlot.append(text); badge = { update: props => { text.textContent = props.text; } }; }
 
-  const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus, requestId });
+  const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus, requestId, downloadJson });
   cleanups.push(() => castVoices.destroy());
   const snapshotSection = section("Continuity snapshot"), snapshotContent = element("div", "sce-field"), previewNotice = element("div", "sce-hint");
   previewNotice.hidden = true; snapshotSection.append(previewNotice, snapshotContent);
@@ -1924,11 +2144,14 @@ export function setup(ctx) {
     cleanupToken = null; cleanupButton.textContent = cleanupLabel;
     return [request];
   });
+  function downloadJson(filename, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename;
+    try { document.body.append(anchor); anchor.click(); }
+    finally { anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  }
   const download = button(setupSection, "Download JSON File", () => {
-    if (!downloadText) return;
-    const url = URL.createObjectURL(new Blob([downloadText], { type: "application/json" }));
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = "story-continuity-initial-setup.json";
-    document.body.append(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (downloadText) downloadJson("story-continuity-initial-setup.json", downloadText);
   }, true); download.hidden = true;
   const createButton = button(setupActions, "Create From Character Card", createFromCard, true);
   const importButton = button(setupActions, "Import Setup — Choose File", chooseImport);

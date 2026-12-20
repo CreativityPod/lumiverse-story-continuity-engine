@@ -712,6 +712,133 @@ test('a voice catalog can populate and accept assignments before a connection ha
   } finally { h.restore(); }
 });
 
+test('Voice Library downloads enabled choices, previews imports, and applies one scoped change after confirmation', async t => {
+  const connection = { id: 'local', provider: 'openvox_tts', model: 'default', voice: 'other' };
+  const voices = [{ id: 'old', name: 'Original' }, { id: 'new', name: 'Native name' }];
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'chosen' }] });
+    assert(url.endsWith('/voices/preview'));
+    return Response.json({ voices });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [connection] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const get = label => document.querySelector(`[aria-label="${label}"]`);
+  const saves = () => h.sent.filter(p => p.type === 'story_save_cast_voices');
+  const review = () => document.querySelector('.sce-library-review');
+  const choose = text => [...review().querySelectorAll('label')].find(label => label.textContent.includes(text)).querySelector('input').click();
+  let file, filename, blob;
+  t.mock.method(URL, 'createObjectURL', value => { blob = value; return 'blob:library'; });
+  t.mock.method(h.dom.window.HTMLAnchorElement.prototype, 'click', function () { filename = this.download; });
+  h.ctx.uploads.pickFile = async options => {
+    assert.equal(options.multiple, false);
+    return [{ bytes: new TextEncoder().encode(JSON.stringify(file)) }];
+  };
+  const load = async () => { h.button('Load Library').click(); await waitForCast(review); };
+  try {
+    h.status({ canUseCastVoices: true, castVoiceSettingsSource: 'card', castVoices: { enabled: true, connectionId: 'local',
+      modelOverride: 'chosen', profiles: [
+        { connectionId: 'local', model: 'chosen', enabled: ['old', 'special'], custom: ['special'],
+          main: 'old', npc: 'old', narrator: 'old', assignments: { 'char:ada': 'old' } },
+        { connectionId: 'local', model: 'default', enabled: ['other'] },
+      ] } });
+    await waitForCast(() => !get('Voice library').disabled);
+    get('Voice library').click();
+    await waitForCast(() => !h.button('Load Library').disabled);
+    h.button('Save Library').click();
+    assert.equal(filename, 'SCE_Voice_Library_chosen.json');
+    const saved = JSON.parse(await blob.text());
+    assert.deepEqual(saved, { format: 'sce_voice_library', version: 1, model: 'chosen', provider: 'openvox_tts',
+      voices: [{ id: 'old', name: 'Original' }, { id: 'special', name: 'special', custom: true }] });
+    file = { ...saved, model: 'another', voices: [{ id: 'new', name: 'Imported name' }, { id: 'old' }, { id: 'new' },
+      { id: 'wrong', name: '<img src=x>' }, { id: 'extra', custom: true }] };
+    await load();
+    assert.match(review().textContent, /Different model/);
+    assert.match(review().textContent, /5 in file · 2 matched · 1 missing · 1 duplicate ignored/);
+    assert.match(review().textContent, /1 to add · 1 already enabled · 0 to disable · 2 to skip/);
+    assert(!review().querySelector('img'));
+    assert(review().querySelector('input[type="radio"]').checked);
+    h.button('Cancel').click();
+    assert.equal(saves().length, 0);
+    await load();
+    h.button('Load Voices').click();
+    assert.equal(saves().length, 1);
+    const merge = saves()[0];
+    assert.equal(merge.scope, 'card');
+    assert.deepEqual(merge.settings.profiles[0].enabled, ['old', 'special', 'new']);
+    assert(get('Enable Native name').checked);
+    assert(!get('Enable Imported name'));
+    assert.match(document.body.textContent, /1 added · 1 already enabled · 0 disabled · 2 skipped/);
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: merge.requestId, settings: merge.settings });
+
+    file = { ...file, provider: 'different', voices: [{ id: 'new' }, { id: 'extra', custom: true }] };
+    await load();
+    assert.match(review().textContent, /Different provider/);
+    choose('Replace'); choose('Include unverified');
+    assert(h.button('Load Voices').disabled);
+    choose('different provider');
+    h.button('Load Voices').click();
+    const replace = saves().at(-1);
+    assert.equal(saves().length, 2);
+    assert.deepEqual(replace.settings, { ...merge.settings, profiles: [
+      { ...merge.settings.profiles[0], enabled: ['new', 'extra'], custom: ['special', 'extra'] }, merge.settings.profiles[1],
+    ] });
+    assert.equal(get('Default main character voice').value, 'old');
+    assert(get('Enable extra').checked);
+    assert(!get('Enable Original').checked);
+    h.backend({ type: 'story_cast_voices_saved', chatId: 'chat', requestId: replace.requestId, error: 'Storage full' });
+    assert(get('Enable Original').checked);
+    assert.match(document.querySelector('.sce-cast-library').textContent, /Storage full/);
+  } finally { h.restore(); }
+});
+
+test('loading an empty library requires a live catalog and ignores stale pickers and invalid files', async t => {
+  let online = false;
+  t.mock.method(globalThis, 'fetch', async url => url.endsWith('/models')
+    ? Response.json({ models: [{ id: 'v1' }] }) : Response.json(online ? { voices: [{ id: 'one', name: 'First' }] } : { error: 'offline' }));
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cloud', provider: 'p', model: 'v1' }] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const file = id => [{ bytes: new TextEncoder().encode(JSON.stringify({ format: 'sce_voice_library', version: 1,
+    provider: 'p', model: 'v1', voices: [{ id }] })) }];
+  const open = () => document.querySelector('[aria-label="Voice library"]').click();
+  const ready = () => !h.button('Load Library').disabled;
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'cloud', profiles: [{ connectionId: 'cloud', model: 'v1' }] } });
+    await waitForCast(() => document.body.textContent.includes('offline'));
+    open();
+    await waitForCast(() => document.body.textContent.includes('Refresh voices before loading'));
+    assert(h.button('Load Library').disabled);
+    assert(h.button('Save Library').disabled);
+    online = true;
+    h.button('Refresh voices').click();
+    await waitForCast(ready);
+    h.ctx.uploads.pickFile = async () => [{ bytes: new TextEncoder().encode('{}') }];
+    h.button('Load Library').click();
+    await waitForCast(() => document.body.textContent.includes('Unsupported Voice Library'));
+    h.ctx.uploads.pickFile = async () => file('missing');
+    h.button('Load Library').click();
+    await waitForCast(() => h.button('Load Voices'));
+    assert(h.button('Load Voices').disabled);
+    h.button('Cancel').click();
+    const pending = Promise.withResolvers();
+    h.ctx.uploads.pickFile = () => pending.promise;
+    h.button('Load Library').click();
+    h.button('Close voice library').click();
+    open();
+    pending.resolve(file('one'));
+    await waitForCast(ready);
+    assert(!h.button('Load Voices'));
+    assert(!h.sent.some(p => p.type === 'story_save_cast_voices'));
+    h.ctx.uploads.pickFile = async () => file('one');
+    h.button('Load Library').click();
+    await waitForCast(() => h.button('Load Voices'));
+    h.button('Load Voices').click();
+    assert.deepEqual(h.sent.at(-1).settings.profiles[0].enabled, ['one']);
+  } finally { h.restore(); }
+});
+
 test('the voice library keeps saved selections and names across an outage and retries on open', async t => {
   const voices = [{ id: 'heart', name: 'Heart' }, { id: 'michael', name: 'Michael', gender: 'male' }, { id: 'bella', name: 'Bella', gender: 'female' }];
   const connection = { id: 'local', name: 'OpenVox', provider: 'openvox_tts', model: 'kokoro', voice: 'michael' };
