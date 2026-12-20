@@ -1,3 +1,10 @@
+# 1.9.3
+
+- Choose a **TTS model** per character card or group chat. **Default model** follows the Lumiverse connection and preserves existing behavior. A named model stays selected when the connection default changes.
+- Use the selected model for the Voice Library, previews, and Cast Voices playback. **Follow Lumiverse narrator** retains the narrator's own settings.
+- Keep saved voice settings when a model becomes unavailable. Use **Refresh models** to check again.
+- Warn at 16 connection and model profiles per card or group chat and prevent new profiles from replacing saved ones.
+
 # 1.9.2
 
 - Save tracker settings automatically as they change.

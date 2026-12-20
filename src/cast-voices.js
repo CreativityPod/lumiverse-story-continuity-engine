@@ -3,6 +3,8 @@ export const DEFAULT_CAST_PREVIEW_TEXT = 'The lantern is lit. We can find our wa
 export const MAX_CAST_PREVIEW_LENGTH = 500;
 export const CAST_DECISION_TIMEOUT_MS = 3000;
 export const MAX_CAST_DECISION_TEXT = 24000;
+export const MAX_CAST_PROFILES = 16;
+export const CAST_PROFILE_LIMIT_NOTICE = `All ${MAX_CAST_PROFILES} Cast Voices profiles are in use. Choose a saved connection and model to keep your existing settings.`;
 
 export function normalizeCastPreviewText(value) {
   return typeof value === 'string' ? value.trim().slice(0, MAX_CAST_PREVIEW_LENGTH).replace(/[\uD800-\uDBFF]$/, '') : '';
@@ -12,13 +14,26 @@ const voiceId = value => typeof value === 'string' && value.length <= 512 ? valu
 const uniqueVoiceIds = value => Array.isArray(value) ? [...new Set(value.slice(0, 512).map(voiceId).filter(Boolean))] : [];
 export const castProfileKey = profile => JSON.stringify([profile.id ?? profile.connectionId, profile.model ?? '']);
 
+export function checkCastProfileLimit(profiles) {
+  if (profiles?.length > MAX_CAST_PROFILES) throw new Error(CAST_PROFILE_LIMIT_NOTICE);
+}
+
+export function resolveCastConnection(settings, connections) {
+  const connection = connections.find(entry => entry.id === settings.connectionId);
+  if (!connection || !settings.modelOverride) return connection;
+  // A connection's default voice may belong to a completely different model.
+  return { ...connection, model: settings.modelOverride, modelOverride: settings.modelOverride,
+    voice: connection.model === settings.modelOverride ? connection.voice : '' };
+}
+
 export function normalizeCastVoices(value) {
-  const profiles = Array.isArray(value?.profiles) ? value.profiles.slice(0, 16) : [];
+  const profiles = Array.isArray(value?.profiles) ? value.profiles.slice(0, MAX_CAST_PROFILES) : [];
   return {
     enabled: value?.enabled === true,
     autoPlay: value?.autoPlay === true,
     showPlaybackSummaryInChat: value?.showPlaybackSummaryInChat !== false,
     connectionId: voiceId(value?.connectionId),
+    modelOverride: value?.connectionId ? voiceId(value.modelOverride) : '',
     speakerMode: value?.speakerMode === 'decision' ? 'decision' : 'local',
     speakerConnectionId: voiceId(value?.speakerConnectionId),
     profiles: profiles.flatMap(profile => {
@@ -54,14 +69,21 @@ export function updateChatCastPreferences(chat, draft) {
     else if (profiles.has(key)) profiles.set(key, profile);
     else added.push(profile);
   }
+  const merged = [...added, ...profiles.values()];
+  checkCastProfileLimit(merged);
   return normalizeCastVoices({ enabled: draft.enabled, autoPlay: draft.autoPlay,
-    profiles: [...added, ...profiles.values()].map(({ connectionId, model, assignments }) => ({ connectionId, model, assignments })) });
+    profiles: merged.map(({ connectionId, model, assignments }) => ({ connectionId, model, assignments })) });
 }
 
 export function updateCardCastPreferences(current, previous, draft) {
   const { profiles, ...settings } = castCardPreferences(draft);
   const result = { ...current };
   for (const [field, value] of Object.entries(settings)) if (value !== previous[field]) result[field] = value;
+  // Concurrent edits must never pair a model with another chat's connection.
+  if (settings.connectionId !== previous.connectionId || settings.modelOverride !== previous.modelOverride) {
+    result.connectionId = settings.connectionId;
+    result.modelOverride = settings.modelOverride;
+  }
   const byKey = entries => new Map(entries.map(profile => [castProfileKey(profile), profile]));
   const before = byKey(castCardPreferences(previous).profiles), updated = byKey(current.profiles), addedProfiles = [];
   for (const profile of profiles) {
@@ -82,7 +104,9 @@ export function updateCardCastPreferences(current, previous, draft) {
     }
     updated.set(key, changed);
   }
-  return castCardPreferences(normalizeCastVoices({ ...result, profiles: [...addedProfiles, ...updated.values()] }));
+  const merged = [...addedProfiles, ...updated.values()];
+  checkCastProfileLimit(merged);
+  return castCardPreferences(normalizeCastVoices({ ...result, profiles: merged }));
 }
 
 export function castVoiceDefaults(profile, voices, connection, characters) {
@@ -256,11 +280,12 @@ export function planCastSpeech(content, { characters, profile, voices, connectio
     const voice = inherited?.voice ?? (action === 'narration' ? defaults.narrator : selectedVoice || fallback) ?? '';
     const fallbackVoice = action !== 'narration' && selectedVoice && selectedVoice !== fallback ? fallback ?? '' : undefined;
     const connectionId = inherited?.connectionId ?? connection?.id;
+    const model = inherited ? undefined : connection?.modelOverride;
     const parameters = inherited?.parameters;
     const last = output.at(-1);
-    if (last?.voice === voice && last.connectionId === connectionId && last.parameters === parameters
+    if (last?.voice === voice && last.connectionId === connectionId && last.model === model && last.parameters === parameters
       && last.fallbackVoice === fallbackVoice && last.text.length + text.length < 3500) last.text += ` ${text}`;
-    else output.push({ voice, text, ...(connectionId ? { connectionId } : {}), ...(parameters ? { parameters } : {}),
+    else output.push({ voice, text, ...(connectionId ? { connectionId } : {}), ...(model ? { model } : {}), ...(parameters ? { parameters } : {}),
       ...(fallbackVoice !== undefined ? { fallbackVoice } : {}) });
   }
   return output;

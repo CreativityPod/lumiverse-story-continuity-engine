@@ -89,6 +89,7 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
   const calls = [], voices = [{ id: 'heart', name: 'Heart' }, { id: 'michael', name: 'Michael' }, { id: 'bella', name: 'Bella' }];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     calls.push({ url, body: options?.body });
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'kokoro' }] });
     if (url.endsWith('/voices')) return Response.json({ voices });
     if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true, ttsAutoPlay: nativeAutoPlay, ttsVolume: 0.8 } });
     if (url.endsWith('/synthesize')) {
@@ -203,6 +204,7 @@ test('Decision can correct local speakers and playback reports partial matches a
     return controller.signal;
   });
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'kokoro' }] });
     if (url.endsWith('/voices')) return Response.json({ voices: [
       { id: 'narrator', name: 'narrator' }, { id: 'main', name: 'main' }, { id: 'npc', name: 'npc', gender: 'female' },
       { id: 'disabled', name: 'Disabled', gender: 'female' },
@@ -330,6 +332,7 @@ test('followed narration synthesizes on its Lumiverse connection while dialogue 
     chatNarrator: { connectionId: 'cloud', voice: '', parameters: { speed: 0.9 } } };
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'kokoro' }] });
     if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'main', name: 'Michael' }, { id: 'npc', name: 'Heart' }] });
     if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsSpeed: 1.1, narrationVoice: { connectionId: 'cast', voice: 'main' } } });
     if (url.endsWith('/synthesize')) { calls.push(JSON.parse(options.body)); return new Response(new Blob(['audio'], { type: 'audio/mpeg' })); }
@@ -364,6 +367,7 @@ test('the grouped library uses a Lumiverse modal and allows only one preview thr
   const activeClips = [], pending = [];
   mockCastAudio(t, source => activeClips.push(source));
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'kokoro' }] });
     if (url.endsWith('/voices')) return Response.json({ voices: [
       { id: 'bella', name: 'Bella', gender: 'female' }, { id: 'george', name: 'George', gender: 'male' }, { id: 'studio', name: 'Studio' },
     ] });
@@ -456,10 +460,168 @@ test('the grouped library uses a Lumiverse modal and allows only one preview thr
   } finally { h.restore(); }
 });
 
+for (const native of [false, true]) test(`a card pin routes the library, preview and reply independently of the default (${native ? 'native' : 'fallback'})`, async t => {
+  mockCastAudio(t);
+  const connection = { id: 'local', name: 'OpenVox', provider: 'openvox_tts', model: 'a', voice: 'voice-a' };
+  const message = { id: 'reply', content: 'Ada: “Ready?”', swipe_id: 0, hasAudio: false, audioId: null };
+  const catalogs = [], spoken = [];
+  let models = ['a', 'b', 'c'], online = true;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/models')) return Response.json(online ? { models: models.map(id => ({ id, label: 'Model ' + id })) } : { error: 'Offline' });
+    if (url.endsWith('/voices/preview')) {
+      catalogs.push([options.method, JSON.parse(options.body)]);
+      return Response.json({ voices: [{ id: 'voice-b', name: 'Bravo' }, { id: 'custom-b', name: 'Custom B' }] });
+    }
+    if (url.endsWith('/voices')) return Response.json({ voices: [{ id: connection.voice, name: 'Default voice' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: {} });
+    if (url.endsWith('/synthesize')) {
+      spoken.push(JSON.parse(options.body));
+      return new Response(new Blob(['audio'], { type: 'audio/mpeg' }));
+    }
+    if (url.endsWith('/save-message-audio')) return Response.json({});
+    throw new Error(url);
+  });
+  const h = mountHarness(native, {
+    connections: { list: async () => [{ ...connection }] },
+    messages: { getContent: () => message.content, getRecent: () => [message] }, tts: { stop() {} },
+  });
+  const get = label => document.querySelector(`[aria-label="${label}"]`);
+  const choose = (label, value) => {
+    const input = get(label);
+    input.value = value;
+    input.dispatchEvent(new window.Event('change'));
+  };
+  const saves = () => h.sent.filter(p => p.type === 'story_save_cast_voices');
+  try {
+    h.status({ canUseCastVoices: true, castVoiceSettingsSource: 'card', castVoices: {
+      enabled: true, connectionId: 'local', profiles: [
+        { connectionId: 'local', model: 'a', main: 'voice-a', enabled: ['voice-a'], assignments: { 'char:ada': 'voice-a' } },
+        { connectionId: 'local', model: 'b', main: 'voice-b', narrator: 'voice-b', enabled: ['voice-b', 'custom-b'], assignments: { 'char:ada': 'custom-b' } },
+      ],
+    } });
+    await waitForCast(() => get('TTS model').options.length === 4);
+    assert.equal(get('TTS model').selectedOptions[0].textContent, 'Default model');
+    assert.match(document.body.textContent, /Currently using a from/);
+    choose('TTS model', 'b');
+    await waitForCast(() => get('Voice for Ada').selectedOptions[0].textContent === 'Custom B');
+    assert.equal(saves().at(-1).scope, 'card');
+    assert.equal(saves().at(-1).settings.modelOverride, 'b');
+    assert.equal(saves().at(-1).settings.profiles.length, 2);
+    assert.deepEqual(catalogs[0], ['POST', { connection_id: 'local', provider: 'openvox_tts', model: 'b' }]);
+    connection.model = 'c'; connection.voice = 'voice-c';
+    h.button('Refresh models').click();
+    await waitForCast(() => catalogs.length === 2 && !h.button('Refresh models').disabled);
+    assert.equal(get('TTS model').value, 'b');
+    assert.equal(get('Default main character voice').value, 'voice-b');
+    get('Voice library').click();
+    await waitForCast(() => get('Preview Bravo'));
+    assert(!get('Enable voice-c'));
+    get('Preview Bravo').click();
+    await waitForCast(() => spoken.length === 1 && get('Preview Bravo'));
+    h.button('Close voice library').click();
+    const speaker = castSpeaker(h, 'reply');
+    speaker.click();
+    const read = () => h.sent.find(p => p.type === 'story_cast_voice_message');
+    await waitForCast(read);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
+    await waitForCast(() => speaker.title === 'Play with TTS');
+    assert.deepEqual(spoken.map(x => [x.model, x.voice]), [['b', 'voice-b'], ['b', 'custom-b']]);
+
+    online = false;
+    h.button('Refresh models').click();
+    await waitForCast(() => document.body.textContent.includes('Offline'));
+    assert.equal(get('TTS model').value, 'b');
+    online = true; models = ['a', 'c'];
+    h.button('Refresh models').click();
+    await waitForCast(() => document.body.textContent.includes('Saved TTS model “b” is unavailable'));
+    assert.equal(get('TTS model').value, 'b');
+    let forwarded = false;
+    speaker.addEventListener('click', () => { forwarded = true; });
+    speaker.click();
+    assert(!forwarded);
+    assert.equal(spoken.length, 2);
+    assert.equal(saves().length, 1);
+    choose('TTS model', '');
+    await waitForCast(() => get('Default main character voice').value === 'voice-c');
+    assert.equal(saves().at(-1).settings.modelOverride, '');
+    assert.match(document.body.textContent, /Currently using c from/);
+    choose('TTS model', 'a');
+    assert.equal(get('Voice for Ada').value, 'voice-a');
+    assert.equal(saves().at(-1).settings.profiles.find(p => p.model === 'b').assignments['char:ada'], 'custom-b');
+  } finally { h.restore(); }
+});
+
+test('switching models discards stale voices, keeps new profiles separate and clears a pin on connection change', async t => {
+  const slow = Promise.withResolvers();
+  let signal;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/models')) return Response.json({ models: ['original', 'slow', 'fast'].map(id => ({ id })) });
+    if (url.endsWith('/voices/preview')) {
+      if (JSON.parse(options.body).model === 'slow') { signal = options.signal; return slow.promise; }
+      return Response.json({ voices: [{ id: 'v2', name: 'Second' }] });
+    }
+    return Response.json({ voices: [{ id: 'v1', name: 'First' }] });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => ['one', 'two'].map(id => ({ id, name: id, provider: 'openvox_tts', model: 'original', voice: 'v1' })) },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const get = label => document.querySelector(`[aria-label="${label}"]`);
+  const choose = (label, value) => { get(label).value = value; get(label).dispatchEvent(new window.Event('change')); };
+  const lastSave = () => h.sent.filter(entry => entry.type === 'story_save_cast_voices').at(-1).settings;
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'one',
+      profiles: [{ connectionId: 'one', model: 'original', main: 'v1', enabled: ['v1'] }] } });
+    await waitForCast(() => get('TTS model').options.length === 4);
+    choose('TTS model', 'slow');
+    assert.deepEqual(lastSave().profiles[0].enabled, []);
+    choose('TTS model', 'fast');
+    assert(signal.aborted);
+    get('Voice library').click();
+    await waitForCast(() => get('Enable Second'));
+    slow.resolve(Response.json({ voices: [{ id: 'late', name: 'Stale' }] }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert(!get('Enable Stale'));
+    assert(!get('Enable First'));
+    get('Enable Second').click();
+    assert.deepEqual(lastSave().profiles.find(p => p.model === 'fast').enabled, ['v2']);
+    choose('TTS connection', 'two');
+    assert.equal(lastSave().modelOverride, '');
+    assert.equal(get('TTS model').value, '');
+    assert.equal(get('Default main character voice').value, 'v1');
+    assert(!get('Enable Second'));
+    assert.deepEqual(lastSave().profiles.find(p => p.model === 'original' && p.connectionId === 'one').enabled, ['v1']);
+  } finally { h.restore(); }
+});
+
+test('a full card keeps all profiles and allows only saved model combinations', async t => {
+  const profiles = Array.from({ length: 16 }, (_, i) => ({ connectionId: 'cast', model: 'm' + i, main: 'v' + i, enabled: ['v' + i] }));
+  t.mock.method(globalThis, 'fetch', async url => url.endsWith('/models')
+    ? Response.json({ models: [...profiles.map(p => ({ id: p.model })), { id: 'new' }] })
+    : Response.json({ voices: [] }));
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'cast', provider: 'openvox_tts', model: 'm0', voice: 'v0' }] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'cast', profiles } });
+    const dropdown = document.querySelector('[aria-label="TTS model"]');
+    await waitForCast(() => dropdown.options.length === 18);
+    dropdown.value = 'new'; dropdown.dispatchEvent(new window.Event('change'));
+    assert.equal(dropdown.value, '');
+    assert.match(document.body.textContent, /16 Cast Voices profiles/);
+    assert(!h.sent.some(p => p.type === 'story_save_cast_voices'));
+    dropdown.value = 'm15'; dropdown.dispatchEvent(new window.Event('change'));
+    assert.equal(h.sent.at(-1).settings.modelOverride, 'm15');
+    assert.deepEqual(h.sent.at(-1).settings.profiles.map(p => p.model), profiles.map(p => p.model));
+  } finally { h.restore(); }
+});
+
 test('a voice catalog can populate and accept assignments before a connection has a saved default', async t => {
   const calls = [];
   t.mock.method(globalThis, 'fetch', async url => {
     calls.push(url);
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'v2' }] });
     return Response.json({ voices: [{ id: 'custom-b', name: 'Voice B' }] });
   });
   const h = mountHarness(false, {
@@ -472,7 +634,7 @@ test('a voice catalog can populate and accept assignments before a connection ha
     await waitForCast(() => h.sent.some(entry => entry.type === 'story_save_cast_voices'));
     document.querySelector('button[aria-label="Voice library"]').click();
     for (let i = 0; i < 30 && !document.querySelector('[aria-label="Enable Voice B"]'); i++) await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/voices', '/api/v1/tts-connections/cloud/voices']);
+    assert.deepEqual(calls, ['/api/v1/tts-connections/cloud/models', '/api/v1/tts-connections/cloud/voices', '/api/v1/tts-connections/cloud/voices']);
     document.querySelector('[aria-label="Enable Voice B"]').click();
     assert.equal(h.sent.at(-1).requestId, 'host-cast-request-id');
     assert.equal(h.sent.at(-1).settings.profiles[0].connectionId, 'cloud');
@@ -489,6 +651,7 @@ test('the voice library keeps saved selections and names across an outage and re
   ] };
   let online = false, attempts = 0;
   t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'kokoro' }] });
     assert(url.endsWith('/voices'));
     attempts++;
     return Response.json(online ? { voices } : { error: 'Service offline' });

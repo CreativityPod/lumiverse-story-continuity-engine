@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { castVoiceGroup, inheritedCastNarrator, normalizeCastVoices, planCastSpeech } from '../src/cast-voices.js';
+import { castVoiceGroup, inheritedCastNarrator, normalizeCastVoices, planCastSpeech, resolveCastConnection, updateCardCastPreferences, updateChatCastPreferences } from '../src/cast-voices.js';
 
 const characters = [
   { id: 'char:rowan', name: 'Rowan Vale', role: 'main' },
@@ -40,6 +40,36 @@ test('normalizing settings retains disabled assignments and rejects malformed pr
   assert.deepEqual(settings.profiles, [{ connectionId: 'local', model: 'kokoro', enabled: ['heart'], custom: ['voice.wav'],
     narrator: '', main: 'heart', npc: '', assignments: { 'imported-character-id': 'unavailable' } }]);
   assert.equal(normalizeCastVoices(null).enabled, false);
+  assert.equal(settings.modelOverride, '');
+  assert.equal(normalizeCastVoices({ connectionId: 'cast', modelOverride: 10 }).modelOverride, '');
+});
+
+test('a pinned model stays separate from a followed narrator on the same connection and voice', () => {
+  const settings = normalizeCastVoices({ connectionId: 'cast', modelOverride: ' pinned ' });
+  const host = { id: 'cast', model: 'other', voice: 'other-voice' };
+  const connection = resolveCastConnection(settings, [host]);
+  assert.equal(connection.voice, '');
+  assert.equal(host.model, 'other');
+  const profile = { ...routing.profile, narrator: '', assignments: {} };
+  const narrator = { connectionId: 'cast', voice: profile.main };
+  const plan = planCastSpeech('The door opened. “Wait.”', { ...routing, profile, connection, narrator });
+  assert.deepEqual(plan, [
+    { text: 'The door opened.', connectionId: 'cast', voice: 'Michael' },
+    { text: 'Wait.', connectionId: 'cast', model: 'pinned', voice: 'Michael' },
+  ]);
+});
+
+test('model edits keep their connection across concurrent card changes and protect a full assignment store', () => {
+  const before = normalizeCastVoices({ connectionId: 'a' });
+  const current = normalizeCastVoices({ connectionId: 'b', modelOverride: 'model-b' });
+  assert.equal(updateCardCastPreferences(current, before, { ...before, modelOverride: 'model-a' }).connectionId, 'a');
+  assert.equal(updateCardCastPreferences(current, before, { ...before, connectionId: 'c' }).modelOverride, '');
+  const chat = normalizeCastVoices({ profiles: Array.from({ length: 16 }, (_, i) => ({
+    connectionId: 'a', model: String(i), assignments: { someone: 'v' },
+  })) });
+  assert.throws(() => updateChatCastPreferences(chat, { profiles: [
+    { connectionId: 'b', model: 'new', assignments: { someone: 'v2' } },
+  ] }), /16 Cast Voices profiles/);
 });
 
 test('a followed narrator keeps its connection and parameters, and NPC and unattributed dialogue have separate fallbacks', () => {

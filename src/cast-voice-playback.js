@@ -51,7 +51,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     const response = await castVoiceRequest('/tts/synthesize', {
       method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
       headers: { 'Content-Type': 'application/json', Accept: 'audio/*' },
-      body: JSON.stringify({ connectionId: item.connectionId, voice: item.voice, text: item.text,
+      body: JSON.stringify({ connectionId: item.connectionId, model: item.model, voice: item.voice, text: item.text,
         parameters: { ...(Number.isFinite(speed) ? { speed } : {}), ...item.parameters } }),
     });
     const clip = await response.blob();
@@ -61,7 +61,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
 
   async function synthesizeCastSegment(item, speed, signal, unavailableVoices) {
     if (item.fallbackVoice === undefined) return synthesize(item, speed, signal);
-    const key = JSON.stringify([item.connectionId, item.voice]);
+    const key = JSON.stringify([item.connectionId, item.model, item.voice]);
     if (!unavailableVoices.has(key)) {
       try { return await synthesize(item, speed, signal); }
       catch (error) {
@@ -69,6 +69,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
         unavailableVoices.add(key);
       }
     }
+    if (item.model && !item.fallbackVoice) throw new Error('Choose a fallback voice for the selected TTS model.');
     return synthesize({ ...item, voice: item.fallbackVoice }, speed, signal);
   }
 
@@ -106,7 +107,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       job.message = message;
       signal.throwIfAborted();
       if (!preview && (!message || automatic && (message.hasAudio || message.content !== expectedContent))) {
-        if (!automatic) forward(button, chatId);
+        if (!automatic && !routing.connection.modelOverride) forward(button, chatId);
         return;
       }
       const hostSettings = await settingsPromise;
@@ -126,8 +127,9 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       const segments = preview ? null : parseCastSpeech(message.content, routing.characters, speechRules).segments;
       const validPlan = plan => plan.length > 0 && plan.length <= 80 && plan.every(item => item.text.length <= 5000);
       const options = { ...routing, narrator, speechRules, segments };
-      let plan = preview ? [{ connectionId: routing.connection.id, ...preview }] : planCastSpeech(message.content, options);
+      let plan = preview ? [{ connectionId: routing.connection.id, model: routing.connection.modelOverride, ...preview }] : planCastSpeech(message.content, options);
       if (!validPlan(plan)) {
+        if (routing.connection.modelOverride) throw new Error('No valid playback plan for the selected TTS model.');
         if (!automatic) forward(button, chatId);
         return;
       }
@@ -165,6 +167,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
         }
         decisionFeedback({ outcome, matched, total: quotes.length, elapsedMs: performance.now() - started }, message);
       }
+      if (plan.some(item => item.model && !item.voice)) throw new Error('Choose a voice for the selected TTS model.');
       const unavailableVoices = new Set();
       const prepare = item => synthesizeCastSegment(item, hostSettings?.ttsSpeed, signal, unavailableVoices)
         .then(clip => ({ clip }), error => ({ error }));
@@ -192,7 +195,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       if (!signal.aborted) {
         controller.abort();
         feedback(`Cast Voices: ${error.message ?? error}`, messageId);
-        if (!parts.length && !automatic && /connection not found|unknown TTS provider/i.test(error.message)) forward(button, chatId);
+        if (!routing.connection.modelOverride && !parts.length && !automatic && /connection not found|unknown TTS provider/i.test(error.message)) forward(button, chatId);
       }
     } finally {
       if (session === job) { job.unmark(); session = null; }
@@ -248,6 +251,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     event.preventDefault();
     event.stopImmediatePropagation();
     if (session?.messageId === messageId) { stop(); return; }
+    if (routing.blocked) { feedback(routing.blocked, messageId); return; }
     void start(routing, { messageId, button }).catch(error => feedback(error.message, messageId));
   }
 
@@ -261,7 +265,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     stopPreview() { if (session?.preview) stop(); },
     autoPlay(payload) {
       const routing = context();
-      if (routing?.autoPlay && payload?.chatId === routing.chatId && payload.messageId && typeof payload.content === 'string'
+      if (routing?.autoPlay && !routing.blocked && payload?.chatId === routing.chatId && payload.messageId && typeof payload.content === 'string'
         && payload.generationType !== 'impersonate' && !payload.impersonateDraft && !payload.error && audioContext?.state === 'running' && !session) {
         void start(routing, { messageId: payload.messageId, automatic: true, expectedContent: payload.content }).catch(error => feedback(error.message, payload.messageId));
       }
