@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.9.3** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.10.0** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.9.3.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.10.0.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
@@ -91,6 +91,27 @@ Each card or group chat stores up to 16 connection and model combinations. Switc
 4. Keep **Merge** to add voices or choose **Replace** to enable only imported voices. Select **Load Voices**. If no IDs qualify, the library stays unchanged.
 
 Imports are limited to 4 MiB and 512 unique voice IDs. They affect only the current connection and model. Assignments and role defaults stay intact, but **Voice Library Match** may select different NPC voices.
+
+## Living Cast
+
+Living Cast is optional. It animates assigned speakers during Cast Voices playback using a **local** ComfyUI server. Narration and characters without portraits stay audio only. SCE still saves the usual message audio to Lumiverse. Video never goes to the Lumiverse server.
+
+### Setup
+
+1. Use Lumiverse over HTTPS or localhost in a modern browser on the **same computer as ComfyUI**. Enable Cast Voices, grant **Media** and **UI Panels**, then open **Story Continuity → Cast Voices → Living Cast**. Enable **Animate portraits on this device**.
+2. Use your existing ComfyUI installation with FLOAT and its weights, Deno custom nodes and VideoHelperSuite with H.264 support. For separate browser origins, add the exact option shown in the drawer to your ComfyUI launch command and restart ComfyUI. For example, if you open Lumiverse at `https://stories.example/chat`, use `--enable-cors-header https://stories.example`. Include a non-default port when present. Use a trusted origin only. Keep ComfyUI bound to loopback and avoid wildcard CORS. This grants the named site access to ComfyUI's API.
+3. Enter the local ComfyUI address (default `http://127.0.0.1:8188`). Grant browser local network access if prompted. **Check connection** reads the six node definitions without generating media. If blocked, check ComfyUI's origin setting and the host's connection and media policies.
+4. Choose a single-face PNG, JPEG or WebP for each desired character, NPC or narrator. Keep the face near the center of the photo. **From speech** lets FLOAT infer the expression. Choose a different preset to override it. Portrait size controls the floating gallery, leaving the render resolution unchanged.
+5. Use the reply speaker icon to generate and play the performance. The gallery highlights the current speaker. **Use audio now** skips further rendering for this reply. Stop with the same speaker icon. Use the saved message audio player for replay, pause, speed and seeking where available.
+
+### Storage and limits
+
+- ComfyUI keeps portraits and mono PCM speech under `input/LivingCast/` and silent clips under `output/LivingCast/dialogue/`. Removing a portrait unassigns it. It leaves files on disk. Manage those directories manually when the files are no longer needed. ComfyUI may retain additional temporary files and history.
+- Per-chat settings, file references and saved audio timelines live in this browser profile under this Lumiverse origin. Clearing site data or switching devices loses those references. No video bytes are stored in browser databases. Use the same browser profile and ComfyUI library to replay animations.
+- Previously saved audio without a timeline plays normally. A missing clip or changed portrait falls back to a still on replay. Regenerating through the speaker icon builds a fresh timeline and checks the local cache. SCE requests confirmation before replacing saved audio.
+- The player buffers one passage ahead. Passages over 30 seconds use stills to limit memory use. If rendering fails or takes over 90 seconds, playback continues with audio. Stopping discards pending work in the browser. Already submitted ComfyUI jobs may finish, so other queued workflows are never interrupted.
+- Speaker detection follows Cast Voices. A single main character can represent unattributed dialogue. Ambiguous group dialogue and untracked NPCs have no assigned portrait. Native playback that bypasses the saved HTML audio element cannot drive the gallery.
+
 
 ## Original setup import/export
 

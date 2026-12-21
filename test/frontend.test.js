@@ -1384,3 +1384,73 @@ test("widget follows the active chat immediately and respects Home, disabled pre
     const count = h.widgets.length; h.events.get("CHAT_SWITCHED")({ chatId: "third" }); assert.equal(h.widgets.length, count);
   } finally { h.restore(); }
 });
+
+test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure, and cleans up across chats', async t => {
+  const content = 'Ada: “Here.”\nMara: “Yes.”';
+  const message = { id: 'story', content, swipe_id: 0, hasAudio: false, audioId: null };
+  const speech = [];
+  let uploads = 0, saved = 0;
+  mockCastAudio(t);
+  globalThis.AudioContext.prototype.decodeAudioData = async () => ({
+    duration: 1, length: 4, sampleRate: 24000, numberOfChannels: 1, getChannelData: () => new Float32Array(4),
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/models')) return Response.json({ models: [] });
+    if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'voice' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true } });
+    if (url.endsWith('/synthesize')) {
+      const item = JSON.parse(options.body);
+      speech.push(item.text);
+      assert.equal(item.speakerId, undefined);
+      return new Response(new Blob(['test'], { type: 'audio/wav' }));
+    }
+    if (url.endsWith('/upload/image')) {
+      uploads++;
+      if (options.body.get('subfolder') === 'LivingCast/portraits') {
+        return Response.json({ type: 'input', subfolder: 'LivingCast/portraits', name: options.body.get('image').name });
+      }
+      throw new Error('Offline');
+    }
+    if (url.endsWith('/save-message-audio')) {
+      assert.equal(options.body.getAll('segment').length, 2);
+      saved++;
+      return Response.json({ swipe_id: 0, audio: { id: 'voice-track' } });
+    }
+    throw new Error('Unexpected request ' + url);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'local', provider: 'openvox_tts', model: 'one', voice: 'voice' }] },
+    messages: { getContent: () => content, getRecent: () => [message] }, tts: { stop() {} },
+  });
+  try {
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+    h.status({ snapshot, canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'local', profiles: [
+      { connectionId: 'local', model: 'one', enabled: ['voice'], main: 'voice', npc: 'voice', narrator: 'voice' },
+    ] } });
+    await waitForCast(() => !document.querySelector('button[aria-label="Voice library"]').disabled);
+    assert.equal(uploads, 0);
+    const toggle = document.querySelector('[aria-label="Animate portraits on this device"]');
+    assert(!toggle.checked);
+    toggle.click();
+    assert(document.querySelector('[aria-label="Portrait for Narrator"]'));
+    const picker = document.querySelector('[aria-label="Portrait for Ada"]');
+    Object.defineProperty(picker, 'files', { value: [new Blob(['portrait'], { type: 'image/png' })] });
+    picker.dispatchEvent(new window.Event('change'));
+    await waitForCast(() => document.querySelector('.sce-living-gallery img'));
+    assert.equal(document.querySelector('.sce-living-gallery img').alt, 'Ada');
+    castSpeaker(h, 'story').click();
+    const read = () => h.sent.find(entry => entry.type === 'story_cast_voice_message');
+    await waitForCast(read);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
+    await waitForCast(() => saved === 1);
+    assert.deepEqual(speech, ['Here.', 'Yes.']);
+    assert.equal(uploads, 2);
+    assert.match(document.querySelector('.sce-living-stage').textContent, /Continuing with audio/);
+    const timeline = JSON.parse(window.localStorage.getItem('sce:living:audio:["chat","voice-track"]'));
+    assert.deepEqual(timeline.turns.map(turn => turn.speakerId), ['char:ada', 'npc:mara']);
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    assert.equal(document.querySelector('.sce-living-stage'), null);
+    assert(!toggle.checked);
+  } finally { h.restore(); }
+});

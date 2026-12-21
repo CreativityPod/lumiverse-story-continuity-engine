@@ -11,7 +11,7 @@ const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(re
 const abortError = () => new DOMException('Playback stopped', 'AbortError');
 const rejectedVoice = /\b(?:unknown|invalid|unsupported|unrecognized)\s+voice\b|\bvoice(?:[_ -]id)?[_ -](?:not[_ -]found|does not exist)\b|\bvoice[^\n]{0,90}\b(?:not found|does not exist|is invalid|is not supported)\b/i;
 
-export function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback, decisionFeedback }) {
+export function createCastVoicePlayback(ctx, { context, readMessage, decide, living, feedback, decisionFeedback }) {
   let audioContext, session, confirmation;
   const forwarded = new WeakSet();
   const AudioEngine = globalThis.AudioContext ?? globalThis.webkitAudioContext;
@@ -32,18 +32,20 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     return ready;
   }
 
-  async function playClip(blob, volume, signal) {
-    const buffer = await audioContext.decodeAudioData(await blob.arrayBuffer());
+  async function playClip(buffer, volume, signal, performanceTrack, turn) {
     signal.throwIfAborted();
     const source = audioContext.createBufferSource(), gain = audioContext.createGain();
     source.buffer = buffer;
     gain.gain.value = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : .8;
     source.connect(gain).connect(audioContext.destination);
     await new Promise((resolve, reject) => {
-      const abort = () => { source.stop(); reject(abortError()); };
-      source.onended = () => { signal.removeEventListener('abort', abort); source.disconnect(); gain.disconnect(); resolve(); };
+      let finish;
+      const abort = () => { finish?.(); source.stop(); reject(abortError()); };
+      source.onended = () => { finish?.(); signal.removeEventListener('abort', abort); source.disconnect(); gain.disconnect(); resolve(); };
       signal.addEventListener('abort', abort, { once: true });
-      source.start();
+      const startTime = audioContext.currentTime;
+      source.start(startTime);
+      finish = performanceTrack?.start(turn, audioContext, startTime);
     });
   }
 
@@ -125,7 +127,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       const speechRules = hostSettings?.speechDetectionRules;
       const segments = preview ? null : parseCastSpeech(message.content, routing.characters, speechRules).segments;
       const validPlan = plan => plan.length > 0 && plan.length <= 80 && plan.every(item => item.text.length <= 5000);
-      const options = { ...routing, narrator, speechRules, segments };
+      const performanceTrack = preview ? null : living?.begin(signal);
+      const options = { ...routing, narrator, speechRules, segments, identifySpeakers: Boolean(performanceTrack) };
       let plan = preview ? [{ connectionId: routing.connection.id, model: routing.connection.modelOverride, ...preview }] : planCastSpeech(message.content, options);
       if (!validPlan(plan)) {
         if (routing.connection.modelOverride) throw new Error('No valid playback plan for the selected TTS model.');
@@ -169,14 +172,20 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       if (plan.some(item => item.model && !item.voice)) throw new Error('Choose a voice for the selected TTS model.');
       const unavailableVoices = new Set();
       const prepare = item => synthesizeCastSegment(item, hostSettings?.ttsSpeed, signal, unavailableVoices)
-        .then(clip => ({ clip }), error => ({ error }));
+        .then(async clip => {
+          signal.throwIfAborted();
+          const buffer = await audioContext.decodeAudioData(await clip.arrayBuffer());
+          signal.throwIfAborted();
+          // Start rendering immediately. Synthesize the next passage while this one renders.
+          return { clip, buffer, turn: performanceTrack?.prepare(item.speakerId, buffer) };
+        }).catch(error => ({ error }));
       let pending = prepare(plan[0]);
       for (let i = 0; i < plan.length; i++) {
-        const { clip, error } = await pending;
+        const { clip, buffer, turn, error } = await pending;
         if (error) throw error;
         signal.throwIfAborted();
         if (i + 1 < plan.length) pending = prepare(plan[i + 1]);
-        await playClip(clip, hostSettings?.ttsVolume, signal);
+        await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await turn);
         parts.push(clip);
       }
       if (preview) return;
@@ -189,7 +198,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       form.append('messageId', messageId);
       form.append('swipeId', String(message.swipe_id));
       parts.forEach((part, index) => form.append('segment', part, `cast-${index}`));
-      await castVoiceRequest('/tts/save-message-audio', { method: 'POST', body: form, signal });
+      const saved = await castVoiceRequest('/tts/save-message-audio', { method: 'POST', body: form, signal });
+      if (performanceTrack) performanceTrack.save(message, await saved.json().catch(() => null));
     } catch (error) {
       if (!signal.aborted) {
         controller.abort();

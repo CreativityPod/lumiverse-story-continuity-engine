@@ -1,4 +1,5 @@
 import { CAST_DECISION_TIMEOUT_MS, DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_PREVIEW_LENGTH, MAX_CAST_PROFILES, CAST_PROFILE_LIMIT_NOTICE, castProfileKey, castVoiceDefaults, castVoiceGroup, normalizeCastPreviewText, normalizeCastVoices, resolveCastConnection } from './cast-voices.js';
+import { createLivingCast } from './living-cast.js';
 import { castVoiceRequest, createCastVoicePlayback } from './cast-voice-playback.js';
 import { MAX_LIBRARY_BYTES, exportVoiceLibrary, readVoiceLibrary, voiceLibraryReview } from './cast-voice-library.js';
 
@@ -160,7 +161,8 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     });
   }
 
-  const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, decide, feedback: showPlaybackNotice, decisionFeedback: showDecisionSummary }) : null;
+  const living = supported ? createLivingCast(ctx, { element, control, button }) : null;
+  const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, decide, living, feedback: showPlaybackNotice, decisionFeedback: showDecisionSummary }) : null;
   const description = element('div', 'sce-hint', 'Enable text-to-speech in Lumiverse, then use the existing speaker button to hear the cast voices in this chat.');
   section.append(description);
   const master = control('switch', section, 'Use Cast Voices in this chat', false, {}, value => {
@@ -169,6 +171,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
   });
   const fields = element('fieldset', 'sce-cast-fields');
   section.append(fields);
+  if (living) fields.append(living.details);
   const ttsDetails = element('details', 'sce-details sce-cast-settings');
   const defaults = element('div', 'sce-details-body');
   ttsDetails.append(element('summary', '', 'TTS settings'), defaults);
@@ -778,6 +781,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     if (decisionSummary && Boolean(playbackNotice) !== settings.showPlaybackSummaryInChat)
       showChatPlaybackNotice(settings.showPlaybackSummaryInChat ? decisionSummary.text : '', decisionSummary.message.id, true);
     fields.disabled = !editable;
+    living?.update(chatId, editable && settings.enabled, characters);
     settingsScope.textContent = settingsSource === 'card' ? 'TTS settings and the Voice Library are shared across chats for this card.'
       : 'TTS settings and the Voice Library are saved for this chat.';
     const options = [{ value: '', label: 'Choose a TTS connection' }, ...connections.map(entry => ({ value: entry.id, label: entry.name || entry.provider || entry.id }))];
@@ -884,6 +888,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
         && (['MESSAGE_DELETED', 'MESSAGE_SWIPED', 'SWIPE_EDITED'].includes(type)
           || type === 'MESSAGE_EDITED' && current && (typeof current.content === 'string' && current.content !== previous.content
             || Number.isInteger(current.swipe_id) && current.swipe_id !== previous.swipe_id))) showPlaybackNotice('', previous.id);
+      if (type !== 'MESSAGE_SENT') living?.messageChanged(type, payload);
       playback?.messageChanged(type, payload);
     },
     receive(payload) {
@@ -929,6 +934,6 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
         }
       }
     },
-    destroy() { disposed = true; connectionsRequest = null; modelList?.controller.abort(); catalogRequest?.controller.abort(); closeLibrary(); playback?.destroy(); if (playbackNotice) ctx.dom.uninject?.(playbackNotice); },
+    destroy() { disposed = true; connectionsRequest = null; modelList?.controller.abort(); catalogRequest?.controller.abort(); closeLibrary(); living?.destroy(); playback?.destroy(); if (playbackNotice) ctx.dom.uninject?.(playbackNotice); },
   };
 }
