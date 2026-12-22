@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { floatClient, floatOrigin, floatWorkflow, livingCastWav } from '../src/living-cast-comfy.js';
+import { floatClient, floatOrigin, livingCastWav } from '../src/living-cast-comfy.js';
 import { livingPerformance, livingTimelineKey, createLivingPlayer, observeLivingReplay } from '../src/living-cast-player.js';
 import { planCastSpeech } from '../src/cast-voices.js';
 
@@ -46,71 +46,154 @@ test('only loopback endpoints and managed media paths are accepted', async () =>
   await assert.rejects(service.portrait(new Blob(['hi'], { type: 'image/svg+xml' }), signal()));
 });
 
-test('FLOAT graph preserves crop, guidance and timing, emits silent H.264', () => {
-  const graph = floatWorkflow('photo.png', 'speech.wav', 'happy', 'key');
-  assert.equal(graph['12'].inputs.ratio_preset, '2:3');
-  assert.deepEqual(graph['10'].inputs.ref_audio, ['4', 0]);
-  assert.equal(graph['10'].inputs.e_cfg_scale, 5);
-  assert.equal(graph['10'].inputs.fps, graph['6'].inputs.frame_rate);
-  assert.equal(graph['6'].inputs.format, 'video/h264-mp4');
-  assert.equal(graph['6'].inputs.audio, undefined);
-  assert.equal(graph['6'].inputs.save_output, true);
-});
+const jobId = n => 'a24e71c8-904a-4354-94fd-' + String(n).padStart(12, '0');
+const jobPath = n => '/livingcast/jobs/' + jobId(n);
+const storedPath = 'LivingCast/dialogue/livingcast_' + 'd'.repeat(32) + '_00001.mp4';
+const info = () => Response.json({ version: 1, render: true, node: 'LivingCastApi' });
 
-test('ComfyUI uses returned filenames, reuses valid media, replaces missing clips and isolates emotions', async t => {
+test('one portrait upload, multipart speech, status polling, validated cache hits and expired job replacement', async t => {
   browser(t);
   const client = floatClient(endpoint);
-  let jobs = 0, missing = false, name;
-  const uploads = [];
+  let jobs = 0, checks = 0, uploads = 0, missing = false;
+  const statuses = ['queued', 'running'];
+  const submissions = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     assert.equal(init.credentials, 'omit');
     assert.equal(init.redirect, 'error');
-    const { pathname } = new URL(url);
+    assert.equal(init.referrerPolicy, 'no-referrer');
+    const { origin, pathname } = new URL(url);
+    assert.equal(origin, endpoint);
+    if (pathname === '/livingcast/info') { checks++; return info(); }
     if (pathname === '/upload/image') {
-      const file = init.body.get('image');
-      uploads.push(file);
-      return Response.json({ subfolder: init.body.get('subfolder'), type: 'input', name: file.name.replace('.', ' (1).') });
+      uploads++;
+      assert.equal(init.body.get('subfolder'), 'LivingCast/portraits');
+      return Response.json({ subfolder: 'LivingCast/portraits', type: 'input',
+        name: init.body.get('image').name.replace('.', ' (1).') });
     }
-    if (pathname === '/prompt') {
-      const { prompt } = JSON.parse(init.body);
-      assert.match(prompt['4'].inputs.audio, /^LivingCast\/audio\/[a-f0-9]+ \(1\)\.wav$/);
-      name = prompt['6'].inputs.filename_prefix.split('/').at(-1) + '_00042.mp4';
-      return Response.json({ prompt_id: 'job' + ++jobs });
+    if (pathname === '/livingcast/render') {
+      assert.equal(init.method, 'POST');
+      submissions.push(init.body);
+      return Response.json({ job_id: jobId(++jobs), status: 'queued' }, { status: 202 });
     }
-    if (pathname === '/view' && init.method === 'HEAD') return new Response(null, { status: missing ? 404 : 200 });
-    assert.equal(pathname, '/history/job' + jobs);
-    return Response.json({ ['job' + jobs]: { outputs: { '6': { gifs: [{ filename: name, subfolder: 'LivingCast/dialogue', type: 'output' }] } } } });
+    if (init.method === 'HEAD') {
+      assert.equal(pathname, jobPath(1) + '/video');
+      return new Response(null, { status: missing ? 404 : 200 });
+    }
+    assert.equal(pathname, jobPath(jobs));
+    if (statuses.length) return Response.json({ status: statuses.shift() });
+    return Response.json({ status: 'completed', video_url: pathname + '/video' });
   });
-  assert.match(await client.portrait(new Blob(['test'], { type: 'image/png' }), signal()), / \(1\)\.png$/);
-  const first = await client.render(image, 'none', buffer, signal());
-  assert.equal(first, name);
-  assert.equal(uploads[1].type, 'audio/wav');
-  assert.equal(await client.render(image, 'none', buffer, signal()), first);
+  const portrait = await client.portrait(new Blob(['test'], { type: 'image/png' }), signal());
+  assert.match(portrait, / \(1\)\.png$/);
+  const progress = [];
+  const first = await client.render(portrait, 'none', buffer, signal(), state => progress.push(state));
+  assert.deepEqual(progress, ['queued', 'running']);
+  assert.equal(client.mediaUrl(first), endpoint + jobPath(1) + '/video');
+  const form = submissions[0];
+  assert.deepEqual([...form.keys()].sort(), ['audio', 'embed_audio', 'emotion', 'fps', 'keep_uploaded_audio', 'portrait']);
+  assert.equal(form.get('portrait'), 'LivingCast/portraits/' + portrait);
+  assert.equal(form.get('embed_audio'), 'false');
+  assert.equal(form.get('keep_uploaded_audio'), 'false');
+  assert.equal(form.get('fps'), '25');
+  assert.equal(form.get('audio').type, 'audio/wav');
+  assert.deepEqual(await form.get('audio').arrayBuffer(), await livingCastWav(buffer).arrayBuffer());
+  assert.equal(await client.render(portrait, 'none', buffer, signal()), first);
   assert.equal(jobs, 1);
   missing = true;
-  await client.render(image, 'none', buffer, signal());
-  assert.equal(jobs, 2);
-  assert.notEqual(await client.render(image, 'happy', buffer, signal()), first);
-  assert.equal(jobs, 3);
+  assert.equal(await client.render(portrait, 'none', buffer, signal()), jobPath(2) + '/video');
+  assert.equal(await client.render(portrait, 'happy', buffer, signal()), jobPath(3) + '/video');
+  assert.equal(submissions[2].get('emotion'), 'happy');
+  assert.equal(uploads, 1);
+  assert.equal(checks, 1);
 });
 
-test('connection check reports missing custom nodes and cancellation never interrupts other jobs', async t => {
+test('a fresh client reuses a saved output without job history and replaces a deleted clip', async t => {
+  browser(t);
+  let jobs = 0, missing = false, checks = 0;
+  const replacement = storedPath.replace('dddd', 'aaaa');
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { origin, pathname, searchParams } = new URL(url);
+    assert.equal(origin, endpoint);
+    if (pathname === '/view') {
+      checks++;
+      assert.equal(init.method, 'HEAD');
+      assert.deepEqual(Object.fromEntries(searchParams), { type: 'output',
+        subfolder: 'LivingCast/dialogue', filename: storedPath.split('/').at(-1) });
+      return new Response(null, { status: missing ? 404 : 200 });
+    }
+    if (pathname === '/livingcast/info') return info();
+    if (pathname === '/livingcast/render') return Response.json({ job_id: jobId(++jobs) });
+    assert.equal(pathname, jobPath(jobs));
+    return Response.json({ status: 'completed', video_url: pathname + '/video',
+      video_path: jobs === 1 ? storedPath : replacement });
+  });
+  const render = () => floatClient(endpoint).render(image, 'none', buffer, signal());
+  assert.equal(await render(), storedPath);
+  assert.equal(await render(), storedPath);
+  assert.equal(jobs, 1);
+  assert.equal(checks, 1);
+  missing = true;
+  assert.equal(await render(), replacement);
+  assert.equal(jobs, 2);
+});
+
+test('unavailable API reports setup instructions without sending speech or a workflow', async t => {
   browser(t);
   const client = floatClient(endpoint);
+  const replies = [new Response(null, { status: 404 }), Response.json({ render: false, version: 1 })];
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, endpoint + '/livingcast/info');
+    return replies.shift();
+  });
+  await assert.rejects(client.check(signal()), /Install or update ComfyUI-LivingCast/);
+  await assert.rejects(client.render(image, 'none', buffer, signal()), /render API/);
+});
+
+test('stopping after submission cancels only the submitted job with a fresh signal', async t => {
+  browser(t);
   const controller = new AbortController();
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const path = new URL(url).pathname;
-    requests.push(path);
-    if (path.startsWith('/object_info')) return Response.json(path.endsWith('/FloatProcess') ? {} : { [path.split('/').at(-1)]: {} });
-    if (path === '/upload/image') return Response.json({ subfolder: 'LivingCast/audio', type: 'input', name: options.body.get('image').name });
-    if (path === '/prompt') return Response.json({ prompt_id: 'unrelated-queue' });
+    requests.push([options.method ?? 'GET', path]);
+    if (path === '/livingcast/info') return info();
+    if (path === '/livingcast/render') return Response.json({ job_id: jobId(1) });
+    if (options.method === 'DELETE') {
+      assert(!options.signal.aborted);
+      return Response.json({ status: 'cancelled' });
+    }
     controller.abort();
-    return Response.json({});
+    return Response.json({ status: 'running' });
   });
-  await assert.rejects(client.check(signal()), /FloatProcess/);
-  await assert.rejects(client.render(image, 'none', buffer, controller.signal), { name: 'AbortError' });
-  assert(!requests.includes('/interrupt') && !requests.includes('/queue'));
+  await assert.rejects(floatClient(endpoint).render(image, 'none', buffer, controller.signal), { name: 'AbortError' });
+  assert.deepEqual(requests, [['GET', '/livingcast/info'], ['POST', '/livingcast/render'],
+    ['GET', jobPath(1)], ['DELETE', jobPath(1)]]);
+});
+
+test('error responses and untrusted job or video paths never cause arbitrary requests', async t => {
+  browser(t);
+  const client = floatClient(endpoint);
+  for (const ref of ['https://other.test/video', '/livingcast/jobs/../video', jobPath(1) + '/video?next=1',
+    '../' + storedPath, storedPath + '?next=1', storedPath.replace('dialogue', 'portraits'), '/' + storedPath]) {
+    assert.throws(() => client.mediaUrl(ref));
+  }
+  const replies = [Response.json({ error: 'Invalid WAV' }, { status: 400 }),
+    Response.json({ job_id: '../queue' }),
+    Response.json({ job_id: jobId(1) }), Response.json({ status: 'failed', error: 'Bad portrait' }),
+    Response.json({ job_id: jobId(1) }), Response.json({ status: 'cancelled' }),
+    Response.json({ job_id: jobId(1) }), Response.json({ status: 'completed', video_url: jobPath(2) + '/video' }),
+    Response.json({ job_id: jobId(1) }), Response.json({ status: 'completed', video_url: jobPath(1) + '/video',
+      video_path: '../' + storedPath })];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === endpoint + '/livingcast/info') return info();
+    assert.notEqual(options.method, 'DELETE');
+    assert([endpoint + '/livingcast/render', endpoint + jobPath(1)].includes(url));
+    return replies.shift();
+  });
+  for (const error of [/Invalid WAV/, /job ID/, /Bad portrait/, /cancelled/, /video URL/, /video path/]) {
+    await assert.rejects(client.render(image, 'none', buffer, signal()), error);
+  }
+  assert.equal(replies.length, 0);
 });
 
 test('saved media follows playback, pause, seek, speed and end, with no new TTS or rendering', t => {
@@ -134,7 +217,8 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   proto.pause = function () { playing.delete(this); };
   const player = createLivingPlayer({ cards }, floatClient(endpoint), assert.fail);
   const unsubscribe = observeLivingReplay('chat', player, { dom: { getMessageId: () => 'msg' }, messages: { getRecent: () => [{ id: 'msg', swipe_id: 1 }] } });
-  const turns = ['ada', 'leo'].map((speakerId, i) => ({ speakerId, image, emotion: 'none', start: 2 * i, duration: 2, filename }));
+  const turns = ['ada', 'leo'].map((speakerId, i) => ({ speakerId, image, emotion: 'none', start: 2 * i, duration: 2,
+    ...(i ? { filename } : { videoPath: storedPath, origin: endpoint }) }));
   window.localStorage.setItem(livingTimelineKey('chat', 'saved'), JSON.stringify({ messageId: 'msg', swipeId: 1, turns }));
   const audio = document.createElement('audio'); document.body.append(audio);
   audio.src = '/api/v1/audio/other';
@@ -144,6 +228,8 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   audio.src = '/api/v1/audio/saved';
   audio.dispatchEvent(new window.Event('play'));
   const video = cards.get('ada').querySelector('video');
+  assert.equal(new URL(video.src).pathname, '/view');
+  assert.equal(new URL(video.src).searchParams.get('filename'), storedPath.split('/').at(-1));
   assert(video.muted && !video.hidden && !video.paused);
   audio.pause(); audio.currentTime = 1; tick();
   assert(video.paused);
@@ -151,6 +237,7 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   playing.add(audio); audio.currentTime = 3.5; audio.playbackRate = 1.5; tick();
   assert.equal(cards.get('ada').querySelector('video'), null);
   const next = cards.get('leo').querySelector('video');
+  assert.equal(new URL(next.src).searchParams.get('filename'), filename);
   assert(next.muted && !next.paused);
   assert.equal(next.currentTime, 1.5);
   assert.equal(next.playbackRate, 1.5);
@@ -187,8 +274,48 @@ test('Use audio now releases the waiting turn and cancels look-ahead without sen
   await Promise.resolve();
   assert.equal(count, 1);
   skip.click();
-  assert.equal((await first).filename, undefined);
-  assert.equal((await next).filename, undefined);
+  assert.equal((await first).videoPath, undefined);
+  assert.equal((await next).videoPath, undefined);
   assert.equal(count, 1);
   assert(skip.hidden);
+});
+
+test('completed turns preload the API video, save its origin and never replay on another server', async t => {
+  browser(t);
+  const client = floatClient(endpoint);
+  const stage = { status: {} };
+  const player = { stop() {}, follow() {} };
+  const videoPath = storedPath;
+  client.render = async (photo, emotion, samples, abort, update) => {
+    update('running', 0.5);
+    assert.equal(stage.status.textContent, 'Rendering Ada 50%');
+    return videoPath;
+  };
+  const proto = window.HTMLMediaElement.prototype;
+  const src = Object.getOwnPropertyDescriptor(proto, 'src');
+  Object.defineProperty(proto, 'src', { ...src, set(value) {
+    src.set.call(this, value);
+    queueMicrotask(() => this.dispatchEvent(new window.Event('canplay')));
+  } });
+  const performance = livingPerformance({ chatId: 'chat', signal: signal(), stage, player, client,
+    portraits: new Map([['ada', { name: 'Ada', image, emotion: 'none' }]]), notice: assert.fail });
+  const turn = await performance.prepare('ada', buffer);
+  assert.equal(turn.preload.src, client.mediaUrl(videoPath));
+  performance.start(turn, {}, 0);
+  performance.save({ id: 'message', swipe_id: 1 }, { audio: { id: 'saved' }, swipe_id: 1 });
+  const saved = JSON.parse(window.localStorage.getItem(livingTimelineKey('chat', 'saved')));
+  assert.equal(saved.turns[0].videoPath, videoPath);
+  assert.equal(saved.turns[0].origin, endpoint);
+  assert.equal(saved.turns[0].preload, undefined);
+
+  const card = document.createElement('figure');
+  card.dataset.image = image;
+  card.dataset.emotion = 'none';
+  card.append(document.createElement('small'));
+  window.requestAnimationFrame = () => 1;
+  window.cancelAnimationFrame = () => {};
+  const replay = createLivingPlayer({ cards: new Map([['ada', card]]) }, floatClient('http://localhost:9000'), assert.fail);
+  const stop = replay.follow({}, saved.turns, () => ({ time: 0, paused: true, rate: 1 }));
+  assert.equal(card.querySelector('video'), null);
+  stop();
 });

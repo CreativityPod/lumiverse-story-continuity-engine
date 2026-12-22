@@ -1389,7 +1389,7 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
   const content = 'Ada: “Here.”\nMara: “Yes.”';
   const message = { id: 'story', content, swipe_id: 0, hasAudio: false, audioId: null };
   const speech = [];
-  let uploads = 0, saved = 0;
+  let uploads = 0, renders = 0, saved = 0;
   mockCastAudio(t);
   globalThis.AudioContext.prototype.decodeAudioData = async () => ({
     duration: 1, length: 4, sampleRate: 24000, numberOfChannels: 1, getChannelData: () => new Float32Array(4),
@@ -1403,6 +1403,12 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
       speech.push(item.text);
       assert.equal(item.speakerId, undefined);
       return new Response(new Blob(['test'], { type: 'audio/wav' }));
+    }
+    if (url.endsWith('/livingcast/info')) return Response.json({ version: 1, render: true, video_path: true });
+    if (url.endsWith('/livingcast/render')) {
+      renders++;
+      assert.equal(options.body.get('audio').type, 'audio/wav');
+      return Response.json({ error: 'Renderer unavailable' }, { status: 503 });
     }
     if (url.endsWith('/upload/image')) {
       uploads++;
@@ -1433,6 +1439,8 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
     const toggle = document.querySelector('[aria-label="Animate portraits on this device"]');
     assert(!toggle.checked);
     toggle.click();
+    h.button('Check connection').click();
+    await waitForCast(() => document.body.textContent.includes('Living Cast is ready for saved replay.'));
     assert(document.querySelector('[aria-label="Portrait for Narrator"]'));
     const picker = document.querySelector('[aria-label="Portrait for Ada"]');
     Object.defineProperty(picker, 'files', { value: [new Blob(['portrait'], { type: 'image/png' })] });
@@ -1445,7 +1453,8 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
     await waitForCast(() => saved === 1);
     assert.deepEqual(speech, ['Here.', 'Yes.']);
-    assert.equal(uploads, 2);
+    assert.equal(uploads, 1);
+    assert.equal(renders, 1);
     assert.match(document.querySelector('.sce-living-stage').textContent, /Continuing with audio/);
     const timeline = JSON.parse(window.localStorage.getItem('sce:living:audio:["chat","voice-track"]'));
     assert.deepEqual(timeline.turns.map(turn => turn.speakerId), ['char:ada', 'npc:mara']);

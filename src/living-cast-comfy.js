@@ -2,28 +2,6 @@
 // Lumiverse credentials, arbitrary graph JSON, chat text or names to the renderer.
 export const FLOAT_EMOTIONS = ['none', 'angry', 'disgust', 'fear', 'happy', 'neutral', 'sad', 'surprise'];
 
-export function floatWorkflow(image, audio, emotion, key) {
-  return {
-    '1': { class_type: 'LoadFloatModels', inputs: { model: 'float.pth' } },
-    '3': { class_type: 'LoadImage', inputs: { image } },
-    '4': { class_type: 'LoadAudio', inputs: { audio } },
-    '12': { class_type: 'DenoResolutionSetup', inputs: {
-      image: ['3', 0], mode: 'Preset Ratio', ratio_preset: '2:3', megapixels: 0.5, width: 1024, height: 1024,
-      divisible_by: '16', resize_method: 'Center Crop (Fill)', interpolation: 'lanczos', crop_x: 0.5, crop_y: 0.5, crop_zoom: 1,
-    } },
-    '10': { class_type: 'FloatProcess', inputs: {
-      ref_image: ['12', 0], ref_audio: ['4', 0], float_pipe: ['1', 0], a_cfg_scale: 2, r_cfg_scale: 1, e_cfg_scale: 5,
-      fps: 25, emotion, crop: true, seed: 982045898717762,
-    } },
-    // Deliberately omit audio. Cast Voices owns the clock, volume and saved audio.
-    '6': { class_type: 'VHS_VideoCombine', inputs: {
-      images: ['10', 0], frame_rate: 25, loop_count: 0, filename_prefix: 'LivingCast/dialogue/' + key,
-      format: 'video/h264-mp4', pix_fmt: 'yuv420p', crf: 19, save_metadata: false, trim_to_audio: false,
-      pingpong: false, save_output: true,
-    } },
-  };
-}
-
 // TTS can return MP3, WAV or another browser-decodable format. Use the same
 // samples as the Web Audio player, mixed down to mono, signed little-endian PCM.
 export function livingCastWav(buffer) {
@@ -69,12 +47,30 @@ export function floatOrigin(value) {
 }
 
 const floatPortrait = /^[a-f0-9]{64}(?: \(\d+\))?\.(png|jpe?g|webp)$/;
+// Save the output-relative path so replay does not depend on the job registry.
+const livingVideoPath = /^LivingCast\/dialogue\/(livingcast_(?:[0-9a-f]{32}_)?\d+\.mp4)$/;
+// Earlier saved timelines refer to files in the old workflow's output directory.
 const floatOutput = /^[a-f0-9]{64}_\d+\.mp4$/;
+const livingJobId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+function livingJobPath(id) {
+  if (typeof id !== 'string' || !livingJobId.test(id)) throw new Error('Invalid Living Cast job ID.');
+  return '/livingcast/jobs/' + id;
+}
+
 export function floatClient(address) {
   const origin = floatOrigin(address);
   function mediaUrl(name, portrait = false) {
-    if (!(portrait ? floatPortrait : floatOutput).test(name)) throw new Error('Invalid Living Cast filename.');
-    return origin + '/view?' + new URLSearchParams({ filename: name,
+    if (typeof name !== 'string') throw new Error('Invalid Living Cast media reference.');
+    if (!portrait && name.startsWith('/livingcast/jobs/')) {
+      const path = livingJobPath(name.split('/')[3]) + '/video';
+      if (name !== path) throw new Error('Invalid Living Cast video URL.');
+      return origin + path;
+    }
+    const output = !portrait && livingVideoPath.exec(name);
+    if (!output && !(portrait ? floatPortrait : floatOutput).test(name)) {
+      throw new Error('Invalid Living Cast filename.');
+    }
+    return origin + '/view?' + new URLSearchParams({ filename: output ? output[1] : name,
       subfolder: portrait ? 'LivingCast/portraits' : 'LivingCast/dialogue', type: portrait ? 'input' : 'output' });
   }
 
@@ -84,72 +80,99 @@ export function floatClient(address) {
       referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, timeout]) });
     if (!response.ok) {
       const details = await response.json().catch(() => null);
-      const node = Object.values(details?.node_errors ?? {})[0];
-      const reason = node?.errors?.[0]?.message || details?.error?.message || '';
+      if (response.status === 404 && path === '/livingcast/info') {
+        throw new Error('Install or update ComfyUI-LivingCast and restart ComfyUI.');
+      }
+      const reason = typeof details?.error === 'string' ? details.error : '';
       throw new Error(('ComfyUI HTTP ' + response.status + ' ' + reason).trim());
     }
     return response.json();
   }
 
-  async function upload(blob, subfolder, filename, signal) {
-    const form = new FormData();
-    form.append('image', blob, filename);
-    form.append('type', 'input');
-    form.append('subfolder', subfolder);
-    const ref = await request('/upload/image', signal, { method: 'POST', body: form });
-    if (ref.type !== 'input' || ref.subfolder !== subfolder || !/^[a-f0-9]{64}(?: \(\d+\))?\.[a-z]+$/.test(ref.name)) {
-      throw new Error('Unexpected ComfyUI upload path.');
-    }
-    return ref.name;
-  }
-
   async function portrait(file, signal) {
     const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[file.type];
     if (!ext || !file.size || file.size > 16 * 1024 * 1024) throw new Error('Choose a PNG, JPEG or WebP up to 16 MB.');
-    return upload(file, 'LivingCast/portraits', await floatDigest(await file.arrayBuffer()) + '.' + ext, signal);
+    const hash = await floatDigest(await file.arrayBuffer());
+    const form = new FormData();
+    form.append('image', file, hash + '.' + ext);
+    form.append('type', 'input');
+    form.append('subfolder', 'LivingCast/portraits');
+    const ref = await request('/upload/image', signal, { method: 'POST', body: form });
+    if (ref.type !== 'input' || ref.subfolder !== 'LivingCast/portraits' || !floatPortrait.test(ref.name)
+      || !ref.name.startsWith(hash) || !ref.name.endsWith('.' + ext)) throw new Error('Unexpected ComfyUI portrait path.');
+    return ref.name;
   }
 
+  let ready = false;
   async function check(signal) {
+    ready = false;
     if (!globalThis.crypto?.subtle) throw new Error('Open Lumiverse over HTTPS or localhost.');
-    const types = Object.values(floatWorkflow('', '', 'none', '')).map(node => node.class_type);
-    const missing = [];
-    for (const type of types) {
-      const info = await request('/object_info/' + type, signal);
-      if (!info[type]) missing.push(type);
+    const info = await request('/livingcast/info', signal, { cache: 'no-store' });
+    if (info?.render !== true || info.version !== 1) {
+      throw new Error('Living Cast needs ComfyUI-LivingCast render API v1.');
     }
-    if (missing.length) throw new Error('Missing ComfyUI nodes — ' + missing.join(', '));
+    ready = true;
+    return info;
   }
 
-  async function render(image, emotion, buffer, signal) {
+  async function render(image, emotion, buffer, signal, onProgress) {
     if (!floatPortrait.test(image) || !FLOAT_EMOTIONS.includes(emotion)) throw new Error('Invalid portrait settings.');
+    signal.throwIfAborted();
     const wav = livingCastWav(buffer);
     const hash = await floatDigest(await wav.arrayBuffer());
-    const graph = floatWorkflow('LivingCast/portraits/' + image, 'LivingCast/audio/' + hash + '.wav', emotion, '');
-    const key = await floatDigest(new TextEncoder().encode(JSON.stringify(graph)));
-    const index = 'sce:float:' + origin + ':' + key;
-    let filename;
-    try { filename = window.localStorage.getItem(index); } catch { /* Can still render. */ }
-    if (floatOutput.test(filename) && filename.startsWith(key + '_')) {
-      const cached = await fetch(mediaUrl(filename), { method: 'HEAD', credentials: 'omit', cache: 'no-store', redirect: 'error',
-        referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
-      if (cached.ok) return filename;
+    const index = 'sce:living:render:v1:' + origin + ':' + JSON.stringify([image, emotion, 25, hash]);
+    let cached;
+    try { cached = window.localStorage.getItem(index); } catch { /* Optional cache. */ }
+    if (cached && (livingVideoPath.test(cached) || cached.startsWith('/livingcast/jobs/'))) {
+      // An output may have been removed. Older API versions only return short-lived job URLs.
+      try {
+        const response = await fetch(mediaUrl(cached), { method: 'HEAD', credentials: 'omit', cache: 'no-store',
+          redirect: 'error', referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+        if (response.ok) return cached;
+      } catch { signal.throwIfAborted(); }
+      try { window.localStorage.removeItem(index); } catch { /* Optional cache. */ }
     }
-    const audio = await upload(wav, 'LivingCast/audio', hash + '.wav', signal);
-    const prompt = floatWorkflow(graph['3'].inputs.image, 'LivingCast/audio/' + audio, emotion, key);
-    const job = await request('/prompt', signal, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, extra_data: { extra_pnginfo: { workflow: { extra: { VHS_MetadataImage: false } } } } }) });
-    if (!job.prompt_id) throw new Error('ComfyUI did not accept the workflow.');
-    for (;;) {
-      const result = (await request('/history/' + encodeURIComponent(job.prompt_id), signal))[job.prompt_id];
-      if (result?.status?.status_str === 'error') throw new Error('FLOAT failed. Check the ComfyUI execution log.');
-      if (result?.outputs?.['6'] || result?.status?.completed) {
-        const clip = result.outputs?.['6']?.gifs?.find(ref => ref.type === 'output' && ref.subfolder === 'LivingCast/dialogue'
-          && floatOutput.test(ref.filename) && ref.filename.startsWith(key + '_'));
-        if (!clip) throw new Error('VideoHelperSuite returned no Living Cast MP4.');
-        try { window.localStorage.setItem(index, clip.filename); } catch { /* Optional index. */ }
-        return clip.filename;
+
+    if (!ready) await check(signal);
+    signal.throwIfAborted();
+    const body = new FormData();
+    body.append('portrait', 'LivingCast/portraits/' + image);
+    body.append('audio', wav, 'dialogue.wav');
+    body.append('emotion', emotion);
+    body.append('fps', '25');
+    // Cast Voices owns the playback clock, volume and saved audio.
+    body.append('embed_audio', 'false');
+    body.append('keep_uploaded_audio', 'false');
+    const job = await request('/livingcast/render', signal, { method: 'POST', body });
+    const path = livingJobPath(job?.job_id);
+    let terminal = false;
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        const result = await request(path, signal, { cache: 'no-store' });
+        if (result?.status === 'completed') {
+          terminal = true;
+          if (result.video_url !== path + '/video') throw new Error('Unexpected Living Cast video URL.');
+          if (result.video_path !== undefined &&
+              (typeof result.video_path !== 'string' || !livingVideoPath.test(result.video_path))) {
+            throw new Error('Unexpected Living Cast video path.');
+          }
+          const clip = result.video_path ?? result.video_url;
+          try { window.localStorage.setItem(index, clip); } catch { /* Optional cache. */ }
+          return clip;
+        }
+        if (result?.status === 'failed' || result?.status === 'cancelled') {
+          terminal = true;
+          throw new Error(result.error || 'Living Cast render ' + result.status + '.');
+        }
+        if (!['queued', 'running'].includes(result?.status)) throw new Error('Unexpected Living Cast job status.');
+        signal.throwIfAborted();
+        onProgress?.(result.status, result.progress);
+        await floatWait(650, signal);
       }
-      await floatWait(650, signal);
+    } finally {
+      // Stopping playback must not wait for cancellation, or interrupt unrelated ComfyUI jobs.
+      if (!terminal) void request(path, AbortSignal.timeout(5000), { method: 'DELETE' }).catch(() => {});
     }
   }
   return { check, portrait, render, mediaUrl, origin };

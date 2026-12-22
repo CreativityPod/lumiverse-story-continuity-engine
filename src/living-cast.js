@@ -19,7 +19,7 @@ export function createLivingCast(ctx, { element, button, control }) {
 
   let chatId, available = false, roster = [], prefs = livingPrefs(null), currentKey, session, operation;
   const master = control('switch', body, 'Animate portraits on this device', false, {}, value => change({ enabled: value }));
-  body.append(element('div', 'sce-hint', 'Choose a portrait for each speaker you want to animate. Their portraits and speech go to local ComfyUI. Unassigned voices stay audio only.'));
+  body.append(element('div', 'sce-hint', 'Choose a square portrait for each speaker you want to animate. Local ComfyUI keeps portraits and silent clips. Speech is sent for rendering without saving a WAV.'));
   const content = element('div', 'sce-details-body');
   const server = element('input', 'sce-control');
   server.type = 'url';
@@ -30,9 +30,10 @@ export function createLivingCast(ctx, { element, button, control }) {
   const actions = element('div', 'sce-actions');
   content.append(actions);
   const check = button(actions, 'Check connection', () => {
-    if (applyServer()) void run('Checking ComfyUI…', async (client, signal) => {
-      await client.check(signal);
-      return 'Connected. All six workflow nodes are available.';
+    if (applyServer()) void run('Checking Living Cast…', async (client, signal) => {
+      const capabilities = await client.check(signal);
+      return capabilities.video_path ? 'Connected. Living Cast is ready for saved replay.'
+        : 'Connected. Update ComfyUI-LivingCast for replay after job links expire.';
     });
   });
   const size = control('select', content, 'Portrait size', '208', {

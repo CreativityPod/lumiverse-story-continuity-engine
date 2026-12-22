@@ -24,7 +24,7 @@ export function createLivingPlayer(stage, client, notice) {
     };
     clip.onplaying = () => { if (video === clip && !clip.error) clip.hidden = false; };
     card.append(clip);
-    if (!clip.hasAttribute('src')) clip.src = client.mediaUrl(turn.filename);
+    if (!clip.hasAttribute('src')) clip.src = client.mediaUrl(turn.videoPath ?? turn.filename);
     if (clip.error) clip.onerror();
   }
 
@@ -61,7 +61,9 @@ export function createLivingPlayer(stage, client, notice) {
       }
       card.dataset.speaking = '';
       card.querySelector('small').textContent = 'Speaking';
-      if (!turn.filename || turn.image !== card.dataset.image || turn.emotion !== card.dataset.emotion) return;
+      // Old saved timelines contain a filename. New job paths belong to one server only.
+      if (turn.videoPath ? turn.origin !== client.origin : !turn.filename) return;
+      if (turn.image !== card.dataset.image || turn.emotion !== card.dataset.emotion) return;
       attach(turn, card);
     }
     if (!active || !video || video.error || active.failed) return;
@@ -158,7 +160,12 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
     stage.status.textContent = 'Preparing ' + portrait.name + '…';
     try {
       Object.assign(turn, { image: portrait.image, emotion: portrait.emotion });
-      turn.filename = await client.render(turn.image, turn.emotion, buffer, timeout);
+      turn.origin = client.origin;
+      turn.videoPath = await client.render(turn.image, turn.emotion, buffer, timeout, (status, progress) => {
+        if (timeout.aborted) return;
+        const percent = Number.isFinite(progress) ? ' ' + Math.round(progress * 100) + '%' : '';
+        stage.status.textContent = status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent;
+      });
       timeout.throwIfAborted();
       const preload = turn.preload = livingVideo();
       await new Promise(resolve => {
@@ -171,13 +178,13 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
         const timer = setTimeout(finish, 2500);
         timeout.addEventListener('abort', finish, { once: true });
         preload.oncanplay = preload.onerror = finish;
-        preload.src = client.mediaUrl(turn.filename);
+        preload.src = client.mediaUrl(turn.videoPath);
       });
       timeout.throwIfAborted();
       stage.status.textContent = '';
     } catch (error) {
       if (skip.signal.aborted) {
-        delete turn.filename;
+        delete turn.videoPath;
         delete turn.preload;
         stage.status.textContent = 'Audio only';
       } else if (!signal.aborted) {
