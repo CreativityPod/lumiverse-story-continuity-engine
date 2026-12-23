@@ -6,7 +6,7 @@ import { publicTrackerSnapshot } from "../src/schemas.js";
 import { DEFAULT_CAST_PREVIEW_TEXT } from "../src/cast-voices.js";
 import { fixtureState } from "./fixtures.js";
 
-function mountHarness(native = false, extensions = {}) {
+function mountHarness(native = false, extensions = {}, initialize) {
   const dom = new JSDOM("<!doctype html><html><body><main></main></body></html>", { url: "http://localhost" });
   const before = { window: globalThis.window, document: globalThis.document };
   globalThis.window = dom.window; globalThis.document = dom.window.document;
@@ -42,6 +42,7 @@ function mountHarness(native = false, extensions = {}) {
       uninject: wrapper => wrapper.remove(), cleanup() {} },
     sendToBackend: payload => sent.push(payload), onBackendMessage: handler => { backend = handler; return () => {}; },
     events: { on: (name, handler) => { events.set(name, handler); return () => {}; } }, getActiveChat: () => ({ chatId: "chat" }), ready() {}, uploads: { pickFile: async () => [] }, ...extensions };
+  initialize?.();
   const destroy = setup(ctx);
   const status = overrides => backend({ type: "story_status", chatId: "chat",
     code: "active", level: "green", text: "Story continuity is current.", revision: 2, lastRevisionAt: "2026-10-13T16:00:00Z", snapshot: publicTrackerSnapshot(fixtureState()), canImport: true, canExport: true, canBegin: false, ...overrides,
@@ -1441,6 +1442,8 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
     toggle.click();
     h.button('Check connection').click();
     await waitForCast(() => document.body.textContent.includes('Living Cast is ready for saved replay.'));
+    assert(!document.querySelector('[aria-label="Portrait for Narrator"]'));
+    h.button('Manage Living Cast').click();
     assert(document.querySelector('[aria-label="Portrait for Narrator"]'));
     const picker = document.querySelector('[aria-label="Portrait for Ada"]');
     Object.defineProperty(picker, 'files', { value: [new Blob(['portrait'], { type: 'image/png' })] });
@@ -1461,5 +1464,133 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
     h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
     assert.equal(document.querySelector('.sce-living-stage'), null);
     assert(!toggle.checked);
+  } finally { h.restore(); }
+});
+
+for (const preload of [true, false]) test('Living Cast dialog saves settings and plays with preload ' + preload, async t => {
+  const message = { id: 'line', content: 'Ada: “Here.”\nMara: “Yes.”', swipe_id: 0, hasAudio: false, audioId: null };
+  const sources = [], jobs = [], speech = [];
+  mockCastAudio(t, source => sources.push(source));
+  globalThis.AudioContext.prototype.currentTime = 0;
+  globalThis.AudioContext.prototype.decodeAudioData = async () => ({
+    duration: 1, length: 4, sampleRate: 24000, numberOfChannels: 1, getChannelData: () => new Float32Array(4),
+  });
+  const id = 'a24e71c8-904a-4354-94fd-933992670253';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.endsWith('/models')) return Response.json({ models: [] });
+    if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'voice' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true } });
+    if (url.endsWith('/synthesize')) {
+      speech.push(JSON.parse(init.body).text);
+      return new Response(new Blob(['test'], { type: 'audio/wav' }));
+    }
+    if (url.endsWith('/livingcast/info')) return Response.json({ version: 1, render: true });
+    if (url.endsWith('/livingcast/render')) {
+      jobs.push([init.body.get('fps'), init.body.get('emotion')]);
+      return Response.json({ job_id: id });
+    }
+    if (url.endsWith('/jobs/' + id)) return Response.json({ status: 'completed',
+      video_url: '/livingcast/jobs/' + id + '/video', video_path: 'LivingCast/dialogue/livingcast_00001.mp4' });
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 0, audio: { id: 'saved' } });
+    throw new Error('Unexpected request ' + url);
+  });
+  const h = mountHarness(preload, {
+    connections: { list: async () => [{ id: 'local', provider: 'openvox_tts', model: 'one', voice: 'voice' }] },
+    messages: { getContent: () => message.content, getRecent: () => [message] }, tts: { stop() {} },
+  }, () => {
+    window.localStorage.setItem('sce:living:settings:chat', JSON.stringify({
+      enabled: true, origin: 'http://127.0.0.1:8188', portraits: [
+        { id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'none' },
+        { id: 'npc:mara', image: 'b'.repeat(64) + '.png', emotion: 'happy' },
+      ],
+    }));
+  });
+  const get = label => document.querySelector('[aria-label="' + label + '"]');
+  const select = (label, value) => {
+    get(label).value = value;
+    get(label).dispatchEvent(new window.Event('change'));
+  };
+  let modal;
+  h.ctx.ui.showModal = options => {
+    assert.equal(options.title, 'Manage Living Cast');
+    const root = document.createElement('div');
+    document.body.append(root);
+    let close;
+    modal = { root, onDismiss(fn) { close = fn; }, dismiss() { root.remove(); close(); } };
+    return modal;
+  };
+  const flag = name => [...modal.root.querySelectorAll('label')].find(label => label.textContent === name).querySelector('input');
+  try {
+    window.requestAnimationFrame = () => 1;
+    window.cancelAnimationFrame = () => {};
+    const proto = window.HTMLMediaElement.prototype;
+    const src = Object.getOwnPropertyDescriptor(proto, 'src');
+    Object.defineProperty(proto, 'src', { ...src, set(value) {
+      src.set.call(this, value);
+      queueMicrotask(() => this.dispatchEvent(new window.Event('canplay')));
+    } });
+    proto.load = proto.pause = () => {};
+    proto.play = async () => {};
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+    h.status({ snapshot, canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'local', profiles: [
+      { connectionId: 'local', model: 'one', enabled: ['voice'], main: 'voice', npc: 'voice', narrator: 'voice' },
+    ] } });
+    await waitForCast(() => !get('Voice library').disabled);
+    assert(!get('Portrait size'));
+    const manage = get('Manage Living Cast');
+    manage.click();
+    assert.equal(modal.root.querySelectorAll('input[type=checkbox]').length, 7);
+    assert(modal.root.contains(get('Portrait for Narrator')));
+    assert(modal.root.contains(get('Portrait for Mara')));
+    assert.equal(get('FLOAT expression for Ada').selectedOptions[0].textContent, 'From speech');
+    assert.equal(get('Frame rate').value, '25');
+    assert.equal(get('Playback mode').value, 'sync');
+    select('Playback mode', 'cached');
+    assert(flag('Show rendering progress').disabled);
+    select('Playback mode', 'sync');
+    select('Frame rate', '15');
+    select('Portrait size', '144');
+    flag('Show active speaker only').click();
+    assert(flag('Automatically scroll to speaker').disabled);
+    flag('Hide gallery when idle').click();
+    flag('Show rendering progress').click();
+    if (!preload) flag('Preload next animation').click();
+    h.button('Done').click();
+    assert(!modal.root.isConnected);
+    const stage = document.querySelector('.sce-living-stage');
+    assert(stage.parentElement.hidden);
+    castSpeaker(h, 'line').click();
+    await waitForCast(() => sources.length === 1 && speech.length === 2 && (!preload || jobs.length === 2));
+    assert(!stage.parentElement.hidden);
+    assert.equal(stage.querySelector('figure:not([hidden]) img').alt, 'Ada');
+    assert.equal(stage.querySelectorAll('figure:not([hidden])').length, 1);
+    assert.equal(jobs.length, preload ? 2 : 1);
+    manage.click();
+    assert.equal(get('Frame rate').value, '15');
+    const video = stage.querySelector('video');
+    assert(video);
+    flag('Show character names').click();
+    flag('Highlight active speaker').click();
+    assert(stage.classList.contains('sce-living-no-names'));
+    assert(stage.classList.contains('sce-living-no-highlight'));
+    assert.equal(document.querySelector('.sce-living-gallery video'), video);
+    assert.equal(stage.querySelector('header span:last-of-type').hidden, true);
+    const settings = JSON.parse(window.localStorage.getItem('sce:living:settings:chat'));
+    assert.equal(settings.preloadNext, preload);
+    assert.equal(settings.size, 144);
+    sources[0].onended();
+    await waitForCast(() => sources.length === 2);
+    assert.deepEqual(jobs, [['15', 'none'], ['15', 'happy']]);
+    assert.equal(stage.querySelector('figure:not([hidden]) img').alt, 'Mara');
+    sources[1].onended();
+    const read = () => h.sent.find(entry => entry.type === 'story_cast_voice_message');
+    await waitForCast(read);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
+    await waitForCast(() => window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
+    assert(stage.parentElement.hidden);
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    assert(!modal.root.isConnected);
+    assert(!stage.isConnected);
   } finally { h.restore(); }
 });

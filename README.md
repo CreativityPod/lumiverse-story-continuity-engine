@@ -101,15 +101,27 @@ Living Cast is optional. It animates assigned speakers during Cast Voices playba
 1. Use Lumiverse over HTTPS or localhost in a modern browser on the **same computer as ComfyUI**. Enable Cast Voices, grant **Media** and **UI Panels**, then open **Story Continuity → Cast Voices → Living Cast**. Enable **Animate portraits on this device**.
 2. Install [ComfyUI-LivingCast](https://github.com/CreativityPod/ComfyUI-LivingCast) with render API v1 and restart ComfyUI. No workflow file is required. For separate browser origins, add the exact option shown in the drawer to your ComfyUI launch command and restart ComfyUI. For example, if you open Lumiverse at `https://stories.example/chat`, use `--enable-cors-header https://stories.example`. Include a non-default port when present. Use a trusted origin only. Keep ComfyUI bound to loopback and avoid wildcard CORS. This grants the named site access to ComfyUI's API.
 3. Enter the local ComfyUI address (default `http://127.0.0.1:8188`). Grant browser local network access if prompted. **Check connection** checks `/livingcast/info` without sending audio or generating media. If blocked, check ComfyUI's origin setting and the host's connection and media policies.
-4. Choose a square, single-face PNG, JPEG or WebP for each desired character, NPC or narrator. Keep the face near the center of the photo. **From speech** lets FLOAT infer the expression. Choose a different preset to override it. Portrait size controls the floating gallery, leaving the render resolution unchanged.
-5. Use the reply speaker icon to generate and play the performance. The gallery highlights the current speaker. **Use audio now** skips further rendering for this reply. Stop with the same speaker icon. Use the saved message audio player for replay, pause, speed and seeking where available.
+4. Select **Manage Living Cast** and choose a square, single-face PNG, JPEG or WebP for each character, NPC or narrator you want to animate. **From speech** lets FLOAT infer that speaker’s expression. You can also choose a fixed expression per portrait.
+5. Use the reply speaker icon to start or stop a performance. Use the saved message audio player for replay, pause, speed and seeking where available.
+
+### Manage Living Cast
+
+**Display** controls portrait size, names, speaker highlighting and automatic scrolling. You can show only the active speaker or hide the gallery when idle. Portrait size affects the gallery only.
+
+**Playback** defaults to 25 FPS and **Synchronized**. Choose a frame rate and mode for new performances.
+
+- **Synchronized** waits for each animation before starting its line.
+- **Audio first** starts speech as soon as it’s ready. A late clip joins at the current audio position or becomes available for later replay.
+- **Cached only** uses matching clips at the selected frame rate and shows stills for missing clips. It never starts a new animation render.
+
+**Preload next animation** prepares one passage ahead. **Show rendering progress** displays queue and render updates. Both default to on. Settings save automatically for this chat in this browser.
 
 ### Storage and limits
 
 - ComfyUI keeps portraits under `input/LivingCast/portraits/` and silent MP4s under `output/LivingCast/dialogue/`. SCE sends speech to the local render API with `embed_audio` and `keep_uploaded_audio` off. Removing a portrait unassigns it. It leaves files on disk. Manage those directories manually when the files are no longer needed. ComfyUI may retain additional temporary files and history.
 - Per-chat settings, file references and saved audio timelines live in this browser profile under this Lumiverse origin. Clearing site data or switching devices loses those references. No video bytes are stored in browser databases. Use the same browser profile and ComfyUI library to replay animations.
 - For next-day replay, update ComfyUI-LivingCast and select **Check connection** to verify saved replay support. Keep ComfyUI running at the same address when you play saved audio. New animations can replay after a restart or history cleanup as long as their MP4s remain in place. Missing clips, changed portraits or expressions, and expired links from older versions fall back to stills with saved audio.
-- The player buffers one passage ahead. Passages over 30 seconds use stills to limit memory use. If rendering fails or takes over 90 seconds, playback continues with audio. Stopping or choosing **Use audio now** requests cancellation of the current Living Cast job once its ID is known. Other ComfyUI jobs are left alone. If the API is unavailable, speech continues without animation.
+- Passages over 30 seconds use stills. If rendering fails or takes over 90 seconds, playback continues with audio. **Use audio now** or **Skip rendering** skips further animation work for this reply. Other ComfyUI jobs are left alone.
 - Speaker detection follows Cast Voices. A single main character can represent unattributed dialogue. Ambiguous group dialogue and untracked NPCs have no assigned portrait. Native playback that bypasses the saved HTML audio element cannot drive the gallery.
 
 

@@ -1,14 +1,26 @@
-import { FLOAT_EMOTIONS, floatClient, floatOrigin } from './living-cast-comfy.js';
+import { FLOAT_EMOTIONS, LIVING_FPS, floatClient, floatOrigin } from './living-cast-comfy.js';
 import { createLivingPlayer, livingPerformance, observeLivingReplay } from './living-cast-player.js';
 
 const livingDefault = 'http://127.0.0.1:8188';
 const livingKey = id => 'sce:living:settings:' + id;
+const livingSizes = [144, 208, 288, 512];
+const livingModes = {
+  sync: ['Synchronized', 'Wait for each animation before starting its line.'],
+  audio: ['Audio first', 'Start speech immediately. Animations join in sync when ready.'],
+  cached: ['Cached only', 'Use existing clips or still portraits. No new animations are rendered.'],
+};
+const livingDefaults = { names: true, highlight: true, scroll: true, speakerOnly: false,
+  hideIdle: false, preloadNext: true, showProgress: true };
 function livingPrefs(chatId) {
   let data;
   try { data = JSON.parse(window.localStorage.getItem(livingKey(chatId))); } catch { /* Disabled by default. */ }
   let origin = livingDefault;
   try { origin = floatOrigin(data?.origin); } catch { data = null; }
-  return { origin, enabled: data?.enabled === true, size: [144, 208, 288, 512].includes(data?.size) ? data.size : 208,
+  const flags = { ...livingDefaults };
+  for (const key of Object.keys(flags)) if (typeof data?.[key] === 'boolean') flags[key] = data[key];
+  return { ...flags, origin, enabled: data?.enabled === true, size: livingSizes.includes(data?.size) ? data.size : 208,
+    fps: LIVING_FPS.includes(data?.fps) ? data.fps : 25,
+    mode: typeof data?.mode === 'string' && Object.hasOwn(livingModes, data.mode) ? data.mode : 'sync',
     portraits: Array.isArray(data?.portraits) ? data.portraits : [] };
 }
 
@@ -36,14 +48,94 @@ export function createLivingCast(ctx, { element, button, control }) {
         : 'Connected. Update ComfyUI-LivingCast for replay after job links expire.';
     });
   });
-  const size = control('select', content, 'Portrait size', '208', {
-    options: [144, 208, 288, 512].map(n => ({ value: String(n), label: n + ' px' })),
-  }, value => change({ size: Number(value) }));
   const info = element('div', 'sce-hint');
   info.setAttribute('aria-live', 'polite');
+  content.append(element('div', 'sce-hint', 'For cross-origin access, start ComfyUI with --enable-cors-header ' + window.location.origin), info);
+  const manage = button(content, 'Manage Living Cast', openSettings);
+  manage.setAttribute('aria-label', 'Manage Living Cast');
+  manage.setAttribute('aria-haspopup', 'dialog');
+  let modal;
+  const settings = element('div', 'sce-living-settings');
+  function section(title) {
+    const group = element('section', 'sce-living-group');
+    group.append(element('h3', '', title));
+    settings.append(group);
+    return group;
+  }
+  const display = section('Display'), playback = section('Playback'), portraits = section('Portraits');
+  const flags = new Map();
+  function checkbox(group, key, title) {
+    const label = element('label', 'sce-check');
+    const input = element('input', 'sce-cast-checkbox');
+    input.type = 'checkbox';
+    input.addEventListener('change', () => configure({ [key]: input.checked }));
+    flags.set(key, input);
+    label.append(input, title);
+    group.append(label);
+  }
+  const size = control('select', display, 'Portrait size', '208', {
+    options: livingSizes.map(n => ({ value: String(n), label: n + ' px' })),
+  }, value => configure({ size: Number(value) }));
+  checkbox(display, 'names', 'Show character names');
+  checkbox(display, 'highlight', 'Highlight active speaker');
+  checkbox(display, 'scroll', 'Automatically scroll to speaker');
+  checkbox(display, 'speakerOnly', 'Show active speaker only');
+  checkbox(display, 'hideIdle', 'Hide gallery when idle');
+  const fps = control('select', playback, 'Frame rate', '25', {
+    options: LIVING_FPS.map(n => ({ value: String(n), label: n + ' FPS' })),
+  }, value => configure({ fps: Number(value) }));
+  const mode = control('select', playback, 'Playback mode', 'sync', {
+    options: Object.entries(livingModes).map(([value, [label]]) => ({ value, label })),
+  }, value => configure({ mode: value }));
+  const hint = element('div', 'sce-hint');
+  playback.append(hint);
+  checkbox(playback, 'preloadNext', 'Preload next animation');
+  checkbox(playback, 'showProgress', 'Show rendering progress');
+  const feedback = element('div', 'sce-hint');
+  feedback.setAttribute('aria-live', 'polite');
   const rows = element('div', 'sce-living-rows');
-  content.append(element('div', 'sce-hint', 'For cross-origin access, start ComfyUI with --enable-cors-header ' + window.location.origin), info, rows);
+  portraits.append(feedback, rows);
+  const footer = element('div', 'sce-actions');
+  footer.append(element('span', 'sce-hint', 'Changes save automatically for this chat.'));
+  button(footer, 'Done', () => closeSettings(), true);
+  settings.append(footer);
   body.append(content);
+  function openSettings() {
+    if (modal || content.hidden || !applyServer()) return;
+    if (ctx.ui.showModal) {
+      const dialog = modal = ctx.ui.showModal({ title: 'Manage Living Cast', width: 680, maxHeight: 720 });
+      dialog.onDismiss(() => { if (modal === dialog) closeSettings(false); });
+    } else {
+      const root = element('section', 'sce-cast-library-inline');
+      manage.after(root);
+      modal = { root, dismiss: () => root.remove() };
+    }
+    modal.root.append(settings);
+    settings.querySelector('select, button, input')?.focus({ preventScroll: true });
+  }
+  function closeSettings(dismiss = true) {
+    if (!modal) return;
+    const dialog = modal;
+    modal = null;
+    settings.remove();
+    if (dismiss) dialog.dismiss();
+    if (!content.hidden) manage.focus({ preventScroll: true });
+  }
+  function syncSettings() {
+    size.set(String(prefs.size));
+    fps.set(String(prefs.fps));
+    mode.set(prefs.mode);
+    hint.textContent = livingModes[prefs.mode][1];
+    for (const [key, input] of flags) input.checked = prefs[key];
+    flags.get('scroll').disabled = prefs.speakerOnly;
+    flags.get('showProgress').disabled = prefs.mode === 'cached';
+  }
+  function configure(patch) {
+    prefs = { ...prefs, ...patch };
+    syncSettings();
+    session?.refresh();
+    store();
+  }
   server.addEventListener('change', applyServer);
   function applyServer() {
     try {
@@ -53,7 +145,7 @@ export function createLivingCast(ctx, { element, button, control }) {
     } catch (error) { info.textContent = error.message; return false; }
   }
   function notice(text) {
-    info.textContent = text;
+    info.textContent = feedback.textContent = text;
     if (session) session.stage.status.textContent = text;
   }
 
@@ -75,6 +167,10 @@ export function createLivingCast(ctx, { element, button, control }) {
   function change(patch) {
     prefs = { ...prefs, ...patch };
     redraw();
+    store();
+  }
+
+  function store() {
     try { window.localStorage.setItem(livingKey(chatId), JSON.stringify(prefs)); }
     catch { notice('Browser storage unavailable. These settings will only last until you leave this chat.'); }
   }
@@ -126,19 +222,24 @@ export function createLivingCast(ctx, { element, button, control }) {
   }
 
   function createStage(client, portraits) {
-    const pixels = Math.min(prefs.size, Math.max(100, window.innerWidth - 48));
-    const width = pixels + 20;
-    const height = Math.min(Math.max(160, window.innerHeight - 110), 56 + portraits.size * (pixels + 8));
+    let speaker = null, rendering = false;
+    function dimensions() {
+      const pixels = Math.min(prefs.size, Math.max(100, window.innerWidth - 48));
+      const count = prefs.speakerOnly ? 1 : portraits.size;
+      if (prefs.speakerOnly && !speaker) return { width: pixels + 20, height: rendering ? 132 : 76 };
+      return { width: pixels + 20,
+        height: Math.min(Math.max(160, window.innerHeight - 110), 56 + count * (pixels + 8)) };
+    }
+    const { width, height } = dimensions();
     const widget = ctx.ui.createFloatWidget({ width, height, chromeless: true, snapToEdge: true, tooltip: 'Living Cast',
       persistGeometry: 'sce-living-cast', initialPosition: { x: Math.max(10, window.innerWidth - width - 24), y: 64 } });
-    // Lumiverse restores both coordinates and dimensions when a widget was dragged.
-    // Keep its position but honor the current cast count and selected size.
-    widget.setSize?.(width, height);
     const root = element('section', 'sce-living-stage');
     const header = element('header');
     const status = element('span');
     status.setAttribute('aria-live', 'polite');
-    header.append(element('strong', '', 'Living Cast'), status);
+    const progress = element('span');
+    progress.setAttribute('aria-live', 'polite');
+    header.append(element('strong', '', 'Living Cast'), status, progress);
     const skip = element('button', 'sce-button', 'Use audio now');
     skip.type = 'button';
     header.append(skip);
@@ -159,10 +260,52 @@ export function createLivingCast(ctx, { element, button, control }) {
     }
     root.append(header, list); widget.root.append(root);
     const lifecycle = new AbortController();
-    const stage = { cards, status, skip, signal: lifecycle.signal };
+    let playing = false, visible;
+    function updateVisibility() {
+      const show = !prefs.hideIdle || playing || rendering;
+      if (visible === show) return;
+      visible = show;
+      if (widget.setVisible) widget.setVisible(show);
+      else widget.root.hidden = !show;
+    }
+    function updateCards() {
+      for (const card of cards.values()) card.hidden = prefs.speakerOnly && card !== speaker;
+      if (speaker && prefs.scroll && !prefs.speakerOnly && list.scrollHeight > list.clientHeight) {
+        const bounds = speaker.getBoundingClientRect(), viewport = list.getBoundingClientRect();
+        if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) list.scrollTop += bounds.top - viewport.top - 3;
+      }
+    }
+    function resize() {
+      const size = dimensions();
+      widget.setSize?.(size.width, size.height);
+    }
+    function refresh() {
+      resize();
+      root.classList.toggle('sce-living-no-names', !prefs.names);
+      root.classList.toggle('sce-living-no-highlight', !prefs.highlight);
+      root.classList.toggle('sce-living-one', prefs.speakerOnly);
+      progress.hidden = !prefs.showProgress;
+      updateVisibility();
+      updateCards();
+    }
+    const stage = { cards, status, progress, skip, signal: lifecycle.signal,
+      get preloadNext() { return prefs.preloadNext; },
+      setPlaying(value) { playing = value; updateVisibility(); },
+      setRendering(value) {
+        rendering = value;
+        if (prefs.speakerOnly && !speaker) resize();
+        updateVisibility();
+      },
+      setSpeaker(card) {
+        speaker = card;
+        if (prefs.speakerOnly) resize();
+        updateCards();
+      },
+    };
+    refresh();
     const player = createLivingPlayer(stage, client, notice);
     const unsubscribe = observeLivingReplay(chatId, player, ctx);
-    return { stage, player, client, portraits,
+    return { stage, player, client, portraits, refresh,
       destroy() { lifecycle.abort(); unsubscribe(); player.stop(); widget.destroy(); } };
   }
 
@@ -172,22 +315,28 @@ export function createLivingCast(ctx, { element, button, control }) {
   }
   function redraw() {
     teardown();
-    info.textContent = '';
+    info.textContent = feedback.textContent = '';
     master.set(prefs.enabled); master.disable(!available);
-    size.set(String(prefs.size));
+    syncSettings();
     server.value = prefs.origin;
     content.hidden = !available || !prefs.enabled;
     rows.replaceChildren();
-    if (content.hidden) return;
+    if (content.hidden) { closeSettings(); return; }
     const client = floatClient(prefs.origin), portraits = new Map();
-    for (const person of roster) {
-      let entry = prefs.portraits.find(p => p?.id === person.id);
-      if (entry) {
-        try { client.mediaUrl(entry.image, true); } catch { entry = null; }
+    for (const [role, title] of [['main', 'Main characters'], ['npc', 'NPCs'], ['narrator', 'Narrator']]) {
+      const people = roster.filter(person => person.role === role);
+      if (!people.length) continue;
+      rows.append(element('h4', '', title));
+      for (const person of people) {
+        let entry = prefs.portraits.find(p => p?.id === person.id);
+        if (entry) {
+          try { client.mediaUrl(entry.image, true); } catch { entry = null; }
+        }
+        portraitRow(person, client, entry);
+        if (entry) portraits.set(person.id, { ...entry, name: person.name });
       }
-      portraitRow(person, client, entry);
-      if (entry) portraits.set(person.id, { ...entry, name: person.name });
     }
+    manage.textContent = 'Manage Living Cast' + (portraits.size ? ' · ' + portraits.size + (portraits.size === 1 ? ' portrait' : ' portraits') : '');
     if (!portraits.size) return;
     try { session = createStage(client, portraits); }
     catch { notice('Living Cast needs UI Panels permission and floating widget support.'); }
@@ -195,26 +344,33 @@ export function createLivingCast(ctx, { element, button, control }) {
   return {
     details,
     update(id, enabled, characters) {
-      const next = characters.filter(p => ['main', 'npc'].includes(p.role)).map(({ id, name }) => ({ id, name }));
-      next.push({ id: '@narrator', name: 'Narrator' });
+      const next = characters.filter(p => ['main', 'npc'].includes(p.role)).map(({ id, name, role }) => ({ id, name, role }));
+      next.push({ id: '@narrator', name: 'Narrator', role: 'narrator' });
       const key = JSON.stringify([id, enabled, next]);
       if (currentKey === key) return;
       currentKey = key;
-      if (chatId !== id) { prefs = livingPrefs(id); details.open = false; }
+      if (chatId !== id) { closeSettings(); prefs = livingPrefs(id); details.open = false; }
       chatId = id; available = enabled; roster = next;
       redraw();
     },
     begin(signal) {
       if (!session) return null;
       const { stage } = session;
+      session.performance?.abort();
+      session.performance = new AbortController();
       notice('');
       // A tracker refresh can change the roster mid-reply. Detach the gallery
       // without interrupting Cast Voices or attaching stale media to the new cast.
-      signal = AbortSignal.any([signal, stage.signal]);
-      signal.addEventListener('abort', () => { stage.status.textContent = ''; }, { once: true });
-      return livingPerformance({ ...session, chatId, signal, notice });
+      signal = AbortSignal.any([signal, stage.signal, session.performance.signal]);
+      signal.addEventListener('abort', () => {
+        stage.status.textContent = stage.progress.textContent = '';
+        stage.skip.hidden = true;
+        stage.setRendering(false);
+      }, { once: true });
+      const { mode, fps, preloadNext } = prefs;
+      return livingPerformance({ ...session, chatId, signal, notice, mode, fps, preloadNext });
     },
     messageChanged(type, payload) { session?.player.stopReplay(payload.messageId ?? payload.message?.id); },
-    destroy: teardown,
+    destroy() { closeSettings(); teardown(); },
   };
 }

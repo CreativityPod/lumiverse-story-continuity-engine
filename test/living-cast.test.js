@@ -215,7 +215,10 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   proto.load = () => {};
   proto.play = async function () { playing.add(this); this.dispatchEvent(new window.Event('playing')); };
   proto.pause = function () { playing.delete(this); };
-  const player = createLivingPlayer({ cards }, floatClient(endpoint), assert.fail);
+  const client = floatClient(endpoint);
+  const urls = t.mock.method(client, 'mediaUrl');
+  const stage = { cards, preloadNext: false };
+  const player = createLivingPlayer(stage, client, assert.fail);
   const unsubscribe = observeLivingReplay('chat', player, { dom: { getMessageId: () => 'msg' }, messages: { getRecent: () => [{ id: 'msg', swipe_id: 1 }] } });
   const turns = ['ada', 'leo'].map((speakerId, i) => ({ speakerId, image, emotion: 'none', start: 2 * i, duration: 2,
     ...(i ? { filename } : { videoPath: storedPath, origin: endpoint }) }));
@@ -231,12 +234,17 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   assert.equal(new URL(video.src).pathname, '/view');
   assert.equal(new URL(video.src).searchParams.get('filename'), storedPath.split('/').at(-1));
   assert(video.muted && !video.hidden && !video.paused);
+  assert.equal(urls.mock.callCount(), 1);
+  stage.preloadNext = true;
   audio.pause(); audio.currentTime = 1; tick();
+  assert.equal(urls.mock.callCount(), 2);
+  assert.equal(urls.mock.calls[1].arguments[0], filename);
   assert(video.paused);
   assert.equal(video.currentTime, 1);
   playing.add(audio); audio.currentTime = 3.5; audio.playbackRate = 1.5; tick();
   assert.equal(cards.get('ada').querySelector('video'), null);
   const next = cards.get('leo').querySelector('video');
+  assert.equal(urls.mock.callCount(), 2);
   assert.equal(new URL(next.src).searchParams.get('filename'), filename);
   assert(next.muted && !next.paused);
   assert.equal(next.currentTime, 1.5);
@@ -318,4 +326,79 @@ test('completed turns preload the API video, save its origin and never replay on
   const stop = replay.follow({}, saved.turns, () => ({ time: 0, paused: true, rate: 1 }));
   assert.equal(card.querySelector('video'), null);
   stop();
+});
+
+test('cached only uses the selected FPS and never submits speech on cache misses', async t => {
+  browser(t);
+  const client = floatClient(endpoint);
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname;
+    requests.push([path, init.body?.get('fps')]);
+    if (path === '/livingcast/info') return info();
+    if (path === '/livingcast/render') return Response.json({ job_id: jobId(1) });
+    if (path === '/view') return new Response(null, { status: 200 });
+    return Response.json({ status: 'completed', video_url: jobPath(1) + '/video', video_path: storedPath });
+  });
+  const render = (fps, cachedOnly) => client.render(image, 'happy', buffer, signal(), null, { fps, cachedOnly });
+  assert.equal(await render(15, true), null);
+  assert.deepEqual(requests, []);
+  assert.equal(await render(15, false), storedPath);
+  assert.equal(await render(25, true), null);
+  assert.equal(await render(15, true), storedPath);
+  assert.deepEqual(requests, [['/livingcast/info', undefined], ['/livingcast/render', '15'],
+    [jobPath(1), undefined], ['/view', undefined]]);
+  await assert.rejects(render(60, false), /frame rate/);
+});
+
+test('audio first joins a late animation at the live audio position and updates a saved timeline after speech', async t => {
+  browser(t);
+  let tick, resolveRender;
+  window.requestAnimationFrame = fn => { tick = fn; return 1; };
+  window.cancelAnimationFrame = () => { tick = null; };
+  const proto = window.HTMLMediaElement.prototype;
+  Object.defineProperty(proto, 'readyState', { get: () => 4 });
+  Object.defineProperty(proto, 'duration', { get: () => 1.25 });
+  proto.load = proto.pause = () => {};
+  proto.play = async function () { this.dispatchEvent(new window.Event('playing')); };
+  const client = floatClient(endpoint);
+  const options = [];
+  client.render = async (...args) => {
+    options.push(args.at(-1));
+    return new Promise(resolve => { resolveRender = resolve; });
+  };
+  const card = document.createElement('figure');
+  card.dataset.image = image;
+  card.dataset.emotion = 'happy';
+  card.append(document.createElement('small'));
+  const stage = { cards: new Map([['a', card]]), status: {}, progress: {} };
+  const player = createLivingPlayer(stage, client, assert.fail);
+  const performance = livingPerformance({ chatId: 'chat', signal: signal(), stage, player, client,
+    mode: 'audio', fps: 12, portraits: new Map([['a', { name: 'Ada', image, emotion: 'happy' }]]), notice: assert.fail });
+  const context = { state: 'running', currentTime: 2 };
+  const first = await performance.prepare('a', buffer);
+  const finish = performance.start(first, context, 2);
+  assert.equal(card.querySelector('video'), null);
+  resolveRender(storedPath);
+  await new Promise(resolve => setImmediate(resolve));
+  context.currentTime += .75;
+  tick();
+  const video = card.querySelector('video');
+  assert.equal(video.currentTime, .75);
+  assert(!video.hidden && video.muted);
+  finish();
+  const second = await performance.prepare('a', buffer);
+  const end = performance.start(second, context, context.currentTime);
+  end();
+  performance.save({ id: 'm', swipe_id: 0 }, { swipe_id: 0, audio: { id: 'saved' } });
+  const saved = () => JSON.parse(window.localStorage.getItem(livingTimelineKey('chat', 'saved'))).turns;
+  assert.equal(saved()[0].videoPath, storedPath);
+  assert.equal(saved()[1].videoPath, undefined);
+  const later = storedPath.replace('dddd', 'aaaa');
+  resolveRender(later);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(options, Array(2).fill({ fps: 12, cachedOnly: false }));
+  assert.equal(saved()[1].videoPath, later);
+  assert.equal(saved()[1].start, 1.25);
+  assert.equal(card.querySelector('video'), null);
 });

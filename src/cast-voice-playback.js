@@ -176,16 +176,17 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
           signal.throwIfAborted();
           const buffer = await audioContext.decodeAudioData(await clip.arrayBuffer());
           signal.throwIfAborted();
-          // Start rendering immediately. Synthesize the next passage while this one renders.
-          return { clip, buffer, turn: performanceTrack?.prepare(item.speakerId, buffer) };
+          // Speech can buffer ahead even when the next animation must wait its turn.
+          const animate = () => performanceTrack?.prepare(item.speakerId, buffer);
+          return { clip, buffer, animate, turn: performanceTrack?.preloadNext ? animate() : undefined };
         }).catch(error => ({ error }));
       let pending = prepare(plan[0]);
       for (let i = 0; i < plan.length; i++) {
-        const { clip, buffer, turn, error } = await pending;
+        const { clip, buffer, turn, animate, error } = await pending;
         if (error) throw error;
         signal.throwIfAborted();
         if (i + 1 < plan.length) pending = prepare(plan[i + 1]);
-        await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await turn);
+        await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await (turn ?? animate()));
         parts.push(clip);
       }
       if (preview) return;

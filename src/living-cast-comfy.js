@@ -1,6 +1,7 @@
 // The browser talks only to the ComfyUI instance on this device. Never forward
 // Lumiverse credentials, arbitrary graph JSON, chat text or names to the renderer.
 export const FLOAT_EMOTIONS = ['none', 'angry', 'disgust', 'fear', 'happy', 'neutral', 'sad', 'surprise'];
+export const LIVING_FPS = [10, 12, 15, 20, 25];
 
 // TTS can return MP3, WAV or another browser-decodable format. Use the same
 // samples as the Web Audio player, mixed down to mono, signed little-endian PCM.
@@ -115,12 +116,13 @@ export function floatClient(address) {
     return info;
   }
 
-  async function render(image, emotion, buffer, signal, onProgress) {
+  async function render(image, emotion, buffer, signal, onProgress, { fps = 25, cachedOnly = false } = {}) {
+    if (!LIVING_FPS.includes(fps)) throw new Error('Invalid Living Cast frame rate.');
     if (!floatPortrait.test(image) || !FLOAT_EMOTIONS.includes(emotion)) throw new Error('Invalid portrait settings.');
     signal.throwIfAborted();
     const wav = livingCastWav(buffer);
     const hash = await floatDigest(await wav.arrayBuffer());
-    const index = 'sce:living:render:v1:' + origin + ':' + JSON.stringify([image, emotion, 25, hash]);
+    const index = 'sce:living:render:v1:' + origin + ':' + JSON.stringify([image, emotion, fps, hash]);
     let cached;
     try { cached = window.localStorage.getItem(index); } catch { /* Optional cache. */ }
     if (cached && (livingVideoPath.test(cached) || cached.startsWith('/livingcast/jobs/'))) {
@@ -130,16 +132,19 @@ export function floatClient(address) {
           redirect: 'error', referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
         if (response.ok) return cached;
       } catch { signal.throwIfAborted(); }
-      try { window.localStorage.removeItem(index); } catch { /* Optional cache. */ }
+      if (!cachedOnly) {
+        try { window.localStorage.removeItem(index); } catch { /* Optional cache. */ }
+      }
     }
 
+    if (cachedOnly) return null;
     if (!ready) await check(signal);
     signal.throwIfAborted();
     const body = new FormData();
     body.append('portrait', 'LivingCast/portraits/' + image);
     body.append('audio', wav, 'dialogue.wav');
     body.append('emotion', emotion);
-    body.append('fps', '25');
+    body.append('fps', String(fps));
     // Cast Voices owns the playback clock, volume and saved audio.
     body.append('embed_audio', 'false');
     body.append('keep_uploaded_audio', 'false');
