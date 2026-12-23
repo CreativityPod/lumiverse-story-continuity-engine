@@ -45,7 +45,7 @@ export function createLivingCast(ctx, { element, button, control }) {
     if (applyServer()) void run('Checking Living Cast…', async (client, signal) => {
       const capabilities = await client.check(signal);
       return capabilities.video_path ? 'Connected. Living Cast is ready for saved replay.'
-        : 'Connected. Update ComfyUI-LivingCast for replay after job links expire.';
+        : 'Connected. Update ComfyUI-LivingCast to replay animations after job links expire.';
     });
   });
   const info = element('div', 'sce-hint');
@@ -158,21 +158,20 @@ export function createLivingCast(ctx, { element, button, control }) {
       return true;
     } catch (error) { info.textContent = error.message; return false; }
   }
-  function notice(text) {
+  function settingsNotice(text) {
     info.textContent = feedback.textContent = text;
-    if (session) session.stage.status.textContent = text;
   }
 
-  async function run(text, task) {
+  async function run(text, task, output = info) {
     operation?.abort();
     const controller = operation = new AbortController();
     check.disabled = true;
-    notice(text);
+    output.textContent = text;
     try {
       const result = await task(floatClient(prefs.origin), controller.signal);
-      if (!controller.signal.aborted) notice(result);
+      if (!controller.signal.aborted) output.textContent = result;
     } catch (error) {
-      if (!controller.signal.aborted) notice(error.message + ' Check the local URL, browser permissions and ComfyUI origin.');
+      if (!controller.signal.aborted) output.textContent = error.message + ' Check the local URL, browser permissions and ComfyUI origin.';
     } finally {
       if (operation === controller) { operation = null; check.disabled = false; }
     }
@@ -186,7 +185,7 @@ export function createLivingCast(ctx, { element, button, control }) {
 
   function store() {
     try { window.localStorage.setItem(livingKey(chatId), JSON.stringify(prefs)); }
-    catch { notice('Browser storage unavailable. These settings will only last until you leave this chat.'); }
+    catch { settingsNotice('Browser storage unavailable. These settings will only last until you leave this chat.'); }
   }
 
   function assign(id, image, emotion) {
@@ -217,7 +216,7 @@ export function createLivingCast(ctx, { element, button, control }) {
         signal.throwIfAborted();
         assign(person.id, image, assigned?.emotion ?? 'none');
         return 'Portrait ready.';
-      });
+      }, feedback);
     });
     button(choose, assigned ? 'Change' : 'Choose portrait', () => file.click()).setAttribute('aria-label', 'Choose portrait for ' + person.name);
     if (assigned) {
@@ -240,7 +239,6 @@ export function createLivingCast(ctx, { element, button, control }) {
     function dimensions() {
       const pixels = Math.min(prefs.size, Math.max(100, window.innerWidth - 48));
       const count = prefs.speakerOnly ? 1 : portraits.size;
-      if (prefs.speakerOnly && !speaker) return { width: pixels + 20, height: rendering ? 132 : 76 };
       return { width: pixels + 20,
         height: Math.min(Math.max(160, window.innerHeight - 110), 56 + count * (pixels + 8)) };
     }
@@ -251,12 +249,14 @@ export function createLivingCast(ctx, { element, button, control }) {
     const header = element('header');
     const status = element('span');
     status.setAttribute('aria-live', 'polite');
+    function notice(text) { status.textContent = status.title = text; }
     const progress = element('span');
     progress.setAttribute('aria-live', 'polite');
-    header.append(element('strong', '', 'Living Cast'), status, progress);
-    const skip = element('button', 'sce-button', 'Use audio now');
+    const messages = element('div', 'sce-living-messages');
+    messages.append(status, progress);
+    const skip = element('button', 'sce-button');
     skip.type = 'button';
-    header.append(skip);
+    header.append(element('strong', '', 'Living Cast'), skip, messages);
     skip.hidden = true;
     const list = element('div', 'sce-living-gallery');
     const cards = new Map();
@@ -266,7 +266,7 @@ export function createLivingCast(ctx, { element, button, control }) {
       card.dataset.emotion = item.emotion;
       const image = element('img');
       image.alt = item.name;
-      image.addEventListener('error', () => { status.textContent = 'Portrait unavailable. Check ComfyUI.'; });
+      image.addEventListener('error', () => notice('Portrait unavailable. Check ComfyUI.'));
       image.src = client.mediaUrl(item.image, true);
       const caption = element('figcaption');
       caption.append(element('strong', '', item.name), element('small', '', 'Idle'));
@@ -289,12 +289,9 @@ export function createLivingCast(ctx, { element, button, control }) {
         if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) list.scrollTop += bounds.top - viewport.top - 3;
       }
     }
-    function resize() {
+    function refresh() {
       const size = dimensions();
       widget.setSize?.(size.width, size.height);
-    }
-    function refresh() {
-      resize();
       root.classList.toggle('sce-living-no-names', !prefs.names);
       root.classList.toggle('sce-living-no-highlight', !prefs.highlight);
       root.classList.toggle('sce-living-one', prefs.speakerOnly);
@@ -305,21 +302,13 @@ export function createLivingCast(ctx, { element, button, control }) {
     const stage = { cards, status, progress, skip, signal: lifecycle.signal,
       get preloadNext() { return prefs.preloadNext; },
       setPlaying(value) { playing = value; updateVisibility(); },
-      setRendering(value) {
-        rendering = value;
-        if (prefs.speakerOnly && !speaker) resize();
-        updateVisibility();
-      },
-      setSpeaker(card) {
-        speaker = card;
-        if (prefs.speakerOnly) resize();
-        updateCards();
-      },
+      setRendering(value) { rendering = value; updateVisibility(); },
+      setSpeaker(card) { speaker = card; updateCards(); },
     };
     refresh();
     const player = createLivingPlayer(stage, client, notice);
     const unsubscribe = observeLivingReplay(chatId, player, ctx);
-    return { stage, player, client, portraits, refresh,
+    return { stage, player, client, portraits, refresh, notice,
       destroy() { lifecycle.abort(); unsubscribe(); player.stop(); widget.destroy(); } };
   }
 
@@ -352,7 +341,7 @@ export function createLivingCast(ctx, { element, button, control }) {
     manage.textContent = 'Manage Living Cast' + (portraits.size ? ' · ' + portraits.size + (portraits.size === 1 ? ' portrait' : ' portraits') : '');
     if (!portraits.size) return;
     try { session = createStage(client, portraits); }
-    catch { notice('Living Cast needs UI Panels permission and floating widget support.'); }
+    catch { settingsNotice('Living Cast needs UI Panels permission and floating widget support.'); }
   }
   return {
     details,
@@ -368,7 +357,7 @@ export function createLivingCast(ctx, { element, button, control }) {
     },
     begin(signal) {
       if (!session) return null;
-      const { stage } = session;
+      const { stage, notice } = session;
       session.performance?.abort();
       session.performance = new AbortController();
       notice('');
@@ -376,12 +365,13 @@ export function createLivingCast(ctx, { element, button, control }) {
       // without interrupting Cast Voices or attaching stale media to the new cast.
       signal = AbortSignal.any([signal, stage.signal, session.performance.signal]);
       signal.addEventListener('abort', () => {
-        stage.status.textContent = stage.progress.textContent = '';
+        notice('');
+        stage.progress.textContent = stage.progress.title = '';
         stage.skip.hidden = true;
         stage.setRendering(false);
       }, { once: true });
       const { mode, fps, preloadNext } = prefs;
-      return livingPerformance({ ...session, chatId, signal, notice, mode, fps, preloadNext });
+      return livingPerformance({ ...session, chatId, signal, mode, fps, preloadNext });
     },
     messageChanged(type, payload) { session?.player.stopReplay(payload.messageId ?? payload.message?.id); },
     destroy() { closeSettings(); teardown(); },

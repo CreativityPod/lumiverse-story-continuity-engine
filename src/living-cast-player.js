@@ -161,11 +161,14 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
   mode = 'sync', fps = 25, preloadNext = true }) {
   const turns = [];
   const progress = stage.progress ?? stage.status;
+  function setProgress(text) { progress.textContent = progress.title = text; }
   let failed = false, elapsed = 0, pending = Promise.resolve();
   let attachment;
   const skip = new AbortController();
   if (stage.skip) {
-    stage.skip.textContent = mode === 'audio' ? 'Skip rendering' : 'Use audio now';
+    stage.skip.textContent = mode === 'audio' ? 'Skip render' : 'Audio now';
+    stage.skip.title = mode === 'audio' ? 'Skip rendering' : 'Use audio now';
+    stage.skip.setAttribute('aria-label', stage.skip.title);
     stage.skip.onclick = () => skip.abort();
   }
   player.stop();
@@ -185,14 +188,14 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
     if (stage.skip) stage.skip.hidden = false;
     stage.setRendering?.(true);
     const timeout = AbortSignal.any([signal, skip.signal, AbortSignal.timeout(90000)]);
-    progress.textContent = mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…';
+    setProgress(mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…');
     try {
       Object.assign(turn, { image: portrait.image, emotion: portrait.emotion });
       turn.origin = client.origin;
       const path = await client.render(turn.image, turn.emotion, buffer, timeout, (status, fraction) => {
         if (timeout.aborted) return;
         const percent = Number.isFinite(fraction) ? ' ' + Math.round(fraction * 100) + '%' : '';
-        progress.textContent = status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent;
+        setProgress(status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent);
       }, { fps, cachedOnly: mode === 'cached' });
       timeout.throwIfAborted();
       if (!path) return turn;
@@ -223,14 +226,14 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
       if (skip.signal.aborted) {
         delete turn.videoPath;
         delete turn.preload;
-        stage.status.textContent = 'Audio only';
+        stage.status.textContent = stage.status.title = 'Audio only';
       } else if (!signal.aborted) {
         failed = true;
         notice((timeout.aborted ? 'FLOAT timed out.' : error.message) + ' Continuing with audio.');
       }
     } finally {
       if (!signal.aborted) {
-        if (stage.progress || !failed && !skip.signal.aborted) progress.textContent = '';
+        if (stage.progress || !failed && !skip.signal.aborted) setProgress('');
         if (stage.skip) stage.skip.hidden = true;
         stage.setRendering?.(false);
       }

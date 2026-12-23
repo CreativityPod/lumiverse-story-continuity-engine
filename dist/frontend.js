@@ -987,11 +987,14 @@ function livingPerformance({ chatId, client, portraits, stage, player, signal, n
   mode = 'sync', fps = 25, preloadNext = true }) {
   const turns = [];
   const progress = stage.progress ?? stage.status;
+  function setProgress(text) { progress.textContent = progress.title = text; }
   let failed = false, elapsed = 0, pending = Promise.resolve();
   let attachment;
   const skip = new AbortController();
   if (stage.skip) {
-    stage.skip.textContent = mode === 'audio' ? 'Skip rendering' : 'Use audio now';
+    stage.skip.textContent = mode === 'audio' ? 'Skip render' : 'Audio now';
+    stage.skip.title = mode === 'audio' ? 'Skip rendering' : 'Use audio now';
+    stage.skip.setAttribute('aria-label', stage.skip.title);
     stage.skip.onclick = () => skip.abort();
   }
   player.stop();
@@ -1011,14 +1014,14 @@ function livingPerformance({ chatId, client, portraits, stage, player, signal, n
     if (stage.skip) stage.skip.hidden = false;
     stage.setRendering?.(true);
     const timeout = AbortSignal.any([signal, skip.signal, AbortSignal.timeout(90000)]);
-    progress.textContent = mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…';
+    setProgress(mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…');
     try {
       Object.assign(turn, { image: portrait.image, emotion: portrait.emotion });
       turn.origin = client.origin;
       const path = await client.render(turn.image, turn.emotion, buffer, timeout, (status, fraction) => {
         if (timeout.aborted) return;
         const percent = Number.isFinite(fraction) ? ' ' + Math.round(fraction * 100) + '%' : '';
-        progress.textContent = status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent;
+        setProgress(status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent);
       }, { fps, cachedOnly: mode === 'cached' });
       timeout.throwIfAborted();
       if (!path) return turn;
@@ -1049,14 +1052,14 @@ function livingPerformance({ chatId, client, portraits, stage, player, signal, n
       if (skip.signal.aborted) {
         delete turn.videoPath;
         delete turn.preload;
-        stage.status.textContent = 'Audio only';
+        stage.status.textContent = stage.status.title = 'Audio only';
       } else if (!signal.aborted) {
         failed = true;
         notice((timeout.aborted ? 'FLOAT timed out.' : error.message) + ' Continuing with audio.');
       }
     } finally {
       if (!signal.aborted) {
-        if (stage.progress || !failed && !skip.signal.aborted) progress.textContent = '';
+        if (stage.progress || !failed && !skip.signal.aborted) setProgress('');
         if (stage.skip) stage.skip.hidden = true;
         stage.setRendering?.(false);
       }
@@ -1134,7 +1137,7 @@ function createLivingCast(ctx, { element, button, control }) {
     if (applyServer()) void run('Checking Living Cast…', async (client, signal) => {
       const capabilities = await client.check(signal);
       return capabilities.video_path ? 'Connected. Living Cast is ready for saved replay.'
-        : 'Connected. Update ComfyUI-LivingCast for replay after job links expire.';
+        : 'Connected. Update ComfyUI-LivingCast to replay animations after job links expire.';
     });
   });
   const info = element('div', 'sce-hint');
@@ -1247,21 +1250,20 @@ function createLivingCast(ctx, { element, button, control }) {
       return true;
     } catch (error) { info.textContent = error.message; return false; }
   }
-  function notice(text) {
+  function settingsNotice(text) {
     info.textContent = feedback.textContent = text;
-    if (session) session.stage.status.textContent = text;
   }
 
-  async function run(text, task) {
+  async function run(text, task, output = info) {
     operation?.abort();
     const controller = operation = new AbortController();
     check.disabled = true;
-    notice(text);
+    output.textContent = text;
     try {
       const result = await task(floatClient(prefs.origin), controller.signal);
-      if (!controller.signal.aborted) notice(result);
+      if (!controller.signal.aborted) output.textContent = result;
     } catch (error) {
-      if (!controller.signal.aborted) notice(error.message + ' Check the local URL, browser permissions and ComfyUI origin.');
+      if (!controller.signal.aborted) output.textContent = error.message + ' Check the local URL, browser permissions and ComfyUI origin.';
     } finally {
       if (operation === controller) { operation = null; check.disabled = false; }
     }
@@ -1275,7 +1277,7 @@ function createLivingCast(ctx, { element, button, control }) {
 
   function store() {
     try { window.localStorage.setItem(livingKey(chatId), JSON.stringify(prefs)); }
-    catch { notice('Browser storage unavailable. These settings will only last until you leave this chat.'); }
+    catch { settingsNotice('Browser storage unavailable. These settings will only last until you leave this chat.'); }
   }
 
   function assign(id, image, emotion) {
@@ -1306,7 +1308,7 @@ function createLivingCast(ctx, { element, button, control }) {
         signal.throwIfAborted();
         assign(person.id, image, assigned?.emotion ?? 'none');
         return 'Portrait ready.';
-      });
+      }, feedback);
     });
     button(choose, assigned ? 'Change' : 'Choose portrait', () => file.click()).setAttribute('aria-label', 'Choose portrait for ' + person.name);
     if (assigned) {
@@ -1329,7 +1331,6 @@ function createLivingCast(ctx, { element, button, control }) {
     function dimensions() {
       const pixels = Math.min(prefs.size, Math.max(100, window.innerWidth - 48));
       const count = prefs.speakerOnly ? 1 : portraits.size;
-      if (prefs.speakerOnly && !speaker) return { width: pixels + 20, height: rendering ? 132 : 76 };
       return { width: pixels + 20,
         height: Math.min(Math.max(160, window.innerHeight - 110), 56 + count * (pixels + 8)) };
     }
@@ -1340,12 +1341,14 @@ function createLivingCast(ctx, { element, button, control }) {
     const header = element('header');
     const status = element('span');
     status.setAttribute('aria-live', 'polite');
+    function notice(text) { status.textContent = status.title = text; }
     const progress = element('span');
     progress.setAttribute('aria-live', 'polite');
-    header.append(element('strong', '', 'Living Cast'), status, progress);
-    const skip = element('button', 'sce-button', 'Use audio now');
+    const messages = element('div', 'sce-living-messages');
+    messages.append(status, progress);
+    const skip = element('button', 'sce-button');
     skip.type = 'button';
-    header.append(skip);
+    header.append(element('strong', '', 'Living Cast'), skip, messages);
     skip.hidden = true;
     const list = element('div', 'sce-living-gallery');
     const cards = new Map();
@@ -1355,7 +1358,7 @@ function createLivingCast(ctx, { element, button, control }) {
       card.dataset.emotion = item.emotion;
       const image = element('img');
       image.alt = item.name;
-      image.addEventListener('error', () => { status.textContent = 'Portrait unavailable. Check ComfyUI.'; });
+      image.addEventListener('error', () => notice('Portrait unavailable. Check ComfyUI.'));
       image.src = client.mediaUrl(item.image, true);
       const caption = element('figcaption');
       caption.append(element('strong', '', item.name), element('small', '', 'Idle'));
@@ -1378,12 +1381,9 @@ function createLivingCast(ctx, { element, button, control }) {
         if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) list.scrollTop += bounds.top - viewport.top - 3;
       }
     }
-    function resize() {
+    function refresh() {
       const size = dimensions();
       widget.setSize?.(size.width, size.height);
-    }
-    function refresh() {
-      resize();
       root.classList.toggle('sce-living-no-names', !prefs.names);
       root.classList.toggle('sce-living-no-highlight', !prefs.highlight);
       root.classList.toggle('sce-living-one', prefs.speakerOnly);
@@ -1394,21 +1394,13 @@ function createLivingCast(ctx, { element, button, control }) {
     const stage = { cards, status, progress, skip, signal: lifecycle.signal,
       get preloadNext() { return prefs.preloadNext; },
       setPlaying(value) { playing = value; updateVisibility(); },
-      setRendering(value) {
-        rendering = value;
-        if (prefs.speakerOnly && !speaker) resize();
-        updateVisibility();
-      },
-      setSpeaker(card) {
-        speaker = card;
-        if (prefs.speakerOnly) resize();
-        updateCards();
-      },
+      setRendering(value) { rendering = value; updateVisibility(); },
+      setSpeaker(card) { speaker = card; updateCards(); },
     };
     refresh();
     const player = createLivingPlayer(stage, client, notice);
     const unsubscribe = observeLivingReplay(chatId, player, ctx);
-    return { stage, player, client, portraits, refresh,
+    return { stage, player, client, portraits, refresh, notice,
       destroy() { lifecycle.abort(); unsubscribe(); player.stop(); widget.destroy(); } };
   }
 
@@ -1441,7 +1433,7 @@ function createLivingCast(ctx, { element, button, control }) {
     manage.textContent = 'Manage Living Cast' + (portraits.size ? ' · ' + portraits.size + (portraits.size === 1 ? ' portrait' : ' portraits') : '');
     if (!portraits.size) return;
     try { session = createStage(client, portraits); }
-    catch { notice('Living Cast needs UI Panels permission and floating widget support.'); }
+    catch { settingsNotice('Living Cast needs UI Panels permission and floating widget support.'); }
   }
   return {
     details,
@@ -1457,7 +1449,7 @@ function createLivingCast(ctx, { element, button, control }) {
     },
     begin(signal) {
       if (!session) return null;
-      const { stage } = session;
+      const { stage, notice } = session;
       session.performance?.abort();
       session.performance = new AbortController();
       notice('');
@@ -1465,12 +1457,13 @@ function createLivingCast(ctx, { element, button, control }) {
       // without interrupting Cast Voices or attaching stale media to the new cast.
       signal = AbortSignal.any([signal, stage.signal, session.performance.signal]);
       signal.addEventListener('abort', () => {
-        stage.status.textContent = stage.progress.textContent = '';
+        notice('');
+        stage.progress.textContent = stage.progress.title = '';
         stage.skip.hidden = true;
         stage.setRendering(false);
       }, { once: true });
       const { mode, fps, preloadNext } = prefs;
-      return livingPerformance({ ...session, chatId, signal, notice, mode, fps, preloadNext });
+      return livingPerformance({ ...session, chatId, signal, mode, fps, preloadNext });
     },
     messageChanged(type, payload) { session?.player.stopReplay(payload.messageId ?? payload.message?.id); },
     destroy() { closeSettings(); teardown(); },
@@ -2757,8 +2750,11 @@ export function setup(ctx) {
     .sce-living-thumb{width:54px;aspect-ratio:1;display:grid;place-items:center;overflow:hidden;border-radius:12px;background:var(--lumiverse-bg-elevated);border:1px solid var(--lumiverse-border);color:var(--lumiverse-text-muted);font-size:1.2rem}
     .sce-living-thumb img{width:100%;height:54px;object-fit:cover}
     .sce-living-stage{box-sizing:border-box;display:flex;flex-direction:column;height:100%;width:100%;padding:0 6px 6px;background:var(--lumiverse-bg,#191c23);color:var(--lumiverse-text,#eee);border:1px solid var(--lumiverse-border,#353848);box-shadow:0 6px 24px #0003;border-radius:16px;overflow:hidden;font-size:.8rem}
-    .sce-living-stage header{display:flex;align-items:center;flex-wrap:wrap;padding:10px 6px;gap:4px 8px;cursor:grab}
-    .sce-living-stage header span{font-size:.72rem;color:var(--lumiverse-text-muted);overflow-wrap:anywhere;max-height:4em;overflow:auto}
+    .sce-living-stage header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;align-content:center;flex:0 0 50px;padding:0 2px;column-gap:3px;cursor:grab}
+    .sce-living-stage header strong{font-size:.75rem;font-weight:600}
+    .sce-living-stage header strong,.sce-living-messages span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .sce-living-stage header .sce-button{padding:3px 4px;font-size:.68rem;line-height:1.3;white-space:nowrap}
+    .sce-living-messages{grid-column:1/-1;display:flex;gap:6px;min-width:0;font-size:.72rem;line-height:18px;color:var(--lumiverse-text-muted)}
     .sce-living-gallery{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:3px;min-height:0}
     .sce-living-gallery figure{margin:0;position:relative;isolation:isolate;aspect-ratio:1;border-radius:11px;overflow:hidden;background:#22242c}
     .sce-living-stage:not(.sce-living-one) figure+figure{margin-top:8px}

@@ -1439,6 +1439,45 @@ test('Living Cast switch reveals connection controls after Lumiverse releases de
   } finally { h.restore(); }
 });
 
+test('Living Cast connection checks leave the gallery and playback status alone', async t => {
+  mockCastAudio(t);
+  const h = mountHarness(false, {
+    connections: { list: async () => [] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => {
+    window.localStorage.setItem('sce:living:settings:chat', JSON.stringify({
+      enabled: true, origin: 'http://127.0.0.1:8188',
+      portraits: [{ id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'none' }],
+    }));
+  });
+  try {
+    let reply;
+    t.mock.method(globalThis, 'fetch', async url => {
+      if (url.endsWith('/livingcast/info')) return reply;
+      return Response.json({});
+    });
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    const stage = document.querySelector('.sce-living-stage');
+    stage.querySelector('img').dispatchEvent(new window.Event('error'));
+    const original = stage.textContent;
+    assert.match(original, /Portrait unavailable/);
+    const check = h.button('Check connection');
+    for (const [response, expected] of [
+      [Response.json({ version: 1, render: true }), /after job links expire/],
+      [Response.json({ version: 1, render: true, video_path: true }), /ready for saved replay/],
+      [Response.json({}, { status: 503 }), /HTTP 503/],
+    ]) {
+      reply = response;
+      check.click();
+      assert.match(document.querySelector('main').textContent, /Checking Living Cast/);
+      assert.equal(stage.textContent, original);
+      await waitForCast(() => !check.disabled);
+      assert.match(document.querySelector('main').textContent, expected);
+      assert.equal(stage.textContent, original);
+    }
+  } finally { h.restore(); }
+});
+
 test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure, and cleans up across chats', async t => {
   const content = 'Ada: “Here.”\nMara: “Yes.”';
   const message = { id: 'story', content, swipe_id: 0, hasAudio: false, audioId: null };
@@ -1613,10 +1652,14 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert(!modal.root.isConnected);
     const stage = document.querySelector('.sce-living-stage');
     assert(stage.parentElement.hidden);
+    const widget = h.widgets.find(item => item.root === stage.parentElement);
+    const sizes = [];
+    widget.setSize = (width, height) => sizes.push([width, height]);
     castSpeaker(h, 'line').click();
     await waitForCast(() => sources.length === 1 && speech.length === 2 && (!preload || jobs.length === 2));
     assert(!stage.parentElement.hidden);
     assert.equal(stage.querySelector('figure:not([hidden]) img').alt, 'Ada');
+    assert.deepEqual(sizes, [], 'rendering and speaking keep the same widget size');
     assert.equal(stage.querySelectorAll('figure:not([hidden])').length, 1);
     assert.equal(jobs.length, preload ? 2 : 1);
     manage.click();
@@ -1632,6 +1675,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     const settings = JSON.parse(window.localStorage.getItem('sce:living:settings:chat'));
     assert.equal(settings.preloadNext, preload);
     assert.equal(settings.size, 144);
+    sizes.length = 0;
     sources[0].onended();
     await waitForCast(() => sources.length === 2);
     assert.deepEqual(jobs, [['15', 'none'], ['15', 'happy']]);
@@ -1642,6 +1686,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
     await waitForCast(() => window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
     assert(stage.parentElement.hidden);
+    assert.deepEqual(sizes, [], 'speaker changes and idle do not resize the widget');
     h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
     assert(!modal.root.isConnected);
     assert(!stage.isConnected);

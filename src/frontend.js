@@ -53,8 +53,11 @@ export function setup(ctx) {
     .sce-living-thumb{width:54px;aspect-ratio:1;display:grid;place-items:center;overflow:hidden;border-radius:12px;background:var(--lumiverse-bg-elevated);border:1px solid var(--lumiverse-border);color:var(--lumiverse-text-muted);font-size:1.2rem}
     .sce-living-thumb img{width:100%;height:54px;object-fit:cover}
     .sce-living-stage{box-sizing:border-box;display:flex;flex-direction:column;height:100%;width:100%;padding:0 6px 6px;background:var(--lumiverse-bg,#191c23);color:var(--lumiverse-text,#eee);border:1px solid var(--lumiverse-border,#353848);box-shadow:0 6px 24px #0003;border-radius:16px;overflow:hidden;font-size:.8rem}
-    .sce-living-stage header{display:flex;align-items:center;flex-wrap:wrap;padding:10px 6px;gap:4px 8px;cursor:grab}
-    .sce-living-stage header span{font-size:.72rem;color:var(--lumiverse-text-muted);overflow-wrap:anywhere;max-height:4em;overflow:auto}
+    .sce-living-stage header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;align-content:center;flex:0 0 50px;padding:0 2px;column-gap:3px;cursor:grab}
+    .sce-living-stage header strong{font-size:.75rem;font-weight:600}
+    .sce-living-stage header strong,.sce-living-messages span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .sce-living-stage header .sce-button{padding:3px 4px;font-size:.68rem;line-height:1.3;white-space:nowrap}
+    .sce-living-messages{grid-column:1/-1;display:flex;gap:6px;min-width:0;font-size:.72rem;line-height:18px;color:var(--lumiverse-text-muted)}
     .sce-living-gallery{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:3px;min-height:0}
     .sce-living-gallery figure{margin:0;position:relative;isolation:isolate;aspect-ratio:1;border-radius:11px;overflow:hidden;background:#22242c}
     .sce-living-stage:not(.sce-living-one) figure+figure{margin-top:8px}
