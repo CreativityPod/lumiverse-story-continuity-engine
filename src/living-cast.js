@@ -73,20 +73,33 @@ export function createLivingCast(ctx, { element, button, control }) {
     label.append(input, title);
     group.append(label);
   }
-  const size = control('select', display, 'Portrait size', '208', {
-    options: livingSizes.map(n => ({ value: String(n), label: n + ' px' })),
-  }, value => configure({ size: Number(value) }));
+  // This form is detached between openings. Lumiverse releases mounted
+  // components outside live panels, so keep its selects in the form itself.
+  function select(group, title, options, onChange) {
+    const label = element('label', 'sce-field', title);
+    const input = element('select', 'sce-control');
+    input.setAttribute('aria-label', title);
+    for (const [value, text] of options) {
+      const option = element('option', '', text);
+      option.value = String(value);
+      input.append(option);
+    }
+    input.addEventListener('change', () => onChange(input.value));
+    label.append(input);
+    group.append(label);
+    return input;
+  }
+  const size = select(display, 'Portrait size', livingSizes.map(n => [n, n + ' px']),
+    value => configure({ size: Number(value) }));
   checkbox(display, 'names', 'Show character names');
   checkbox(display, 'highlight', 'Highlight active speaker');
   checkbox(display, 'scroll', 'Automatically scroll to speaker');
   checkbox(display, 'speakerOnly', 'Show active speaker only');
   checkbox(display, 'hideIdle', 'Hide gallery when idle');
-  const fps = control('select', playback, 'Frame rate', '25', {
-    options: LIVING_FPS.map(n => ({ value: String(n), label: n + ' FPS' })),
-  }, value => configure({ fps: Number(value) }));
-  const mode = control('select', playback, 'Playback mode', 'sync', {
-    options: Object.entries(livingModes).map(([value, [label]]) => ({ value, label })),
-  }, value => configure({ mode: value }));
+  const fps = select(playback, 'Frame rate', LIVING_FPS.map(n => [n, n + ' FPS']),
+    value => configure({ fps: Number(value) }));
+  const mode = select(playback, 'Playback mode', Object.entries(livingModes).map(([value, [label]]) => [value, label]),
+    value => configure({ mode: value }));
   const hint = element('div', 'sce-hint');
   playback.append(hint);
   checkbox(playback, 'preloadNext', 'Preload next animation');
@@ -111,6 +124,7 @@ export function createLivingCast(ctx, { element, button, control }) {
       modal = { root, dismiss: () => root.remove() };
     }
     modal.root.append(settings);
+    syncSettings();
     settings.querySelector('select, button, input')?.focus({ preventScroll: true });
   }
   function closeSettings(dismiss = true) {
@@ -122,9 +136,9 @@ export function createLivingCast(ctx, { element, button, control }) {
     if (!content.hidden) manage.focus({ preventScroll: true });
   }
   function syncSettings() {
-    size.set(String(prefs.size));
-    fps.set(String(prefs.fps));
-    mode.set(prefs.mode);
+    size.value = String(prefs.size);
+    fps.value = String(prefs.fps);
+    mode.value = prefs.mode;
     hint.textContent = livingModes[prefs.mode][1];
     for (const [key, input] of flags) input.checked = prefs[key];
     flags.get('scroll').disabled = prefs.speakerOnly;
@@ -317,7 +331,6 @@ export function createLivingCast(ctx, { element, button, control }) {
     teardown();
     info.textContent = feedback.textContent = '';
     master.set(prefs.enabled); master.disable(!available);
-    syncSettings();
     server.value = prefs.origin;
     content.hidden = !available || !prefs.enabled;
     rows.replaceChildren();

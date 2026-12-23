@@ -22,7 +22,12 @@ function mountHarness(native = false, extensions = {}, initialize) {
       if (method === "mountSwitch" || method === "mountCheckbox") input.type = "checkbox";
       if (method === "mountNumericInput") input.type = "number";
       input.setAttribute("aria-label", options.ariaLabel ?? options.label ?? "");
+      // Lumiverse drops provisional component handles unless their target
+      // joins a registered placement before the first microtask.
+      let expired = false;
+      queueMicrotask(() => { expired = !tab.root.contains(slot) && !slot.isConnected; });
       const update = props => {
+        if (expired) throw new Error('COMPONENT_DESTROYED: ' + options.ariaLabel);
         if (props.options) { input.replaceChildren(); for (const option of props.options) { const item = document.createElement("option"); item.value = option.value; item.textContent = option.label; input.append(item); } }
         if (Object.hasOwn(props, "checked")) input.checked = props.checked;
         if (Object.hasOwn(props, "value")) input.value = props.value;
@@ -1383,6 +1388,54 @@ test("widget follows the active chat immediately and respects Home, disabled pre
     assert.equal(h.widgets.at(-1).root.isConnected, false);
     h.status({ code: "setup", snapshot: null, config: { showStatusWidget: false } });
     const count = h.widgets.length; h.events.get("CHAT_SWITCHED")({ chatId: "third" }); assert.equal(h.widgets.length, count);
+  } finally { h.restore(); }
+});
+
+test('Living Cast switch reveals connection controls after Lumiverse releases detached components', async t => {
+  mockCastAudio(t);
+  const h = mountHarness(true, {
+    connections: { list: async () => [] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const get = name => document.querySelector('[aria-label="' + name + '"]');
+  const failures = [];
+  window.addEventListener('error', event => { failures.push(event.message); event.preventDefault(); });
+  let modal;
+  h.ctx.ui.showModal = () => {
+    const root = document.createElement('div');
+    document.body.append(root);
+    let close;
+    modal = { root, onDismiss(fn) { close = fn; }, dismiss() { root.remove(); close(); } };
+    return modal;
+  };
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    await Promise.resolve();
+    const switcher = get('Animate portraits on this device');
+    switcher.closest('details').open = true;
+    const url = get('Local ComfyUI URL');
+    assert(url.closest('[hidden]'));
+    switcher.click();
+    assert(switcher.checked);
+    assert.deepEqual(failures, []);
+    for (const field of [url, h.button('Check connection'), get('Manage Living Cast')]) {
+      assert(field && !field.closest('[hidden]'));
+    }
+    assert.equal(url.value, 'http://127.0.0.1:8188');
+    get('Manage Living Cast').click();
+    const fps = get('Frame rate');
+    fps.value = '15';
+    fps.dispatchEvent(new window.Event('change'));
+    modal.dismiss();
+    await Promise.resolve();
+    switcher.click();
+    assert(url.closest('[hidden]'));
+    switcher.click();
+    get('Manage Living Cast').click();
+    assert.equal(get('Frame rate').value, '15');
+    assert.equal(get('Portrait size').value, '208');
+    assert.equal(get('Playback mode').value, 'sync');
+    assert.deepEqual(failures, []);
   } finally { h.restore(); }
 });
 
