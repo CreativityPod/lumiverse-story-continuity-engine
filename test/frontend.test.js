@@ -1,3 +1,4 @@
+import { castVoiceWav } from '../src/cast-voice-audio.js';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
@@ -70,7 +71,11 @@ function mockCastAudio(t, start = source => queueMicrotask(() => source.onended(
     destination = {};
     resume() { return Promise.resolve(); }
     close() { return Promise.resolve(); }
-    decodeAudioData() { return Promise.resolve({}); }
+    sampleRate = 48000;
+    async decodeAudioData() {
+      return { sampleRate: this.sampleRate, length: 4, duration: 4 / this.sampleRate,
+        numberOfChannels: 1, getChannelData: () => new Float32Array(4) };
+    }
     createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
     createBufferSource() {
       return { connect(gain) { return gain; }, disconnect() {}, start() { start(this); }, stop() { queueMicrotask(() => this.onended()); } };
@@ -195,6 +200,89 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     h.restore();
   }
 });
+
+for (const scenario of ['mixed', 'no ffmpeg', 'changed swipe', 'other error', 'single']) {
+  test('Cast Voices saves playback samples with inherited narration · ' + scenario, async t => {
+    const single = scenario === 'single';
+    const message = { id: 'reply', swipe_id: 2, hasAudio: false, audioId: null,
+      content: single ? '“Ready.”' : 'A bell rang. “Ready.” The door opened.',
+      chatNarrator: { connectionId: 'narration', voice: 'reader' } };
+    const played = [], saves = [], originals = [];
+    mockCastAudio(t, source => { played.push(source.buffer); queueMicrotask(() => source.onended()); });
+    // Model Web Audio resampling 10 ms clips to a common device rate.
+    globalThis.AudioContext.prototype.decodeAudioData = async function (bytes) {
+      const view = new DataView(bytes);
+      const length = view.getUint32(40, true) / 2 * this.sampleRate / view.getUint32(24, true);
+      const level = view.getInt16(44, true) / 32768;
+      return { sampleRate: this.sampleRate, length, duration: length / this.sampleRate,
+        numberOfChannels: 1, getChannelData: () => new Float32Array(length).fill(level) };
+    };
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      if (url.endsWith('/models')) return Response.json({ models: [] });
+      if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'actor' }] });
+      if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true } });
+      if (url.endsWith('/synthesize')) {
+        const sampleRate = JSON.parse(options.body).connectionId === 'narration' ? 24000 : 48000;
+        const length = sampleRate / 100, level = (originals.length + 1) / 8;
+        const clip = castVoiceWav({ sampleRate, length, numberOfChannels: 1,
+          getChannelData: () => new Float32Array(length).fill(level) });
+        originals.push(clip);
+        return new Response(clip);
+      }
+      if (url.endsWith('/save-message-audio')) {
+        saves.push(options.body);
+        if (saves.length === 1 && ['no ffmpeg', 'changed swipe', 'other error'].includes(scenario)) {
+          const error = scenario === 'other error' ? 'Store unavailable' : 'naive concat fallback only supports audio/mpeg segments; got audio/wav.';
+          return Response.json({ error }, { status: 500 });
+        }
+        return Response.json({ swipe_id: 2 });
+      }
+      throw new Error('Unexpected request ' + url);
+    });
+    const h = mountHarness(false, {
+      connections: { list: async () => [{ id: 'cast', model: 'one', voice: 'actor' }, { id: 'narration', model: 'two', voice: 'reader' }] },
+      messages: { getContent: () => message.content, getRecent: () => [message] }, tts: { stop() {} },
+    });
+    try {
+      h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'cast', profiles: [
+        { connectionId: 'cast', model: 'one', enabled: ['actor'], main: 'actor' },
+      ] } });
+      await waitForCast(() => !document.querySelector('[aria-label="Voice library"]').disabled);
+      const speaker = castSpeaker(h, message.id);
+      speaker.click();
+      const reads = () => h.sent.filter(entry => entry.type === 'story_cast_voice_message');
+      const retry = ['no ffmpeg', 'changed swipe'].includes(scenario);
+      for (let i = 0; i < (retry ? 3 : 2); i++) {
+        await waitForCast(() => reads()[i]);
+        const changed = i === 2 && scenario === 'changed swipe';
+        h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: reads()[i].requestId,
+          message: changed ? { ...message, swipe_id: 3 } : message });
+      }
+      await waitForCast(() => speaker.getAttribute('aria-label') === 'Play with TTS');
+      assert.equal(saves.length, scenario === 'no ffmpeg' ? 2 : 1);
+      const segments = saves[0].getAll('segment');
+      assert.equal(segments.length, single ? 1 : 3);
+      if (single) {
+        assert.deepEqual(await segments[0].arrayBuffer(), await originals[0].arrayBuffer());
+        return;
+      }
+      const bytes = await Promise.all(segments.map(async part => Buffer.from(await part.arrayBuffer())));
+      const rates = await Promise.all(originals.map(async part => new DataView(await part.arrayBuffer()).getUint32(24, true)));
+      assert.deepEqual(rates, [24000, 48000, 24000]);
+      assert.deepEqual(bytes.map(b => b.readUInt32LE(24)), [48000, 48000, 48000]);
+      assert.deepEqual(bytes.map(b => b.readInt16LE(44)), [4096, 8192, 12288]);
+      assert.deepEqual(bytes.map(b => b.readUInt32LE(40) / 2 / b.readUInt32LE(24)), played.map(b => b.duration));
+      if (scenario === 'no ffmpeg') {
+        assert.equal(saves[1].get('filename'), 'tts-reply-swipe-2.wav');
+        assert.equal(saves[1].getAll('segment').length, 1);
+        const joined = Buffer.from(await saves[1].get('segment').arrayBuffer());
+        assert.equal(joined.readUInt32LE(24), 48000);
+        assert.equal(joined.readUInt32LE(40), 3 * 480 * 2);
+        assert.deepEqual(joined.subarray(44), Buffer.concat(bytes.map(b => b.subarray(44))));
+      }
+    } finally { h.restore(); }
+  });
+}
 
 test('Decision can correct local speakers and playback reports partial matches and deadline fallback', async t => {
   mockCastAudio(t);
@@ -1669,14 +1757,16 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
 
 for (const preload of [true, false]) test('Living Cast dialog saves settings and plays with preload ' + preload, async t => {
   const message = { id: 'line', content: 'Ada: “Here.”\nThe door clicked.\nMara: “Yes.”', swipe_id: 0, hasAudio: false, audioId: null };
-  const sources = [], jobs = [], speech = [];
+  const sources = [], jobs = [], speech = [], rendered = [];
+  let segments;
   let finishFirst;
   const firstRender = new Promise(resolve => { finishFirst = resolve; });
   mockCastAudio(t, source => sources.push(source));
   globalThis.AudioContext.prototype.currentTime = 0;
-  globalThis.AudioContext.prototype.decodeAudioData = async () => ({
-    duration: 1, length: 4, sampleRate: 24000, numberOfChannels: 1, getChannelData: () => new Float32Array(4),
-  });
+  globalThis.AudioContext.prototype.decodeAudioData = async () => {
+    const samples = new Float32Array(48000).fill(speech.length / 8);
+    return { duration: 1, length: samples.length, sampleRate: 48000, numberOfChannels: 1, getChannelData: () => samples };
+  };
   const id = n => 'a24e71c8-904a-4354-94fd-93399267025' + n;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url.endsWith('/models')) return Response.json({ models: [] });
@@ -1688,6 +1778,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     }
     if (url.endsWith('/livingcast/info')) return Response.json({ version: 1, render: true });
     if (url.endsWith('/livingcast/render')) {
+      rendered.push(init.body.get('audio'));
       jobs.push([init.body.get('fps'), init.body.get('emotion')]);
       return Response.json({ job_id: id(jobs.length) });
     }
@@ -1696,7 +1787,10 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
       return Response.json({ status: 'completed', video_url: '/livingcast/jobs/' + id(n) + '/video',
         video_path: 'LivingCast/dialogue/livingcast_0000' + n + '.mp4' });
     }
-    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 0, audio: { id: 'saved' } });
+    if (url.endsWith('/save-message-audio')) {
+      segments = init.body.getAll('segment');
+      return Response.json({ swipe_id: 0, audio: { id: 'saved' } });
+    }
     throw new Error('Unexpected request ' + url);
   });
   const h = mountHarness(preload, {
@@ -1807,6 +1901,11 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
     await waitForCast(() => window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
     const timeline = JSON.parse(window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
+    const recordings = await Promise.all(segments.map(async part => Buffer.from(await part.arrayBuffer())));
+    assert.deepEqual(recordings.map(wav => wav.readUInt32LE(40) / wav.readUInt32LE(28)), timeline.turns.map(turn => turn.duration));
+    assert.deepEqual(recordings.map(wav => wav.readInt16LE(44)), [4096, 8192, 12288]);
+    assert.deepEqual(recordings[0], Buffer.from(await rendered[0].arrayBuffer()));
+    assert.deepEqual(recordings[2], Buffer.from(await rendered[1].arrayBuffer()));
     assert.deepEqual(timeline.turns.map(turn => [turn.speakerId, turn.start, turn.videoPath]), [
       ['char:ada', 0, 'LivingCast/dialogue/livingcast_00001.mp4'],
       ['@narrator', 1, undefined],

@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.10.1** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.10.2** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.10.1.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.10.2.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
@@ -72,6 +72,8 @@ Individual assignments in **Continuity snapshot** override role defaults. Both i
 **Playback**
 
 Select the speaker icon on a reply to generate or regenerate audio for that swipe. Use the message player to replay saved audio. Before enabling **Auto-play Cast Voices**, turn off Lumiverse’s **Auto-play responses** and interact with the chat once to allow browser audio.
+
+When a reply has multiple passages, SCE saves them at the same sample rate so narration and dialogue keep their live pitch and timing. If an older recording sounds slow or unusually high or low, select the reply’s speaker icon and confirm **Regenerate Audio** once. This replaces the saved recording for that swipe. Download the old audio first if you want to keep it.
 
 **Speaker detection**
 

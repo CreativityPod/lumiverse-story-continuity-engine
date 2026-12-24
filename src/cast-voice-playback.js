@@ -1,3 +1,4 @@
+import { castVoiceWav, joinCastWavs } from './cast-voice-audio.js';
 import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_DECISION_TEXT, castSpeechQuotes, inheritedCastNarrator, normalizeCastPreviewText, parseCastSpeech, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
 
 export async function castVoiceRequest(path, options) {
@@ -178,7 +179,11 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
           signal.throwIfAborted();
           // Speech can buffer ahead even when the next animation must wait its turn.
           const animate = () => performanceTrack?.prepare(item.speakerId, buffer);
-          return { clip, buffer, animate, turn: performanceTrack?.preloadNext ? animate() : undefined };
+          // Lumiverse joins segments using the first input's stream parameters.
+          // Save the decoded samples so a 48 kHz voice after a 24 kHz narrator
+          // keeps its original duration and pitch. One clip needs no joining.
+          const recording = plan.length > 1 ? castVoiceWav(buffer) : clip;
+          return { recording, buffer, animate, turn: performanceTrack?.preloadNext ? animate() : undefined };
         }).catch(error => ({ error }));
       // Keep one TTS request in flight. With Living Cast enabled, look past an
       // intervening narrator so the following portrait can render during speech.
@@ -186,7 +191,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
       const queue = [prepare(plan[0])];
       let next = 1;
       while (queue.length) {
-        const { clip, buffer, turn, animate, error } = await queue.shift();
+        const { recording, buffer, turn, animate, error } = await queue.shift();
         if (error) throw error;
         signal.throwIfAborted();
         while (queue.length < ahead && next < plan.length) {
@@ -196,20 +201,32 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
             result.error || signal.aborted ? result : prepare(item)) : prepare(item));
         }
         await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await (turn ?? animate()));
-        parts.push(clip);
+        parts.push(recording);
       }
       if (preview) return;
-      const current = await readMessage(chatId, messageId, signal, true);
-      if (!current || current.content !== message.content || current.swipe_id !== message.swipe_id
-        || current.hasAudio !== message.hasAudio || current.audioId !== message.audioId) return;
-      signal.throwIfAborted();
-      const form = new FormData();
-      form.append('chatId', chatId);
-      form.append('messageId', messageId);
-      form.append('swipeId', String(message.swipe_id));
-      parts.forEach((part, index) => form.append('segment', part, `cast-${index}`));
-      const saved = await castVoiceRequest('/tts/save-message-audio', { method: 'POST', body: form, signal });
-      if (performanceTrack) performanceTrack.save(message, await saved.json().catch(() => null));
+      async function saveRecording(segments, filename) {
+        const current = await readMessage(chatId, messageId, signal, true);
+        if (!current || current.content !== message.content || current.swipe_id !== message.swipe_id
+          || current.hasAudio !== message.hasAudio || current.audioId !== message.audioId) return;
+        signal.throwIfAborted();
+        const form = new FormData();
+        form.append('chatId', chatId);
+        form.append('messageId', messageId);
+        form.append('swipeId', String(message.swipe_id));
+        if (filename) form.append('filename', filename);
+        segments.forEach((part, index) => form.append('segment', part, `cast-${index}`));
+        return castVoiceRequest('/tts/save-message-audio', { method: 'POST', body: form, signal });
+      }
+      let saved;
+      try { saved = await saveRecording(parts); }
+      catch (error) {
+        // Only this explicit pre-save rejection is safe to retry. Network errors
+        // may mean the server already replaced the attachment.
+        if (parts.length < 2 || !error.message?.startsWith('naive concat fallback only supports audio/mpeg segments')) throw error;
+        signal.throwIfAborted();
+        saved = await saveRecording([joinCastWavs(parts, audioContext.sampleRate)], `tts-${messageId}-swipe-${message.swipe_id}.wav`);
+      }
+      if (saved && performanceTrack) performanceTrack.save(message, await saved.json().catch(() => null));
     } catch (error) {
       if (!signal.aborted) {
         controller.abort();

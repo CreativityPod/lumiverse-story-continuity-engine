@@ -1,3 +1,8 @@
+# 1.10.2
+
+- Fix slow, low-pitched or accelerated saved speech when narration and dialogue use different audio sample rates. Cast Voices and Living Cast now save multi-part replies using the same samples used during live playback.
+- Existing attachments stay unchanged. Use **Regenerate Audio** once on affected replies to replace them.
+
 # 1.10.1
 
 - Frame Living Cast portraits with a movable, resizable square and a live preview. **Upload** opens a local file and **Use portrait** saves a 512 × 512 PNG to ComfyUI.

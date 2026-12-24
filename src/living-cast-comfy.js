@@ -1,27 +1,10 @@
+import { castVoiceWav } from './cast-voice-audio.js';
+
 // The browser talks only to the ComfyUI instance on this device. Never forward
 // Lumiverse credentials, arbitrary graph JSON, chat text or names to the renderer.
 export const FLOAT_EMOTIONS = ['none', 'angry', 'disgust', 'fear', 'happy', 'neutral', 'sad', 'surprise'];
 export const LIVING_FPS = [10, 12, 15, 20, 25];
-
-// TTS can return MP3, WAV or another browser-decodable format. Use the same
-// samples as the Web Audio player, mixed down to mono, signed little-endian PCM.
-export function livingCastWav(buffer) {
-  const { length, sampleRate, numberOfChannels } = buffer;
-  const samples = Array.from({ length: numberOfChannels }, (_, i) => buffer.getChannelData(i));
-  const bytes = new DataView(new ArrayBuffer(44 + length * 2));
-  const tag = (at, text) => [...text].forEach((c, i) => bytes.setUint8(at + i, c.charCodeAt(0)));
-  const u32 = (at, n) => bytes.setUint32(at, n, true);
-  const u16 = (at, n) => bytes.setUint16(at, n, true);
-  tag(0, 'RIFF'); u32(4, 36 + length * 2); tag(8, 'WAVEfmt '); u32(16, 16);
-  u16(20, 1); u16(22, 1); u32(24, sampleRate); u32(28, sampleRate * 2);
-  u16(32, 2); u16(34, 16); tag(36, 'data'); u32(40, length * 2);
-  for (let i = 0; i < length; i++) {
-    let sum = 0;
-    for (const channel of samples) sum += channel[i];
-    bytes.setInt16(44 + i * 2, Math.max(-32768, Math.min(32767, Math.round(sum * 32768 / numberOfChannels))), true);
-  }
-  return new Blob([bytes], { type: 'audio/wav' });
-}
+export const livingCastWav = castVoiceWav;
 
 async function floatDigest(data) {
   if (!globalThis.crypto?.subtle) throw new Error('Open Lumiverse over HTTPS or localhost to enable portrait caching.');
