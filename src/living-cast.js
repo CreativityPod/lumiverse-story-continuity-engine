@@ -1,4 +1,4 @@
-import { livingImageBrowser } from './living-cast-image-browser.js';
+import { livingImageBrowser, livingQuickGen, livingPortraitPrompt } from './living-cast-image-browser.js';
 import { decodePortrait, portraitCrop } from './living-cast-crop.js';
 import { FLOAT_EMOTIONS, LIVING_FPS, floatClient, floatOrigin } from './living-cast-comfy.js';
 import { createLivingPlayer, livingPerformance, observeLivingReplay } from './living-cast-player.js';
@@ -33,7 +33,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   const body = element('div', 'sce-details-body');
   details.append(element('summary', '', 'Living Cast'), body);
 
-  let chatId, available = false, roster = [], prefs = livingPrefs(null), currentKey, session, operation;
+  let chatId, available = false, roster = [], characters = [], prefs = livingPrefs(null), currentKey, session, operation;
   const master = control('switch', body, 'Animate portraits on this device', false, {}, value => change({ enabled: value }));
   const animationHint = 'Crop a new portrait around one face or reuse a saved portrait for each speaker. Local ComfyUI keeps portraits and silent clips. Speech is sent for rendering without saving a WAV.';
   const masterHint = element('div', 'sce-hint', animationHint);
@@ -120,16 +120,19 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   feedback.setAttribute('aria-live', 'polite');
   const rows = element('div', 'sce-living-rows');
   const browserHint = element('div', 'sce-hint');
-  let browser, edit;
-  function browserStatus(reason) {
-    browserHint.textContent = reason;
-    for (const browse of rows.querySelectorAll('.sce-browse')) {
-      browse.disabled = Boolean(reason);
-      browse.parentElement.title = browse.title = reason || 'Browse your Lumiverse image library';
-      browse.setAttribute('aria-description', browse.title);
+  const generateHint = element('div', 'sce-hint');
+  let browser, quickGen, edit;
+  function pickerStatus(hint, selector, description, reason) {
+    hint.textContent = reason;
+    for (const trigger of rows.querySelectorAll(selector)) {
+      trigger.disabled = Boolean(reason);
+      trigger.parentElement.title = trigger.title = reason || description;
+      trigger.setAttribute('aria-description', trigger.title);
     }
   }
-  portraits.append(browserHint, feedback, rows);
+  const browserStatus = reason => pickerStatus(browserHint, '.sce-browse', 'Browse your Lumiverse image library', reason);
+  const generateStatus = reason => pickerStatus(generateHint, '.sce-generate', 'Review a portrait prompt in QuickGen', reason);
+  portraits.append(generateHint, browserHint, feedback, rows);
   const footer = element('div', 'sce-actions');
   footer.append(element('span', 'sce-hint', 'Changes save automatically for this chat.'));
   button(footer, 'Done', () => closeSettings(), true);
@@ -151,6 +154,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       modal = { root, dismiss: () => root.remove() };
     }
     modal.root.append(settings);
+    quickGen = livingQuickGen(ctx, generateStatus);
     browser = livingImageBrowser(ctx, browserStatus);
     syncSettings();
     settings.querySelector('select, button, input')?.focus({ preventScroll: true });
@@ -160,6 +164,8 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     const dialog = modal;
     modal = null;
     cancelPortrait();
+    quickGen?.destroy();
+    quickGen = null;
     browser?.destroy();
     browser = null;
     settings.remove();
@@ -304,35 +310,66 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     }
   }
 
-  async function preparePortrait(person, assigned, trigger, localFile) {
+  function preparePortrait(person, assigned, trigger, source, localFile) {
     if (!modal || edit) return;
     const controller = new AbortController();
     const { signal } = controller;
     const current = edit = { controller, trigger };
-    feedback.textContent = localFile ? 'Reading portrait…' : 'Opening Image Browser…';
-    try {
-      const file = localFile || await browser.pick(signal);
-      signal.throwIfAborted();
-      if (!file) return cancelPortrait();
-      feedback.textContent = 'Reading portrait…';
-      const bitmap = await decodePortrait(file, signal);
-      signal.throwIfAborted();
-      const editor = portraitCrop(bitmap, { element, button, cancel: cancelPortrait, signal,
-        async save(blob) {
-          const image = await floatClient(prefs.origin).portrait(blob, signal);
-          signal.throwIfAborted();
-          usePortrait(person, assigned, image);
-        },
-      });
-      current.editor = editor;
-      settings.replaceWith(editor);
-      modal.setTitle?.('Crop portrait — ' + person.name);
-      editor.querySelector('.sce-crop-box').focus();
-    } catch (error) {
-      if (signal.aborted) return;
-      cancelPortrait();
-      feedback.textContent = error.message;
+    const generated = source === 'generate';
+    const review = { chatId, name: person.name };
+    let bitmapController;
+    signal.addEventListener('abort', () => bitmapController?.abort(), { once: true });
+
+    async function load() {
+      if (current.loading || signal.aborted) return;
+      current.loading = true;
+      try {
+        let file = localFile;
+        if (generated) {
+          feedback.textContent = 'Opening QuickGen…';
+          review.prompt = livingPortraitPrompt(characters.find(char => char.id === person.id));
+          const result = await quickGen.pick(signal, review);
+          file = result?.file;
+          if (result) review.editedPrompt = result.editedPrompt;
+        } else if (!file) {
+          feedback.textContent = 'Opening Image Browser…';
+          file = await browser.pick(signal);
+        }
+        signal.throwIfAborted();
+        if (!file) {
+          if (!current.editor) cancelPortrait();
+          return;
+        }
+        feedback.textContent = 'Reading portrait…';
+        // Keep the previous crop available if a second review is cancelled.
+        const next = new AbortController();
+        const bitmapSignal = AbortSignal.any([signal, next.signal]);
+        const bitmap = await decodePortrait(file, bitmapSignal);
+        bitmapSignal.throwIfAborted();
+        const editor = portraitCrop(bitmap, { element, button, cancel: cancelPortrait, signal: bitmapSignal,
+          regenerate: generated ? load : undefined,
+          async save(blob) {
+            const image = await floatClient(prefs.origin).portrait(blob, bitmapSignal);
+            bitmapSignal.throwIfAborted();
+            usePortrait(person, assigned, image);
+          },
+        });
+        bitmapController?.abort();
+        bitmapController = next;
+        (current.editor ?? settings).replaceWith(editor);
+        current.editor = editor;
+        modal.setTitle?.('Crop portrait — ' + person.name);
+        editor.querySelector('.sce-crop-box').focus();
+      } catch (error) {
+        if (signal.aborted) return;
+        if (current.editor) throw error;
+        cancelPortrait();
+        feedback.textContent = error.message;
+      } finally {
+        current.loading = false;
+      }
     }
+    void load();
   }
 
   const uploadButtons = new Map();
@@ -347,6 +384,14 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     const options = element('div', 'sce-living-choice');
     options.append(element('strong', '', person.name));
     const choose = element('div', 'sce-actions');
+    if (person.role !== 'narrator') {
+      const generateSlot = element('span', 'sce-browse-slot');
+      const generate = button(generateSlot, 'Generate', () => preparePortrait(person, assigned, generate, 'generate'));
+      generate.classList.add('sce-generate');
+      generate.setAttribute('aria-label', 'Generate portrait for ' + person.name);
+      generate.setAttribute('aria-haspopup', 'dialog');
+      choose.append(generateSlot);
+    }
     const file = element('input');
     file.hidden = true; file.type = 'file'; file.accept = 'image/png,image/jpeg,image/webp';
     file.setAttribute('aria-label', 'Portrait for ' + person.name);
@@ -357,10 +402,10 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     file.addEventListener('change', () => {
       const selection = file.files?.[0];
       file.value = '';
-      if (selection) void preparePortrait(person, assigned, upload, selection);
+      if (selection) void preparePortrait(person, assigned, upload, 'upload', selection);
     });
     const slot = element('span', 'sce-browse-slot');
-    const browse = button(slot, 'Image Browser', () => preparePortrait(person, assigned, browse));
+    const browse = button(slot, 'Image Browser', () => preparePortrait(person, assigned, browse, 'browser'));
     browse.classList.add('sce-browse');
     browse.setAttribute('aria-label', 'Image Browser for ' + person.name);
     choose.append(slot);
@@ -501,12 +546,14 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     manage.textContent = 'Manage Living Cast' + (portraits.size ? ' · ' + portraits.size + (portraits.size === 1 ? ' portrait' : ' portraits') : '');
     if (content.hidden) { closeSettings(); return; }
     browserStatus(browserHint.textContent);
+    generateStatus(generateHint.textContent);
     if (!portraits.size) return;
     try { session = createStage(client, portraits); }
     catch { settingsNotice('Living Cast needs UI Panels permission and floating widget support.'); }
   }
   return {
-    update(id, enabled, characters) {
+    update(id, enabled, snapshot) {
+      characters = snapshot;
       const next = characters.filter(p => ['main', 'npc'].includes(p.role)).map(({ id, name, role }) => ({ id, name, role }));
       next.push({ id: '@narrator', name: 'Narrator', role: 'narrator' });
       const key = JSON.stringify([id, enabled, next]);

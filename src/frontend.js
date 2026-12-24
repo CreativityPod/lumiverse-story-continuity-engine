@@ -52,7 +52,7 @@ export function setup(ctx) {
     .sce-living-choice{grid-template-columns:minmax(0,1fr) auto;align-items:center}
     .sce-living-choice>.sce-actions{grid-column:1/-1;align-items:center}
     .sce-living-choice>select{grid-column:2;grid-row:1;max-width:40vw}
-    .sce-browse-slot{display:inline-flex}.sce-browse:disabled{pointer-events:none}
+    .sce-browse-slot{display:inline-flex}.sce-browse-slot>button:disabled{pointer-events:none}
     .sce-saved-portraits,.sce-crop{display:grid;gap:16px;color:var(--lumiverse-text);font-size:.82rem;container-type:inline-size}
     .sce-saved-portraits>.sce-actions{justify-content:flex-end}
     .sce-saved-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,120px),1fr));gap:10px;padding:4px;max-height:min(52vh,480px);overflow:auto}

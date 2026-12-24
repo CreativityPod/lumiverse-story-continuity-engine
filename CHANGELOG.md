@@ -1,3 +1,7 @@
+# 1.11.0
+
+- Generate portraits for tracked main characters and NPCs through the optional QuickGen 0.2.0 review dialog. Review the physical description and ComfyUI settings, regenerate or confirm a crop in Manage Living Cast.
+
 # 1.10.5
 
 - Use ComfyUI’s `/api` routes for Living Cast and document installation through ComfyUI Manager.

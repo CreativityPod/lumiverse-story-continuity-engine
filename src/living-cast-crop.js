@@ -28,7 +28,7 @@ export async function decodePortrait(file, signal) {
   return bitmap;
 }
 
-export function portraitCrop(bitmap, { element, button, cancel, save, signal }) {
+export function portraitCrop(bitmap, { element, button, cancel, save, regenerate, signal }) {
   const { width, height } = bitmap;
   const maximum = Math.min(width, height), minimum = Math.min(maximum, Math.max(32, Math.ceil(maximum / 10)));
   const editor = element('section', 'sce-crop');
@@ -70,10 +70,23 @@ export function portraitCrop(bitmap, { element, button, cancel, save, signal }) 
   status.setAttribute('role', 'status');
   const actions = element('div', 'sce-actions');
   const reset = button(actions, 'Reset', center);
+  const retry = regenerate && button(actions, 'Regenerate', async () => {
+    retry.disabled = use.disabled = true;
+    status.textContent = '';
+    try { await regenerate(); }
+    catch (error) { status.textContent = error.message; }
+    finally {
+      if (!signal.aborted) {
+        retry.disabled = use.disabled = false;
+        retry.focus();
+      }
+    }
+  });
   button(actions, 'Cancel', cancel);
   const use = button(actions, 'Use portrait', async () => {
     if (use.disabled) return;
     use.disabled = reset.disabled = slider.disabled = true;
+    if (retry) retry.disabled = true;
     status.textContent = 'Saving portrait…';
     try {
       const blob = await new Promise(resolve => preview.toBlob(resolve, 'image/png'));
@@ -83,6 +96,7 @@ export function portraitCrop(bitmap, { element, button, cancel, save, signal }) 
     } catch (error) {
       if (signal.aborted) return;
       status.textContent = error.message + ' Check the local ComfyUI connection and try again.';
+      if (retry) retry.disabled = false;
       use.disabled = reset.disabled = slider.disabled = false;
     }
   }, true);

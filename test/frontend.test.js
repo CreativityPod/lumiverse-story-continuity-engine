@@ -2149,3 +2149,78 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert(!stage.isConnected);
   } finally { h.restore(); }
 });
+
+test('Living Cast reviews only the selected appearance and preserves the crop through cancelled regeneration', async t => {
+  mockCastAudio(t);
+  const key = 'sce:living:settings:chat';
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({ enabled: true, origin: 'http://127.0.0.1:8188' })));
+  const images = mockPortraitCanvas();
+  let uploads = 0, reads = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === '/api/v1/images/portrait') {
+      reads++;
+      assert.equal(options.credentials, 'same-origin');
+      return new Response(new Blob(['original'], { type: 'image/png' }));
+    }
+    assert.ok(url.endsWith('/api/upload/image'));
+    uploads++;
+    const file = options.body.get('image');
+    assert.equal(await file.text(), 'cropped');
+    return Response.json({ name: file.name, type: 'input', subfolder: 'LivingCast/portraits' });
+  });
+  const events = [];
+  h.ctx.events.emit = (name, data) => events.push({ name, data });
+  const snapshot = publicTrackerSnapshot(fixtureState());
+  snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mira', name: 'Mira', role: 'npc',
+    visible: { hairAndGrooming: 'Long hair', position: 'Secret location', activity: 'Waiting' } });
+  const refresh = () => h.status({ canUseCastVoices: true, castVoices: { enabled: true }, snapshot });
+  const generate = () => document.querySelector('[aria-label="Generate portrait for Mira"]');
+  try {
+    refresh();
+    await Promise.resolve();
+    document.querySelector('[aria-label="Manage Living Cast"]').click();
+    assert.equal(generate().disabled, true);
+    assert.equal(document.querySelector('[aria-label="Generate portrait for Narrator"]'), null);
+    const base = { version: 1, provider: 'quick_gen', requesters: ['story_continuity_engine'] };
+    const announce = h.events.get('quick_gen:portrait:availability');
+    announce({ ...base, reason: 'permission' });
+    assert.match(generate().title, /Image Generation/);
+    announce({ ...base, available: true });
+    snapshot.characters.at(-1).visible.hairAndGrooming = 'Short hair';
+    refresh();
+    generate().click();
+    const { name, data } = events.at(-1);
+    assert.equal(name, 'quick_gen:portrait:request');
+    assert.equal(data.name, 'Mira');
+    assert.equal(data.prompt, 'Face: Angular\nEyes: Brown\nHair and grooming: Short hair');
+    assert.equal(data.chatId, 'chat');
+    const result = h.events.get('quick_gen:portrait:result');
+    result({ ...base, ...data, status: 'opened' });
+    const selected = { ...base, ...data, status: 'selected', imageId: 'portrait', editedPrompt: 'Short curls' };
+    result({ ...selected, chatId: 'other' });
+    result({ ...selected, requestId: 'old' });
+    result(selected);
+    await waitForCast(() => h.button('Regenerate'));
+    assert.equal(uploads, 0);
+    h.button('Regenerate').click();
+    const retry = events.at(-1).data;
+    assert.equal(retry.editedPrompt, 'Short curls');
+    assert.notEqual(retry.requestId, data.requestId);
+    result({ ...base, ...retry, status: 'cancelled' });
+    await waitForCast(() => !h.button('Use portrait').disabled);
+    assert.equal(images.closed, 0);
+    h.button('Use portrait').click();
+    await waitForCast(() => generate());
+    assert.equal(JSON.parse(window.localStorage.getItem(key)).portraits[0].id, 'npc:mira');
+    assert.equal(uploads, 1);
+    generate().click();
+    const pending = events.at(-1).data;
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    assert.ok(events.some(e => e.name === 'quick_gen:portrait:cancel' && e.data.requestId === pending.requestId));
+    result({ ...selected, ...pending });
+    await Promise.resolve();
+    assert.equal(reads, 1);
+  } finally { h.restore(); }
+});
