@@ -1659,6 +1659,84 @@ test('Living Cast tracks Image Browser availability, cancels safely and replaces
   } finally { h.restore(); }
 });
 
+test('Saved Portraits reuses the original file after removal without a crop, upload or Image Browser', async t => {
+  mockCastAudio(t);
+  const origin = 'http://127.0.0.1:8188';
+  const original = { id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' };
+  const saved = 'b'.repeat(64) + ' (1).jpg';
+  const key = 'sce:living:settings:chat';
+  const requests = [];
+  let reply = () => Response.json({ portraits: [saved, original.image] });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url, options });
+    return reply();
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({ enabled: true, origin, portraits: [original] })));
+  const assignments = () => JSON.parse(window.localStorage.getItem(key)).portraits;
+  const get = label => document.querySelector('[aria-label="' + label + '"]');
+  const open = () => get('Saved Portraits for Ada').click();
+  const select = async () => {
+    open();
+    await waitForCast(() => document.querySelector('.sce-saved-grid img'));
+    assert.equal(document.querySelector('.sce-crop'), null);
+    const images = document.querySelectorAll('.sce-saved-grid img');
+    assert.equal(images.length, 2);
+    const url = new URL(images[0].src);
+    assert.equal(url.origin + url.pathname, origin + '/view');
+    assert.deepEqual(Object.fromEntries(url.searchParams), { filename: saved, subfolder: 'LivingCast/portraits', type: 'input' });
+    assert(h.button('Use portrait').disabled);
+    images[1].dispatchEvent(new window.Event('error'));
+    images[0].dispatchEvent(new window.Event('load'));
+    images[0].click();
+    assert(!h.button('Use portrait').disabled);
+  };
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    await Promise.resolve();
+    get('Manage Living Cast').click();
+    assert(get('Image Browser for Ada').disabled);
+    await select();
+    h.button('Cancel').click();
+    assert.deepEqual(assignments(), [original]);
+    await select();
+    h.button('Use portrait').click();
+    assert.deepEqual(assignments(), [{ ...original, image: saved }]);
+    get('Remove portrait for Ada').click();
+    assert.deepEqual(assignments(), []);
+    await select();
+    h.button('Use portrait').click();
+    assert.deepEqual(assignments(), [{ ...original, image: saved, emotion: 'none' }]);
+    assert.equal(requests.length, 3);
+    for (const { url, options } of requests) {
+      assert.equal(url, origin + '/livingcast/portraits');
+      assert.equal(options.method ?? 'GET', 'GET');
+      assert.equal(options.cache, 'no-store');
+      assert.equal(options.credentials, 'omit');
+    }
+    reply = () => Response.json({ portraits: [] });
+    open();
+    await waitForCast(() => document.querySelector('.sce-saved-portraits').textContent.includes('No saved portraits'));
+    assert(h.button('Use portrait').disabled);
+    h.button('Cancel').click();
+    reply = () => Response.json({ portraits: ['../' + saved] });
+    open();
+    await waitForCast(() => document.querySelector('.sce-saved-portraits').textContent.includes('Unexpected'));
+    assert.equal(document.querySelector('.sce-saved-grid img'), null);
+    h.button('Cancel').click();
+    let finish;
+    reply = () => new Promise(resolve => { finish = resolve; });
+    open();
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    assert(requests.at(-1).options.signal.aborted);
+    finish(Response.json({ portraits: [saved] }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(document.querySelector('.sce-saved-portraits'), null);
+    assert.deepEqual(assignments(), [{ ...original, image: saved, emotion: 'none' }]);
+  } finally { h.restore(); }
+});
+
 test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure, and cleans up across chats', async t => {
   const content = 'Ada: “Here.”\nMara: “Yes.”';
   const message = { id: 'story', content, swipe_id: 0, hasAudio: false, audioId: null };

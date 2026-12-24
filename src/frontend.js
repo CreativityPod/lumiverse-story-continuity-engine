@@ -51,7 +51,15 @@ export function setup(ctx) {
     .sce-living-choice>.sce-actions{grid-column:1/-1;align-items:center}
     .sce-living-choice>select{grid-column:2;grid-row:1;max-width:40vw}
     .sce-browse-slot{display:inline-flex}.sce-browse:disabled{pointer-events:none}
-    .sce-crop{display:grid;gap:16px;color:var(--lumiverse-text);font-size:.82rem;container-type:inline-size}
+    .sce-saved-portraits,.sce-crop{display:grid;gap:16px;color:var(--lumiverse-text);font-size:.82rem;container-type:inline-size}
+    .sce-saved-portraits>.sce-actions{justify-content:flex-end}
+    .sce-saved-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,120px),1fr));gap:10px;padding:4px;max-height:min(52vh,480px);overflow:auto}
+    .sce-saved-grid:empty{display:none}
+    .sce-saved-grid label{position:relative;aspect-ratio:1;cursor:pointer;border-radius:10px;background:var(--lumiverse-bg-elevated)}
+    .sce-saved-grid img{position:absolute;width:100%;height:100%;object-fit:contain;border-radius:inherit}
+    .sce-saved-grid input{position:absolute;right:8px;bottom:8px;margin:0;width:18px;height:18px;accent-color:var(--lumiverse-primary);cursor:pointer}
+    .sce-saved-grid label:has(input:checked){outline:3px solid var(--lumiverse-primary)}
+    .sce-saved-grid label:has(input:focus-visible){outline:2px dashed var(--lumiverse-text);outline-offset:2px}
     .sce-crop-layout{display:grid;grid-template-columns:minmax(0,1fr) 154px;gap:18px}
     .sce-crop-area{display:grid;place-items:center;background:#121318;border-radius:10px;overflow:hidden;min-width:0;grid-template-columns:100%}
     .sce-crop-photo{position:relative;overflow:hidden;user-select:none;touch-action:none;cursor:crosshair;background:#24252b}

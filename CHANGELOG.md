@@ -1,3 +1,7 @@
+# 1.10.3
+
+- Reuse an existing ComfyUI portrait in **Manage Living Cast → Saved Portraits**. Choose a thumbnail and select **Use portrait** to assign the original file without cropping or uploading. Requires the updated ComfyUI-LivingCast project with `/livingcast/portraits`.
+
 # 1.10.2
 
 - Fix slow, low-pitched or accelerated saved speech when narration and dialogue use different audio sample rates. Cast Voices and Living Cast now save multi-part replies using the same samples used during live playback.

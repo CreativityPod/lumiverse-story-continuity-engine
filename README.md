@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.10.2** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.10.3** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.10.2.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.10.3.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
@@ -103,10 +103,12 @@ Living Cast is optional. It animates assigned speakers during Cast Voices playba
 1. Use Lumiverse over HTTPS or localhost in a modern browser on the **same computer as ComfyUI**. Enable Cast Voices, grant **Media** and **UI Panels**, then open **Story Continuity → Cast Voices → Living Cast**. Enable **Animate portraits on this device**.
 2. Install [ComfyUI-LivingCast](https://github.com/CreativityPod/ComfyUI-LivingCast) with render API v1 and restart ComfyUI. No workflow file is required. For separate browser origins, add the exact option shown in the drawer to your ComfyUI launch command and restart ComfyUI. For example, if you open Lumiverse at `https://stories.example/chat`, use `--enable-cors-header https://stories.example`. Include a non-default port when present. Use a trusted origin only. Keep ComfyUI bound to loopback and avoid wildcard CORS. This grants the named site access to ComfyUI's API.
 3. Enter the local ComfyUI address (default `http://127.0.0.1:8188`). Grant browser local network access if prompted. **Check connection** checks `/livingcast/info` without sending audio or generating media. Results appear in these settings only. If blocked, check ComfyUI's origin setting and the host's connection and media policies.
-4. Select **Manage Living Cast** and choose **Upload** or **Image Browser** for each character, NPC or narrator you want to animate. Frame one face and select **Use portrait**. **From speech** lets FLOAT infer that speaker’s expression. You can also choose a fixed expression per portrait.
+4. In **Manage Living Cast**, choose **Saved Portraits** to reuse an image or **Upload** or **Image Browser** to crop a new one. Select **Use portrait** to confirm. **From speech** lets FLOAT infer that speaker’s expression. You can also choose a fixed expression per portrait.
 5. Use the reply speaker icon to start or stop a performance. Use the saved message audio player for replay, pause, speed and seeking where available.
 
 ### Manage Living Cast
+
+**Saved Portraits** shows portraits saved by SCE in the connected ComfyUI server’s `input/LivingCast/portraits/` folder, newest first. Select a thumbnail and choose **Use portrait** to reuse the file in any chat without cropping or uploading it again. **Remove** clears only the speaker’s assignment. The portrait remains available here. This gallery requires ComfyUI-LivingCast with the `/livingcast/portraits` route and works independently of Image Browser.
 
 **Upload** opens your device’s file picker. **Image Browser** opens your Lumiverse library on **All**. Filter by **Generated** or **Non-generated**, select one image and click **Use image**. The button stays visible when unavailable. To enable it, install or update [Image Browser](https://github.com/CreativityPod/lumiverse-image-browser) to version 0.1.10 or later, enable the extension and grant it **Images**. Local uploads work independently.
 

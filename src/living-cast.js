@@ -33,7 +33,7 @@ export function createLivingCast(ctx, { element, button, control }) {
 
   let chatId, available = false, roster = [], prefs = livingPrefs(null), currentKey, session, operation;
   const master = control('switch', body, 'Animate portraits on this device', false, {}, value => change({ enabled: value }));
-  body.append(element('div', 'sce-hint', 'Choose a portrait and crop it around one face for each speaker you want to animate. Local ComfyUI keeps portraits and silent clips. Speech is sent for rendering without saving a WAV.'));
+  body.append(element('div', 'sce-hint', 'Crop a new portrait around one face or reuse a saved portrait for each speaker. Local ComfyUI keeps portraits and silent clips. Speech is sent for rendering without saving a WAV.'));
   const content = element('div', 'sce-details-body');
   const server = element('input', 'sce-control');
   server.type = 'url';
@@ -225,6 +225,68 @@ export function createLivingCast(ctx, { element, button, control }) {
     trigger.focus();
   }
 
+  function usePortrait(person, assigned, image) {
+    cancelPortrait();
+    assign(person.id, image, assigned?.emotion ?? 'none');
+    feedback.textContent = 'Portrait ready for ' + person.name + '.';
+    uploadButtons.get(person.id)?.focus();
+  }
+
+  async function openSavedPortraits(person, assigned, trigger, client) {
+    if (!modal || edit) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const editor = element('section', 'sce-saved-portraits');
+    edit = { controller, trigger, editor };
+    const status = element('div', 'sce-hint', 'Loading saved portraits…');
+    status.setAttribute('role', 'status');
+    status.tabIndex = -1;
+    const grid = element('div', 'sce-saved-grid');
+    grid.setAttribute('role', 'radiogroup');
+    grid.setAttribute('aria-label', 'Saved portraits for ' + person.name);
+    const actions = element('div', 'sce-actions');
+    button(actions, 'Cancel', cancelPortrait);
+    const use = button(actions, 'Use portrait', () => {
+      const selected = grid.querySelector('input:checked');
+      if (selected && !signal.aborted) usePortrait(person, assigned, selected.value);
+    }, true);
+    use.disabled = true;
+    editor.append(status, grid, actions);
+    settings.replaceWith(editor);
+    modal.setTitle?.('Saved Portraits — ' + person.name);
+    status.focus();
+    try {
+      const names = await client.savedPortraits(signal);
+      if (signal.aborted) return;
+      status.textContent = names.length ? 'Choose a portrait for ' + person.name + '. Newest first.'
+        : 'No saved portraits yet. Use Upload or Image Browser to add one.';
+      for (const [index, name] of names.entries()) {
+        const tile = element('label');
+        const radio = element('input');
+        radio.type = 'radio';
+        radio.name = 'sce-saved-portrait';
+        radio.value = name;
+        radio.disabled = true;
+        radio.setAttribute('aria-label', 'Portrait ' + (index + 1) + (name === assigned?.image ? ' (current)' : ''));
+        radio.addEventListener('change', () => { use.disabled = false; });
+        const image = element('img');
+        image.alt = '';
+        image.loading = 'lazy';
+        image.referrerPolicy = 'no-referrer';
+        image.addEventListener('load', () => { radio.disabled = false; });
+        image.addEventListener('error', () => {
+          tile.remove();
+          if (!grid.childElementCount) status.textContent = 'Could not load the saved portraits. Check ComfyUI.';
+        });
+        image.src = client.mediaUrl(name, true);
+        tile.append(image, radio);
+        grid.append(tile);
+      }
+    } catch (error) {
+      if (!signal.aborted) status.textContent = 'Could not load saved portraits. ' + error.message;
+    }
+  }
+
   async function preparePortrait(person, assigned, trigger, localFile) {
     if (!modal || edit) return;
     const controller = new AbortController();
@@ -242,10 +304,7 @@ export function createLivingCast(ctx, { element, button, control }) {
         async save(blob) {
           const image = await floatClient(prefs.origin).portrait(blob, signal);
           signal.throwIfAborted();
-          cancelPortrait();
-          assign(person.id, image, assigned?.emotion ?? 'none');
-          feedback.textContent = 'Portrait ready for ' + person.name + '.';
-          uploadButtons.get(person.id)?.focus();
+          usePortrait(person, assigned, image);
         },
       });
       current.editor = editor;
@@ -288,6 +347,9 @@ export function createLivingCast(ctx, { element, button, control }) {
     browse.classList.add('sce-browse');
     browse.setAttribute('aria-label', 'Image Browser for ' + person.name);
     choose.append(slot);
+    const saved = button(choose, 'Saved Portraits', () => openSavedPortraits(person, assigned, saved, client));
+    saved.setAttribute('aria-label', 'Saved Portraits for ' + person.name);
+    saved.title = 'Reuse a portrait saved in local ComfyUI';
     if (assigned) {
       const remove = button(choose, 'Remove', () => assign(person.id));
       remove.title = 'Remove this portrait assignment';

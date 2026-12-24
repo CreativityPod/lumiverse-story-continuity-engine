@@ -64,13 +64,21 @@ export function floatClient(address) {
       referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, timeout]) });
     if (!response.ok) {
       const details = await response.json().catch(() => null);
-      if (response.status === 404 && path === '/livingcast/info') {
+      if (response.status === 404 && (path === '/livingcast/info' || path === '/livingcast/portraits')) {
         throw new Error('Install or update ComfyUI-LivingCast and restart ComfyUI.');
       }
       const reason = typeof details?.error === 'string' ? details.error : '';
       throw new Error(('ComfyUI HTTP ' + response.status + ' ' + reason).trim());
     }
     return response.json();
+  }
+
+  async function savedPortraits(signal) {
+    const result = await request('/livingcast/portraits', signal, { cache: 'no-store' });
+    if (!Array.isArray(result?.portraits) || !result.portraits.every(name => typeof name === 'string' && floatPortrait.test(name))) {
+      throw new Error('Unexpected ComfyUI portrait list.');
+    }
+    return result.portraits;
   }
 
   async function portrait(file, signal) {
@@ -178,5 +186,5 @@ export function floatClient(address) {
       if (!terminal) void request(path, AbortSignal.timeout(5000), { method: 'DELETE' }).catch(() => {});
     }
   }
-  return { check, portrait, render, mediaUrl, origin };
+  return { check, portrait, savedPortraits, render, mediaUrl, origin };
 }
