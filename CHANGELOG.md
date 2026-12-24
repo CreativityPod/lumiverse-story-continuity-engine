@@ -1,3 +1,8 @@
+# 1.10.1
+
+- Frame Living Cast portraits with a movable, resizable square and a live preview. **Upload** opens a local file and **Use portrait** saves a 512 × 512 PNG to ComfyUI.
+- Select generated or non-generated images with Image Browser 0.1.10 or later. A disabled **Image Browser** button explains how to enable the picker. No new SCE permissions are required.
+
 # 1.10.0
 
 - Add optional Living Cast portraits for Cast Voices, including tracked NPCs and the narrator. Configure the local ComfyUI connection, portrait size and expressions per chat in this browser.

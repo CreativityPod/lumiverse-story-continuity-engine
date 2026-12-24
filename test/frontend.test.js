@@ -1478,6 +1478,99 @@ test('Living Cast connection checks leave the gallery and playback status alone'
   } finally { h.restore(); }
 });
 
+function mockPortraitCanvas() {
+  const images = { draws: [], closed: 0 };
+  window.createImageBitmap = async () => ({ width: 1024, height: 1536, close() { images.closed++; } });
+  window.HTMLCanvasElement.prototype.getContext = () => ({
+    drawImage(_source, ...params) { images.draws.push(params); }, fillRect() {},
+  });
+  window.HTMLCanvasElement.prototype.toBlob = function (done, type) {
+    assert.deepEqual([this.width, this.height, type], [512, 512, 'image/png']);
+    done(new Blob(['cropped'], { type }));
+  };
+  return images;
+}
+
+test('Living Cast tracks Image Browser availability, cancels safely and replaces only the confirmed portrait', async t => {
+  mockCastAudio(t);
+  let uploads = 0, reads = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === '/api/v1/images/photo') {
+      reads++;
+      assert.equal(options.mode, 'same-origin');
+      return new Response(new Blob(['original'], { type: 'image/webp' }));
+    }
+    if (url.endsWith('/upload/image')) {
+      uploads++;
+      const file = options.body.get('image');
+      assert.equal(await file.text(), 'cropped');
+      if (uploads === 1) return Response.json({}, { status: 503 });
+      return Response.json({ name: file.name, type: 'input', subfolder: 'LivingCast/portraits' });
+    }
+    throw new Error('Unexpected request ' + url);
+  });
+  const original = { id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' };
+  const key = 'sce:living:settings:chat';
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({ enabled: true, origin: 'http://127.0.0.1:8188', portraits: [original] })));
+  const assignment = () => JSON.parse(window.localStorage.getItem(key)).portraits[0];
+  const images = mockPortraitCanvas();
+  const requests = [];
+  h.ctx.events.emit = (name, data) => requests.push({ name, data });
+  const base = { provider: 'image_browser', version: 1, available: true };
+  const ready = { ...base, requesters: ['story_continuity_engine'] };
+  const browse = () => document.querySelector('[aria-label="Image Browser for Ada"]');
+  const choose = async () => {
+    browse().click();
+    const { name, data } = requests.at(-1);
+    assert.equal(name, 'image_browser:picker:request');
+    const result = h.events.get('image_browser:picker:result');
+    result({ ...base, ...data, status: 'opened' });
+    result({ ...base, ...data, status: 'selected', imageId: 'photo', url: '/api/v1/images/photo' });
+    await waitForCast(() => h.button('Use portrait'));
+  };
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    await Promise.resolve();
+    document.querySelector('[aria-label="Manage Living Cast"]').click();
+    assert.equal(requests.at(-1).name, 'image_browser:picker:probe');
+    assert.equal(browse().disabled, true);
+    assert.match(browse().title, /Install or enable/);
+    assert.equal(h.button('Upload').disabled, false);
+    const announce = h.events.get('image_browser:picker:availability');
+    announce(base);
+    assert.match(browse().title, /Update/);
+    announce({ ...ready, available: false, reason: 'permission' });
+    assert.match(browse().title, /Images permission/);
+    announce(ready);
+    assert.equal(browse().disabled, false);
+    await choose();
+    h.button('Cancel').click();
+    assert.equal(uploads, 0);
+    assert.deepEqual(assignment(), original);
+    assert.equal(images.closed, 1);
+    await choose();
+    h.button('Use portrait').click();
+    await waitForCast(() => document.querySelector('.sce-crop')?.textContent.includes('503'));
+    assert.deepEqual(assignment(), original);
+    h.button('Use portrait').click();
+    await waitForCast(() => browse());
+    assert.equal(reads, 2);
+    assert.equal(uploads, 2);
+    assert.notEqual(assignment().image, original.image);
+    assert.equal(assignment().emotion, 'happy');
+    h.events.get('SPINDLE_EXTENSION_UNLOADED')({ identifier: 'image_browser' });
+    assert.equal(browse().disabled, true);
+    announce(ready);
+    await choose();
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    assert.equal(images.closed, 3);
+    assert.equal(document.querySelector('.sce-crop'), null);
+    assert.equal(uploads, 2);
+  } finally { h.restore(); }
+});
+
 test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure, and cleans up across chats', async t => {
   const content = 'Ada: “Here.”\nMara: “Yes.”';
   const message = { id: 'story', content, swipe_id: 0, hasAudio: false, audioId: null };
@@ -1537,10 +1630,25 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
     assert(!document.querySelector('[aria-label="Portrait for Narrator"]'));
     h.button('Manage Living Cast').click();
     assert(document.querySelector('[aria-label="Portrait for Narrator"]'));
+    const images = mockPortraitCanvas();
     const picker = document.querySelector('[aria-label="Portrait for Ada"]');
     Object.defineProperty(picker, 'files', { value: [new Blob(['portrait'], { type: 'image/png' })] });
     picker.dispatchEvent(new window.Event('change'));
+    await waitForCast(() => h.button('Use portrait'));
+    assert.equal(uploads, 0);
+    assert.deepEqual(images.draws.at(-1), [0, 256, 1024, 1024, 0, 0, 512, 512]);
+    const slider = document.querySelector('.sce-crop input');
+    slider.value = '400';
+    slider.dispatchEvent(new window.Event('input'));
+    const box = document.querySelector('.sce-crop-box');
+    box.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowLeft' }));
+    assert.deepEqual(images.draws.at(-1), [311, 568, 400, 400, 0, 0, 512, 512]);
+    assert.match(document.querySelector('.sce-crop').textContent, /soft/);
+    h.button('Reset').click();
+    assert.deepEqual(images.draws.at(-1), [0, 256, 1024, 1024, 0, 0, 512, 512]);
+    h.button('Use portrait').click();
     await waitForCast(() => document.querySelector('.sce-living-gallery img'));
+    assert.equal(images.closed, 1);
     assert.equal(document.querySelector('.sce-living-gallery img').alt, 'Ada');
     castSpeaker(h, 'story').click();
     const read = () => h.sent.find(entry => entry.type === 'story_cast_voice_message');
