@@ -30,31 +30,32 @@ export function floatOrigin(value) {
   return url.origin;
 }
 
+const comfyApi = '/api';
+const livingApi = comfyApi + '/livingcast';
 const floatPortrait = /^[a-f0-9]{64}(?: \(\d+\))?\.(png|jpe?g|webp)$/;
 // Save the output-relative path so replay does not depend on the job registry.
 const livingVideoPath = /^LivingCast\/dialogue\/(livingcast_(?:[0-9a-f]{32}_)?\d+\.mp4)$/;
 // Earlier saved timelines refer to files in the old workflow's output directory.
 const floatOutput = /^[a-f0-9]{64}_\d+\.mp4$/;
 const livingJobId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+// Accept job video references saved before ComfyUI deprecated unprefixed URLs.
+const livingJobVideo = /^(?:\/api)?\/livingcast\/jobs\/([^/]+)\/video$/;
 function livingJobPath(id) {
   if (typeof id !== 'string' || !livingJobId.test(id)) throw new Error('Invalid Living Cast job ID.');
-  return '/livingcast/jobs/' + id;
+  return livingApi + '/jobs/' + id;
 }
 
 export function floatClient(address) {
   const origin = floatOrigin(address);
   function mediaUrl(name, portrait = false) {
     if (typeof name !== 'string') throw new Error('Invalid Living Cast media reference.');
-    if (!portrait && name.startsWith('/livingcast/jobs/')) {
-      const path = livingJobPath(name.split('/')[3]) + '/video';
-      if (name !== path) throw new Error('Invalid Living Cast video URL.');
-      return origin + path;
-    }
+    const jobVideo = !portrait && livingJobVideo.exec(name);
+    if (jobVideo) return origin + livingJobPath(jobVideo[1]) + '/video';
     const output = !portrait && livingVideoPath.exec(name);
     if (!output && !(portrait ? floatPortrait : floatOutput).test(name)) {
       throw new Error('Invalid Living Cast filename.');
     }
-    return origin + '/view?' + new URLSearchParams({ filename: output ? output[1] : name,
+    return origin + comfyApi + '/view?' + new URLSearchParams({ filename: output ? output[1] : name,
       subfolder: portrait ? 'LivingCast/portraits' : 'LivingCast/dialogue', type: portrait ? 'input' : 'output' });
   }
 
@@ -64,8 +65,8 @@ export function floatClient(address) {
       referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, timeout]) });
     if (!response.ok) {
       const details = await response.json().catch(() => null);
-      if (response.status === 404 && (path === '/livingcast/info' || path === '/livingcast/portraits')) {
-        throw new Error('Install or update ComfyUI-LivingCast and restart ComfyUI.');
+      if (response.status === 404 && (path === livingApi + '/info' || path === livingApi + '/portraits')) {
+        throw new Error('Install or update ComfyUI-LivingCast in ComfyUI Manager and restart ComfyUI.');
       }
       const reason = typeof details?.error === 'string' ? details.error : '';
       throw new Error(('ComfyUI HTTP ' + response.status + ' ' + reason).trim());
@@ -74,7 +75,7 @@ export function floatClient(address) {
   }
 
   async function savedPortraits(signal) {
-    const result = await request('/livingcast/portraits', signal, { cache: 'no-store' });
+    const result = await request(livingApi + '/portraits', signal, { cache: 'no-store' });
     if (!Array.isArray(result?.portraits) || !result.portraits.every(name => typeof name === 'string' && floatPortrait.test(name))) {
       throw new Error('Unexpected ComfyUI portrait list.');
     }
@@ -89,7 +90,7 @@ export function floatClient(address) {
     form.append('image', file, hash + '.' + ext);
     form.append('type', 'input');
     form.append('subfolder', 'LivingCast/portraits');
-    const ref = await request('/upload/image', signal, { method: 'POST', body: form });
+    const ref = await request(comfyApi + '/upload/image', signal, { method: 'POST', body: form });
     if (ref.type !== 'input' || ref.subfolder !== 'LivingCast/portraits' || !floatPortrait.test(ref.name)
       || !ref.name.startsWith(hash) || !ref.name.endsWith('.' + ext)) throw new Error('Unexpected ComfyUI portrait path.');
     return ref.name;
@@ -99,7 +100,7 @@ export function floatClient(address) {
   async function check(signal) {
     ready = false;
     if (!globalThis.crypto?.subtle) throw new Error('Open Lumiverse over HTTPS or localhost.');
-    const info = await request('/livingcast/info', signal, { cache: 'no-store' });
+    const info = await request(livingApi + '/info', signal, { cache: 'no-store' });
     if (info?.render !== true || info.version !== 1) {
       throw new Error('Living Cast needs ComfyUI-LivingCast render API v1.');
     }
@@ -120,7 +121,7 @@ export function floatClient(address) {
     if (!cachedOnly && existing && !existing.signal.aborted) return existing.result;
     let cached;
     try { cached = window.localStorage.getItem(index); } catch { /* Optional cache. */ }
-    if (cached && (livingVideoPath.test(cached) || cached.startsWith('/livingcast/jobs/'))) {
+    if (cached && (livingVideoPath.test(cached) || livingJobVideo.test(cached))) {
       // An output may have been removed. Older API versions only return short-lived job URLs.
       try {
         const response = await fetch(mediaUrl(cached), { method: 'HEAD', credentials: 'omit', cache: 'no-store',
@@ -143,7 +144,7 @@ export function floatClient(address) {
     // Cast Voices owns the playback clock, volume and saved audio.
     body.append('embed_audio', 'false');
     body.append('keep_uploaded_audio', 'false');
-    const job = await request('/livingcast/render', signal, { method: 'POST', body });
+    const job = await request(livingApi + '/render', signal, { method: 'POST', body });
     const path = livingJobPath(job?.job_id);
     const result = monitor(path, index, signal, onProgress);
     inFlight.set(index, { signal, result });
@@ -163,12 +164,15 @@ export function floatClient(address) {
         const result = await request(path, signal, { cache: 'no-store' });
         if (result?.status === 'completed') {
           terminal = true;
-          if (result.video_url !== path + '/video') throw new Error('Unexpected Living Cast video URL.');
+          const videoUrl = path + '/video';
+          if (result.video_url !== videoUrl && result.video_url !== videoUrl.slice(comfyApi.length)) {
+            throw new Error('Unexpected Living Cast video URL.');
+          }
           if (result.video_path !== undefined &&
               (typeof result.video_path !== 'string' || !livingVideoPath.test(result.video_path))) {
             throw new Error('Unexpected Living Cast video path.');
           }
-          const clip = result.video_path ?? result.video_url;
+          const clip = result.video_path ?? videoUrl;
           try { window.localStorage.setItem(index, clip); } catch { /* Optional cache. */ }
           return clip;
         }

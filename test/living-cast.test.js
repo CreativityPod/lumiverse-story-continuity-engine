@@ -47,7 +47,7 @@ test('only loopback endpoints and managed media paths are accepted', async () =>
 });
 
 const jobId = n => 'a24e71c8-904a-4354-94fd-' + String(n).padStart(12, '0');
-const jobPath = n => '/livingcast/jobs/' + jobId(n);
+const jobPath = n => '/api/livingcast/jobs/' + jobId(n);
 const storedPath = 'LivingCast/dialogue/livingcast_' + 'd'.repeat(32) + '_00001.mp4';
 const info = () => Response.json({ version: 1, render: true, node: 'LivingCastApi' });
 
@@ -63,14 +63,14 @@ test('one portrait upload, multipart speech, status polling, validated cache hit
     assert.equal(init.referrerPolicy, 'no-referrer');
     const { origin, pathname } = new URL(url);
     assert.equal(origin, endpoint);
-    if (pathname === '/livingcast/info') { checks++; return info(); }
-    if (pathname === '/upload/image') {
+    if (pathname === '/api/livingcast/info') { checks++; return info(); }
+    if (pathname === '/api/upload/image') {
       uploads++;
       assert.equal(init.body.get('subfolder'), 'LivingCast/portraits');
       return Response.json({ subfolder: 'LivingCast/portraits', type: 'input',
         name: init.body.get('image').name.replace('.', ' (1).') });
     }
-    if (pathname === '/livingcast/render') {
+    if (pathname === '/api/livingcast/render') {
       assert.equal(init.method, 'POST');
       submissions.push(init.body);
       return Response.json({ job_id: jobId(++jobs), status: 'queued' }, { status: 202 });
@@ -81,14 +81,19 @@ test('one portrait upload, multipart speech, status polling, validated cache hit
     }
     assert.equal(pathname, jobPath(jobs));
     if (statuses.length) return Response.json({ status: statuses.shift() });
-    return Response.json({ status: 'completed', video_url: pathname + '/video' });
+    const videoPath = jobs === 1 ? pathname.slice('/api'.length) : pathname;
+    return Response.json({ status: 'completed', video_url: videoPath + '/video' });
   });
   const portrait = await client.portrait(new Blob(['test'], { type: 'image/png' }), signal());
   assert.match(portrait, / \(1\)\.png$/);
   const progress = [];
   const first = await client.render(portrait, 'none', buffer, signal(), state => progress.push(state));
   assert.deepEqual(progress, ['queued', 'running']);
-  assert.equal(client.mediaUrl(first), endpoint + jobPath(1) + '/video');
+  const canonical = jobPath(1) + '/video';
+  const legacy = canonical.slice('/api'.length);
+  assert.equal(first, canonical);
+  assert.equal(client.mediaUrl(first), endpoint + canonical);
+  assert.equal(client.mediaUrl(legacy), endpoint + canonical);
   const form = submissions[0];
   assert.deepEqual([...form.keys()].sort(), ['audio', 'embed_audio', 'emotion', 'fps', 'keep_uploaded_audio', 'portrait']);
   assert.equal(form.get('portrait'), 'LivingCast/portraits/' + portrait);
@@ -97,7 +102,9 @@ test('one portrait upload, multipart speech, status polling, validated cache hit
   assert.equal(form.get('fps'), '25');
   assert.equal(form.get('audio').type, 'audio/wav');
   assert.deepEqual(await form.get('audio').arrayBuffer(), await livingCastWav(buffer).arrayBuffer());
-  assert.equal(await client.render(portrait, 'none', buffer, signal()), first);
+  const cacheKey = window.localStorage.key(0);
+  window.localStorage.setItem(cacheKey, legacy);
+  assert.equal(await client.render(portrait, 'none', buffer, signal()), legacy);
   assert.equal(jobs, 1);
   missing = true;
   assert.equal(await client.render(portrait, 'none', buffer, signal()), jobPath(2) + '/video');
@@ -114,15 +121,15 @@ test('a fresh client reuses a saved output without job history and replaces a de
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const { origin, pathname, searchParams } = new URL(url);
     assert.equal(origin, endpoint);
-    if (pathname === '/view') {
+    if (pathname === '/api/view') {
       checks++;
       assert.equal(init.method, 'HEAD');
       assert.deepEqual(Object.fromEntries(searchParams), { type: 'output',
         subfolder: 'LivingCast/dialogue', filename: storedPath.split('/').at(-1) });
       return new Response(null, { status: missing ? 404 : 200 });
     }
-    if (pathname === '/livingcast/info') return info();
-    if (pathname === '/livingcast/render') return Response.json({ job_id: jobId(++jobs) });
+    if (pathname === '/api/livingcast/info') return info();
+    if (pathname === '/api/livingcast/render') return Response.json({ job_id: jobId(++jobs) });
     assert.equal(pathname, jobPath(jobs));
     return Response.json({ status: 'completed', video_url: pathname + '/video',
       video_path: jobs === 1 ? storedPath : replacement });
@@ -142,7 +149,7 @@ test('unavailable API reports setup instructions without sending speech or a wor
   const client = floatClient(endpoint);
   const replies = [new Response(null, { status: 404 }), Response.json({ render: false, version: 1 })];
   t.mock.method(globalThis, 'fetch', async url => {
-    assert.equal(url, endpoint + '/livingcast/info');
+    assert.equal(url, endpoint + '/api/livingcast/info');
     return replies.shift();
   });
   await assert.rejects(client.check(signal()), /Install or update ComfyUI-LivingCast/);
@@ -156,8 +163,8 @@ test('stopping after submission cancels only the submitted job with a fresh sign
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const path = new URL(url).pathname;
     requests.push([options.method ?? 'GET', path]);
-    if (path === '/livingcast/info') return info();
-    if (path === '/livingcast/render') return Response.json({ job_id: jobId(1) });
+    if (path === '/api/livingcast/info') return info();
+    if (path === '/api/livingcast/render') return Response.json({ job_id: jobId(1) });
     if (options.method === 'DELETE') {
       assert(!options.signal.aborted);
       return Response.json({ status: 'cancelled' });
@@ -166,14 +173,14 @@ test('stopping after submission cancels only the submitted job with a fresh sign
     return Response.json({ status: 'running' });
   });
   await assert.rejects(floatClient(endpoint).render(image, 'none', buffer, controller.signal), { name: 'AbortError' });
-  assert.deepEqual(requests, [['GET', '/livingcast/info'], ['POST', '/livingcast/render'],
+  assert.deepEqual(requests, [['GET', '/api/livingcast/info'], ['POST', '/api/livingcast/render'],
     ['GET', jobPath(1)], ['DELETE', jobPath(1)]]);
 });
 
 test('error responses and untrusted job or video paths never cause arbitrary requests', async t => {
   browser(t);
   const client = floatClient(endpoint);
-  for (const ref of ['https://other.test/video', '/livingcast/jobs/../video', jobPath(1) + '/video?next=1',
+  for (const ref of ['https://other.test/video', '/api/livingcast/jobs/../video', jobPath(1) + '/video?next=1',
     '../' + storedPath, storedPath + '?next=1', storedPath.replace('dialogue', 'portraits'), '/' + storedPath]) {
     assert.throws(() => client.mediaUrl(ref));
   }
@@ -185,9 +192,9 @@ test('error responses and untrusted job or video paths never cause arbitrary req
     Response.json({ job_id: jobId(1) }), Response.json({ status: 'completed', video_url: jobPath(1) + '/video',
       video_path: '../' + storedPath })];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (url === endpoint + '/livingcast/info') return info();
+    if (url === endpoint + '/api/livingcast/info') return info();
     assert.notEqual(options.method, 'DELETE');
-    assert([endpoint + '/livingcast/render', endpoint + jobPath(1)].includes(url));
+    assert([endpoint + '/api/livingcast/render', endpoint + jobPath(1)].includes(url));
     return replies.shift();
   });
   for (const error of [/Invalid WAV/, /job ID/, /Bad portrait/, /cancelled/, /video URL/, /video path/]) {
@@ -231,7 +238,7 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   audio.src = '/api/v1/audio/saved';
   audio.dispatchEvent(new window.Event('play'));
   const video = cards.get('ada').querySelector('video');
-  assert.equal(new URL(video.src).pathname, '/view');
+  assert.equal(new URL(video.src).pathname, '/api/view');
   assert.equal(new URL(video.src).searchParams.get('filename'), storedPath.split('/').at(-1));
   assert(video.muted && !video.hidden && !video.paused);
   assert.equal(urls.mock.callCount(), 1);
@@ -331,8 +338,8 @@ for (const action of ['skip', 'stop']) test(action + ' cancels both accepted job
   const ready = new Promise(resolve => { bothStarted = resolve; });
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const path = new URL(url).pathname;
-    if (path === '/livingcast/info') return info();
-    if (path === '/livingcast/render') {
+    if (path === '/api/livingcast/info') return info();
+    if (path === '/api/livingcast/render') {
       submitted.push(init.body.get('emotion'));
       return Response.json({ job_id: jobId(submitted.length) });
     }
@@ -401,9 +408,9 @@ test('cached only uses the selected FPS and never submits speech on cache misses
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const path = new URL(url).pathname;
     requests.push([path, init.body?.get('fps')]);
-    if (path === '/livingcast/info') return info();
-    if (path === '/livingcast/render') return Response.json({ job_id: jobId(1) });
-    if (path === '/view') return new Response(null, { status: 200 });
+    if (path === '/api/livingcast/info') return info();
+    if (path === '/api/livingcast/render') return Response.json({ job_id: jobId(1) });
+    if (path === '/api/view') return new Response(null, { status: 200 });
     return Response.json({ status: 'completed', video_url: jobPath(1) + '/video', video_path: storedPath });
   });
   const render = (fps, cachedOnly) => client.render(image, 'happy', buffer, signal(), null, { fps, cachedOnly });
@@ -412,8 +419,8 @@ test('cached only uses the selected FPS and never submits speech on cache misses
   assert.equal(await render(15, false), storedPath);
   assert.equal(await render(25, true), null);
   assert.equal(await render(15, true), storedPath);
-  assert.deepEqual(requests, [['/livingcast/info', undefined], ['/livingcast/render', '15'],
-    [jobPath(1), undefined], ['/view', undefined]]);
+  assert.deepEqual(requests, [['/api/livingcast/info', undefined], ['/api/livingcast/render', '15'],
+    [jobPath(1), undefined], ['/api/view', undefined]]);
   await assert.rejects(render(60, false), /frame rate/);
 });
 

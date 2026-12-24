@@ -104,12 +104,18 @@ export function createLivingPlayer(stage, client, notice) {
   function follow(source, turns, readClock) {
     stop();
     owner = source;
-    stage.setPlaying?.(true);
+    let replayPaused;
     const tick = () => {
       if (source !== owner) return;
       try {
         const clock = readClock();
         if (!clock) return stop();
+        // Keep the paused frame visible. Seeking or buffering alone isn't a user pause.
+        const paused = source.tagName === 'AUDIO' && source.paused;
+        if (paused !== replayPaused) {
+          replayPaused = paused;
+          stage.setPlaying?.(true, paused);
+        }
         const index = turns.findIndex(item => clock.time >= item.start && clock.time < item.start + item.duration);
         const turn = turns[index];
         show(turn, clock.time - (turn?.start ?? 0), clock.paused, clock.rate);

@@ -187,6 +187,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
         }).catch(error => ({ error }));
       // Only one TTS request runs at a time. Animation capacity is independent.
       const ahead = performanceTrack?.speechAhead ?? 1;
+      // Keep the portrait switch locked across gaps between live passages.
+      performanceTrack?.setGenerating(true);
       const queue = [prepare(plan[0])];
       let next = 1;
       while (queue.length) {
@@ -202,6 +204,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
         await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await (turn ?? animate()));
         parts.push(recording);
       }
+      performanceTrack?.setGenerating(false);
       if (preview) return;
       async function saveRecording(segments, filename) {
         const current = await readMessage(chatId, messageId, signal, true);

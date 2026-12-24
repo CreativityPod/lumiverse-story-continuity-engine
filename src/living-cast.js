@@ -35,7 +35,9 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
 
   let chatId, available = false, roster = [], prefs = livingPrefs(null), currentKey, session, operation;
   const master = control('switch', body, 'Animate portraits on this device', false, {}, value => change({ enabled: value }));
-  body.append(element('div', 'sce-hint', 'Crop a new portrait around one face or reuse a saved portrait for each speaker. Local ComfyUI keeps portraits and silent clips. Speech is sent for rendering without saving a WAV.'));
+  const animationHint = 'Crop a new portrait around one face or reuse a saved portrait for each speaker. Local ComfyUI keeps portraits and silent clips. Speech is sent for rendering without saving a WAV.';
+  const masterHint = element('div', 'sce-hint', animationHint);
+  body.append(masterHint);
   const content = element('div', 'sce-details-body');
   const server = element('input', 'sce-control');
   server.type = 'url';
@@ -49,7 +51,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     if (applyServer()) void run('Checking Living Cast…', async (client, signal) => {
       const capabilities = await client.check(signal);
       return capabilities.video_path ? 'Connected. Living Cast is ready for saved replay.'
-        : 'Connected. Update ComfyUI-LivingCast to replay animations after job links expire.';
+        : 'Connected. Update ComfyUI-LivingCast in ComfyUI Manager to replay animations after job links expire.';
     });
   });
   const info = element('div', 'sce-hint');
@@ -109,8 +111,9 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   const hint = element('div', 'sce-hint');
   playback.append(hint);
   checkbox(playback, 'preloadNext', 'Preload next animation');
-  const queueSize = select(playback, 'Preload queue size', livingQueueSizes.map(n => [n, n + ' passages']),
+  const queueSize = select(playback, 'Preload queue size', livingQueueSizes.map(n => [n, n]),
     value => configure({ preloadPassages: Number(value) }));
+  queueSize.parentElement.classList.add('sce-queue-size');
   playback.append(element('div', 'sce-hint', 'How many speech passages to prepare ahead. Larger queues use more memory.'));
   checkbox(playback, 'showProgress', 'Show rendering progress');
   const feedback = element('div', 'sce-hint');
@@ -421,7 +424,14 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     }
     root.append(header, list); widget.root.append(root);
     const lifecycle = new AbortController();
-    let playing = false, visible;
+    let playing = false, replayPaused = false, generating = false, busy = false, visible;
+    function updateMaster() {
+      const active = generating || rendering || (playing && !replayPaused);
+      if (busy === active || lifecycle.signal.aborted) return;
+      busy = active;
+      master.disable(!available || busy);
+      masterHint.textContent = busy ? 'Living Cast is active. Stop playback or wait for it to finish before changing this setting.' : animationHint;
+    }
     function updateVisibility() {
       const show = !prefs.hideIdle || playing || rendering;
       if (visible === show) return;
@@ -448,8 +458,9 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     }
     const stage = { cards, status, progress, skip, signal: lifecycle.signal,
       get preloadNext() { return prefs.preloadNext; },
-      setPlaying(value) { playing = value; updateVisibility(); },
-      setRendering(value) { rendering = value; updateVisibility(); },
+      setGenerating(value) { generating = value; updateMaster(); },
+      setPlaying(value, paused = false) { playing = value; replayPaused = paused; updateMaster(); updateVisibility(); },
+      setRendering(value) { rendering = value; updateMaster(); updateVisibility(); },
       setSpeaker(card) { speaker = card; updateCards(); },
     };
     refresh();
@@ -468,6 +479,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     teardown();
     info.textContent = feedback.textContent = '';
     master.set(prefs.enabled); master.disable(!available);
+    masterHint.textContent = animationHint;
     server.value = prefs.origin;
     manage.disabled = content.hidden = !available || !prefs.enabled;
     uploadButtons.clear();
@@ -517,11 +529,12 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
         notice('');
         stage.progress.textContent = stage.progress.title = '';
         stage.skip.hidden = true;
+        stage.setGenerating(false);
         stage.setRendering(false);
       }, { once: true });
       const { mode, fps, preloadNext, preloadPassages } = prefs;
       const track = livingPerformance({ ...session, chatId, signal, mode, fps, preloadNext });
-      return { ...track, speechAhead: preloadNext ? preloadPassages : 1 };
+      return { ...track, speechAhead: preloadNext ? preloadPassages : 1, setGenerating: stage.setGenerating };
     },
     messageChanged(type, payload) { session?.player.stopReplay(payload.messageId ?? payload.message?.id); },
     destroy() { closeSettings(); teardown(); },

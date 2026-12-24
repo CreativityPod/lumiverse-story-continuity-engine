@@ -1,3 +1,9 @@
+# 1.10.5
+
+- Use ComfyUI’s `/api` routes for Living Cast and document installation through ComfyUI Manager.
+- Show **Preload queue size** and its compact numeric selector on one row.
+- Disable **Animate portraits on this device** during Living Cast generation and playback. Stop live playback or pause saved replay to change the setting once rendering is idle.
+
 # 1.10.4
 
 - Place **Manage Living Cast** directly below **Living Cast** and above **TTS settings**. The button stays visible when collapsed and shows the portrait count even when animation is off.

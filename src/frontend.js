@@ -42,6 +42,8 @@ export function setup(ctx) {
     .sce-living-group h3,.sce-living-rows h4{margin:0;font-weight:600;font-size:.95rem}
     .sce-living-group .sce-check{cursor:pointer;line-height:1.4}
     .sce-living-group .sce-check:has(input:disabled){cursor:default;opacity:.55}
+    .sce-living-group .sce-queue-size{grid-template-columns:minmax(0,1fr) 4.5em;align-items:center}
+    .sce-queue-size select:disabled{opacity:.55}
     .sce-living-group .sce-hint:empty,.sce-living-stage header span:empty{display:none}
     .sce-living-group:last-of-type,.sce-living-settings>.sce-actions{grid-column:1/-1;border-top:1px solid var(--lumiverse-border);padding-top:14px}
     .sce-living-settings>.sce-actions{align-items:center;justify-content:space-between}
