@@ -1,3 +1,8 @@
+# 1.10.4
+
+- Place **Manage Living Cast** directly below **Living Cast** and above **TTS settings**. The button stays visible when collapsed and shows the portrait count even when animation is off.
+- Set **Preload queue size** to 2–6 future speech passages per chat. The default is 4. SCE still makes one speech request at a time and prepares at most two animations at once.
+
 # 1.10.3
 
 - Reuse an existing ComfyUI portrait in **Manage Living Cast → Saved Portraits**. Choose a thumbnail and select **Use portrait** to assign the original file without cropping or uploading. Requires the updated ComfyUI-LivingCast project with `/livingcast/portraits`.

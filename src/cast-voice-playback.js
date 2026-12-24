@@ -185,9 +185,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
           const recording = plan.length > 1 ? castVoiceWav(buffer) : clip;
           return { recording, buffer, animate, turn: performanceTrack?.preloadNext ? animate() : undefined };
         }).catch(error => ({ error }));
-      // Keep one TTS request in flight. With Living Cast enabled, look past an
-      // intervening narrator so the following portrait can render during speech.
-      const ahead = performanceTrack?.preloadNext ? 2 : 1;
+      // Only one TTS request runs at a time. Animation capacity is independent.
+      const ahead = performanceTrack?.speechAhead ?? 1;
       const queue = [prepare(plan[0])];
       let next = 1;
       while (queue.length) {

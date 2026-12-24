@@ -1500,7 +1500,14 @@ test('Living Cast switch reveals connection controls after Lumiverse releases de
     h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
     await Promise.resolve();
     const switcher = get('Animate portraits on this device');
-    switcher.closest('details').open = true;
+    const living = switcher.closest('details');
+    const manage = get('Manage Living Cast');
+    assert.equal(living.nextElementSibling, manage);
+    assert.equal(manage.nextElementSibling.querySelector('summary').textContent, 'TTS settings');
+    assert.equal(manage.nextElementSibling.nextElementSibling, get('Voice library'));
+    assert(manage.disabled);
+    assert(!manage.closest('[hidden]'));
+    living.open = true;
     const url = get('Local ComfyUI URL');
     assert(url.closest('[hidden]'));
     switcher.click();
@@ -1510,20 +1517,28 @@ test('Living Cast switch reveals connection controls after Lumiverse releases de
       assert(field && !field.closest('[hidden]'));
     }
     assert.equal(url.value, 'http://127.0.0.1:8188');
-    get('Manage Living Cast').click();
+    living.open = false;
+    assert(!manage.disabled);
+    manage.click();
+    assert(!living.open);
     const fps = get('Frame rate');
     fps.value = '15';
     fps.dispatchEvent(new window.Event('change'));
     modal.dismiss();
     await Promise.resolve();
+    living.open = true;
     switcher.click();
     assert(url.closest('[hidden]'));
+    assert(manage.disabled);
     switcher.click();
     get('Manage Living Cast').click();
     assert.equal(get('Frame rate').value, '15');
     assert.equal(get('Portrait size').value, '208');
     assert.equal(get('Playback mode').value, 'sync');
     assert.deepEqual(failures, []);
+    h.status({ canUseCastVoices: true, castVoices: { enabled: false } });
+    assert(manage.disabled);
+    assert(!modal.root.isConnected);
   } finally { h.restore(); }
 });
 
@@ -1833,6 +1848,70 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
   } finally { h.restore(); }
 });
 
+for (const depth of [2, 4, 6]) test('Living Cast prepares ' + depth + ' future passages with one TTS request and two render slots', async t => {
+  const lines = Array.from({ length: 10 }, (_, i) => i % 2 ? 'Step ' + i + '.' : 'Line ' + i + '.');
+  const message = { id: 'story', content: lines.map((s, i) => i % 2 ? s : 'Ada: “' + s + '”').join('\n'),
+    swipe_id: 0, hasAudio: false, audioId: null };
+  const sources = [], speech = [], cancelled = [];
+  let pending = 0, peak = 0, renders = 0;
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  mockCastAudio(t, source => sources.push(source));
+  // Give each spoken line distinct samples so identical renders aren't shared.
+  globalThis.AudioContext.prototype.decodeAudioData = async () => {
+    const samples = new Float32Array(4).fill(speech.length / 10);
+    return { sampleRate: 48000, length: 4, duration: 4 / 48000, numberOfChannels: 1, getChannelData: () => samples };
+  };
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.endsWith('/models')) return Response.json({ models: [] });
+    if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'voice' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: { ttsEnabled: true } });
+    if (url.endsWith('/synthesize')) {
+      speech.push(JSON.parse(init.body).text);
+      peak = Math.max(peak, ++pending);
+      await tick();
+      pending--;
+      return new Response(new Blob(['test'], { type: 'audio/wav' }));
+    }
+    if (url.endsWith('/livingcast/info')) return Response.json({ version: 1, render: true });
+    if (url.endsWith('/livingcast/render')) return Response.json({ job_id: 'a24e71c8-904a-4354-94fd-93399267025' + ++renders });
+    if (init.method === 'DELETE') { cancelled.push(url); return Response.json({}); }
+    if (url.includes('/livingcast/jobs/')) {
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+    }
+    throw new Error('Unexpected request ' + url);
+  });
+  const key = 'sce:living:settings:chat';
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'local', provider: 'openvox_tts', model: 'one', voice: 'voice' }] },
+    messages: { getContent: () => message.content, getRecent: () => [message] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({
+    enabled: true, origin: 'http://127.0.0.1:8188', mode: 'audio', preloadPassages: depth === 4 ? 99 : depth,
+    portraits: [{ id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'none' }],
+  })));
+  try {
+    window.requestAnimationFrame = () => 1;
+    window.cancelAnimationFrame = () => {};
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true, connectionId: 'local', profiles: [
+      { connectionId: 'local', model: 'one', enabled: ['voice'], main: 'voice', narrator: 'voice' },
+    ] } });
+    await waitForCast(() => !document.querySelector('[aria-label="Voice library"]').disabled);
+    const speaker = castSpeaker(h, message.id);
+    speaker.click();
+    for (let current = 0; current < 2; current++) {
+      const count = current + 1 + depth;
+      await waitForCast(() => speech.length >= count && !pending && sources.length === current + 1 && renders >= 2);
+      await tick();
+      assert.deepEqual(speech, lines.slice(0, count));
+      assert.equal(peak, 1);
+      assert.equal(renders, 2);
+      if (!current) sources[0].onended();
+    }
+    speaker.click();
+    await waitForCast(() => cancelled.length === 2);
+    assert.equal(renders, 2);
+  } finally { h.restore(); }
+});
+
 for (const preload of [true, false]) test('Living Cast dialog saves settings and plays with preload ' + preload, async t => {
   const message = { id: 'line', content: 'Ada: “Here.”\nThe door clicked.\nMara: “Yes.”', swipe_id: 0, hasAudio: false, audioId: null };
   const sources = [], jobs = [], speech = [], rendered = [];
@@ -1916,6 +1995,11 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     await waitForCast(() => !get('Voice library').disabled);
     assert(!get('Portrait size'));
     const manage = get('Manage Living Cast');
+    assert.equal(manage.textContent, 'Manage Living Cast · 2 portraits');
+    get('Animate portraits on this device').click();
+    assert(manage.disabled);
+    assert.equal(manage.textContent, 'Manage Living Cast · 2 portraits');
+    get('Animate portraits on this device').click();
     manage.click();
     assert.equal(modal.root.querySelectorAll('input[type=checkbox]').length, 7);
     assert(modal.root.contains(get('Portrait for Narrator')));
@@ -1932,7 +2016,12 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert(flag('Automatically scroll to speaker').disabled);
     flag('Hide gallery when idle').click();
     flag('Show rendering progress').click();
+    const queue = get('Preload queue size');
+    assert.equal(queue.value, '4');
+    assert.deepEqual([...queue.options].map(option => option.value), ['2', '3', '4', '5', '6']);
+    select('Preload queue size', '6');
     if (!preload) flag('Preload next animation').click();
+    assert.equal(queue.disabled, !preload);
     h.button('Done').click();
     assert(!modal.root.isConnected);
     const stage = document.querySelector('.sce-living-stage');
@@ -1953,6 +2042,8 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert.equal(jobs.length, preload ? 2 : 1);
     manage.click();
     assert.equal(get('Frame rate').value, '15');
+    assert.equal(get('Preload queue size').value, '6');
+    assert.equal(get('Preload queue size').disabled, !preload);
     const video = stage.querySelector('video');
     assert(video);
     flag('Show character names').click();
@@ -1963,6 +2054,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert.equal(stage.querySelector('header span:last-of-type').hidden, true);
     const settings = JSON.parse(window.localStorage.getItem('sce:living:settings:chat'));
     assert.equal(settings.preloadNext, preload);
+    assert.equal(settings.preloadPassages, 6);
     assert.equal(settings.size, 144);
     sizes.length = 0;
     sources[0].onended();

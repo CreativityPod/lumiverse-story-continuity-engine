@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.10.3** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.10.4** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.10.3.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.10.4.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
@@ -103,7 +103,7 @@ Living Cast is optional. It animates assigned speakers during Cast Voices playba
 1. Use Lumiverse over HTTPS or localhost in a modern browser on the **same computer as ComfyUI**. Enable Cast Voices, grant **Media** and **UI Panels**, then open **Story Continuity → Cast Voices → Living Cast**. Enable **Animate portraits on this device**.
 2. Install [ComfyUI-LivingCast](https://github.com/CreativityPod/ComfyUI-LivingCast) with render API v1 and restart ComfyUI. No workflow file is required. For separate browser origins, add the exact option shown in the drawer to your ComfyUI launch command and restart ComfyUI. For example, if you open Lumiverse at `https://stories.example/chat`, use `--enable-cors-header https://stories.example`. Include a non-default port when present. Use a trusted origin only. Keep ComfyUI bound to loopback and avoid wildcard CORS. This grants the named site access to ComfyUI's API.
 3. Enter the local ComfyUI address (default `http://127.0.0.1:8188`). Grant browser local network access if prompted. **Check connection** checks `/livingcast/info` without sending audio or generating media. Results appear in these settings only. If blocked, check ComfyUI's origin setting and the host's connection and media policies.
-4. In **Manage Living Cast**, choose **Saved Portraits** to reuse an image or **Upload** or **Image Browser** to crop a new one. Select **Use portrait** to confirm. **From speech** lets FLOAT infer that speaker’s expression. You can also choose a fixed expression per portrait.
+4. Select **Manage Living Cast** below **Living Cast** and above **TTS settings**. The button stays visible when the section is collapsed. It becomes available when Cast Voices and **Animate portraits on this device** are on. Choose **Saved Portraits** to reuse an image, or crop a new one with **Upload** or **Image Browser**. Select **Use portrait** to confirm. **From speech** lets FLOAT infer that speaker’s expression. You can also choose a fixed expression per portrait.
 5. Use the reply speaker icon to start or stop a performance. Use the saved message audio player for replay, pause, speed and seeking where available.
 
 ### Manage Living Cast
@@ -124,7 +124,9 @@ Check the live preview and leave enough room around the face. Selections below 5
 - **Audio first** starts speech as soon as it’s ready. A late clip joins at the current audio position or becomes available for later replay.
 - **Cached only** uses matching clips at the selected frame rate and shows stills for missing clips. It never starts a new animation render.
 
-**Preload next animation** lets SCE prepare speech up to two passages ahead. If a narrator speaks between two characters, SCE can submit the second character’s animation while the first character is still rendering or speaking. It keeps at most two animation jobs in progress. ComfyUI schedules the renders. In Synchronized mode, a pause is still possible if rendering takes longer than the available speech.
+With **Preload next animation** on, **Preload queue size** controls how many future speech passages SCE prepares during generation. Choose 2–6 passages per chat. The default is 4. A larger queue can reduce pauses between speakers, but uses more memory and can generate speech you never hear if you stop early. SCE requests one passage at a time and prepares at most two animations at once.
+
+Turning preloading off disables the dropdown and keeps its saved value. SCE still buffers the next speech passage and starts preparing its animation when that passage begins. Queue changes apply to the next generation. Saved replay continues to buffer just the next matching clip when preloading is on.
 
 **Show rendering progress** displays the active and queued jobs. Hover over a shortened message to see the full text. Both options default to on. Settings save automatically for this chat in this browser.
 

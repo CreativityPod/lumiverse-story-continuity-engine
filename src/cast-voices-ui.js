@@ -161,7 +161,8 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     });
   }
 
-  const living = supported ? createLivingCast(ctx, { element, control, button }) : null;
+  const fields = element('fieldset', 'sce-cast-fields');
+  const living = supported ? createLivingCast(ctx, { fields, element, control, button }) : null;
   const playback = supported ? createCastVoicePlayback(ctx, { context: routing, readMessage, decide, living, feedback: showPlaybackNotice, decisionFeedback: showDecisionSummary }) : null;
   const description = element('div', 'sce-hint', 'Enable text-to-speech in Lumiverse, then use the existing speaker button to hear the cast voices in this chat.');
   section.append(description);
@@ -169,9 +170,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     if (value && !settings.connectionId) ttsDetails.open = true;
     update(draft => { draft.enabled = value; }, 'chat');
   });
-  const fields = element('fieldset', 'sce-cast-fields');
   section.append(fields);
-  if (living) fields.append(living.details);
   const ttsDetails = element('details', 'sce-details sce-cast-settings');
   const defaults = element('div', 'sce-details-body');
   ttsDetails.append(element('summary', '', 'TTS settings'), defaults);

@@ -6,6 +6,7 @@ import { createLivingPlayer, livingPerformance, observeLivingReplay } from './li
 const livingDefault = 'http://127.0.0.1:8188';
 const livingKey = id => 'sce:living:settings:' + id;
 const livingSizes = [144, 208, 288, 512];
+const livingQueueSizes = [2, 3, 4, 5, 6];
 const livingModes = {
   sync: ['Synchronized', 'Wait for each animation before starting its line.'],
   audio: ['Audio first', 'Start speech immediately. Animations join in sync when ready.'],
@@ -22,11 +23,12 @@ function livingPrefs(chatId) {
   for (const key of Object.keys(flags)) if (typeof data?.[key] === 'boolean') flags[key] = data[key];
   return { ...flags, origin, enabled: data?.enabled === true, size: livingSizes.includes(data?.size) ? data.size : 208,
     fps: LIVING_FPS.includes(data?.fps) ? data.fps : 25,
+    preloadPassages: livingQueueSizes.includes(data?.preloadPassages) ? data.preloadPassages : 4,
     mode: typeof data?.mode === 'string' && Object.hasOwn(livingModes, data.mode) ? data.mode : 'sync',
     portraits: Array.isArray(data?.portraits) ? data.portraits : [] };
 }
 
-export function createLivingCast(ctx, { element, button, control }) {
+export function createLivingCast(ctx, { fields, element, button, control }) {
   const details = element('details', 'sce-details sce-cast-settings');
   const body = element('div', 'sce-details-body');
   details.append(element('summary', '', 'Living Cast'), body);
@@ -53,7 +55,9 @@ export function createLivingCast(ctx, { element, button, control }) {
   const info = element('div', 'sce-hint');
   info.setAttribute('aria-live', 'polite');
   content.append(element('div', 'sce-hint', 'For cross-origin access, start ComfyUI with --enable-cors-header ' + window.location.origin), info);
-  const manage = button(content, 'Manage Living Cast', openSettings);
+  fields.append(details);
+  const manage = button(fields, 'Manage Living Cast', openSettings);
+  manage.disabled = true;
   manage.setAttribute('aria-label', 'Manage Living Cast');
   manage.setAttribute('aria-haspopup', 'dialog');
   let modal;
@@ -105,6 +109,9 @@ export function createLivingCast(ctx, { element, button, control }) {
   const hint = element('div', 'sce-hint');
   playback.append(hint);
   checkbox(playback, 'preloadNext', 'Preload next animation');
+  const queueSize = select(playback, 'Preload queue size', livingQueueSizes.map(n => [n, n + ' passages']),
+    value => configure({ preloadPassages: Number(value) }));
+  playback.append(element('div', 'sce-hint', 'How many speech passages to prepare ahead. Larger queues use more memory.'));
   checkbox(playback, 'showProgress', 'Show rendering progress');
   const feedback = element('div', 'sce-hint');
   feedback.setAttribute('aria-live', 'polite');
@@ -126,7 +133,12 @@ export function createLivingCast(ctx, { element, button, control }) {
   settings.append(footer);
   body.append(content);
   function openSettings() {
-    if (modal || content.hidden || !applyServer()) return;
+    if (modal || manage.disabled) return;
+    if (!applyServer()) {
+      details.open = true;
+      server.focus();
+      return;
+    }
     if (ctx.ui.showModal) {
       const dialog = modal = ctx.ui.showModal({ title: 'Manage Living Cast', width: 680, maxHeight: 720 });
       dialog.onDismiss(() => { if (modal === dialog) closeSettings(false); });
@@ -154,6 +166,8 @@ export function createLivingCast(ctx, { element, button, control }) {
   function syncSettings() {
     size.value = String(prefs.size);
     fps.value = String(prefs.fps);
+    queueSize.value = String(prefs.preloadPassages);
+    queueSize.disabled = !prefs.preloadNext;
     mode.value = prefs.mode;
     hint.textContent = livingModes[prefs.mode][1];
     for (const [key, input] of flags) input.checked = prefs[key];
@@ -455,32 +469,31 @@ export function createLivingCast(ctx, { element, button, control }) {
     info.textContent = feedback.textContent = '';
     master.set(prefs.enabled); master.disable(!available);
     server.value = prefs.origin;
-    content.hidden = !available || !prefs.enabled;
+    manage.disabled = content.hidden = !available || !prefs.enabled;
     uploadButtons.clear();
     rows.replaceChildren();
-    if (content.hidden) { closeSettings(); return; }
     const client = floatClient(prefs.origin), portraits = new Map();
     for (const [role, title] of [['main', 'Main characters'], ['npc', 'NPCs'], ['narrator', 'Narrator']]) {
       const people = roster.filter(person => person.role === role);
       if (!people.length) continue;
-      rows.append(element('h4', '', title));
+      if (!content.hidden) rows.append(element('h4', '', title));
       for (const person of people) {
         let entry = prefs.portraits.find(p => p?.id === person.id);
         if (entry) {
           try { client.mediaUrl(entry.image, true); } catch { entry = null; }
         }
-        portraitRow(person, client, entry);
+        if (!content.hidden) portraitRow(person, client, entry);
         if (entry) portraits.set(person.id, { ...entry, name: person.name });
       }
     }
-    browserStatus(browserHint.textContent);
     manage.textContent = 'Manage Living Cast' + (portraits.size ? ' · ' + portraits.size + (portraits.size === 1 ? ' portrait' : ' portraits') : '');
+    if (content.hidden) { closeSettings(); return; }
+    browserStatus(browserHint.textContent);
     if (!portraits.size) return;
     try { session = createStage(client, portraits); }
     catch { settingsNotice('Living Cast needs UI Panels permission and floating widget support.'); }
   }
   return {
-    details,
     update(id, enabled, characters) {
       const next = characters.filter(p => ['main', 'npc'].includes(p.role)).map(({ id, name, role }) => ({ id, name, role }));
       next.push({ id: '@narrator', name: 'Narrator', role: 'narrator' });
@@ -506,8 +519,9 @@ export function createLivingCast(ctx, { element, button, control }) {
         stage.skip.hidden = true;
         stage.setRendering(false);
       }, { once: true });
-      const { mode, fps, preloadNext } = prefs;
-      return livingPerformance({ ...session, chatId, signal, mode, fps, preloadNext });
+      const { mode, fps, preloadNext, preloadPassages } = prefs;
+      const track = livingPerformance({ ...session, chatId, signal, mode, fps, preloadNext });
+      return { ...track, speechAhead: preloadNext ? preloadPassages : 1 };
     },
     messageChanged(type, payload) { session?.player.stopReplay(payload.messageId ?? payload.message?.id); },
     destroy() { closeSettings(); teardown(); },
