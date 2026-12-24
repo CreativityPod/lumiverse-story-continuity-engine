@@ -155,16 +155,25 @@ export function observeLivingReplay(chatId, player, ctx) {
   return () => document.removeEventListener('play', onPlay, true);
 }
 
-// Serialize GPU work independently of the audio clock. Audio-first clips that
-// finish after their line are useful for replay, but must never start out of turn.
+// ComfyUI schedules GPU work. Submit in speech order, but allow polling and
+// video buffering to overlap the next submission and the current audio.
 export function livingPerformance({ chatId, client, portraits, stage, player, signal, notice,
   mode = 'sync', fps = 25, preloadNext = true }) {
   const turns = [];
   const progress = stage.progress ?? stage.status;
-  function setProgress(text) { progress.textContent = progress.title = text; }
-  let failed = false, elapsed = 0, pending = Promise.resolve();
-  let attachment;
+  const active = new Set();
+  const capacity = preloadNext ? 2 : 1;
+  let failed = false, elapsed = 0, nextSubmission = Promise.resolve(), attachment;
   const skip = new AbortController();
+  function updateQueue() {
+    if (signal.aborted) return;
+    if (stage.progress || !failed && !skip.signal.aborted) {
+      const text = [...active].map(job => job.text).filter(Boolean).join(' · ');
+      if (progress.textContent !== text) progress.textContent = progress.title = text;
+    }
+    if (stage.skip) stage.skip.hidden = !active.size;
+    stage.setRendering?.(active.size > 0);
+  }
   if (stage.skip) {
     stage.skip.textContent = mode === 'audio' ? 'Skip render' : 'Audio now';
     stage.skip.title = mode === 'audio' ? 'Skip rendering' : 'Use audio now';
@@ -175,29 +184,44 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
 
   function prepare(speakerId, buffer) {
     const turn = { speakerId, duration: buffer.duration, start: 0 };
-    pending = pending.then(() => render(turn, buffer));
-    return mode === 'audio' ? Promise.resolve(turn) : pending;
+    const portrait = portraits.get(speakerId);
+    if (!portrait || failed || signal.aborted || skip.signal.aborted) return Promise.resolve(turn);
+
+    // Only the next submission waits on this gate. Playback awaits the full
+    // job, including canplay. Cache hits and errors also release the gate.
+    const previous = nextSubmission;
+    let release;
+    nextSubmission = new Promise(resolve => { release = resolve; });
+    const job = { text: '' };
+    job.done = previous.then(async () => {
+      if (active.size >= capacity) await Promise.race([...active].map(item => item.done));
+      if (failed || signal.aborted || skip.signal.aborted) return turn;
+      return render(job, turn, portrait, buffer, release);
+    }).finally(release);
+    return mode === 'audio' ? Promise.resolve(turn) : job.done;
   }
-  async function render(turn, buffer) {
-    const portrait = portraits.get(turn.speakerId);
-    if (!portrait || failed || signal.aborted || skip.signal.aborted) return turn;
+  async function render(job, turn, portrait, buffer, release) {
     if (buffer.duration > 30) {
       notice('Passages over 30 seconds use a still portrait to limit FLOAT memory use.');
       return turn;
     }
-    if (stage.skip) stage.skip.hidden = false;
-    stage.setRendering?.(true);
+    active.add(job);
     const timeout = AbortSignal.any([signal, skip.signal, AbortSignal.timeout(90000)]);
-    setProgress(mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…');
+    job.text = mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…';
+    updateQueue();
     try {
       Object.assign(turn, { image: portrait.image, emotion: portrait.emotion });
       turn.origin = client.origin;
       const path = await client.render(turn.image, turn.emotion, buffer, timeout, (status, fraction) => {
         if (timeout.aborted) return;
         const percent = Number.isFinite(fraction) ? ' ' + Math.round(fraction * 100) + '%' : '';
-        setProgress(status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent);
-      }, { fps, cachedOnly: mode === 'cached' });
+        job.text = status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent;
+        updateQueue();
+      }, { fps, cachedOnly: mode === 'cached', onSubmitted: release });
       timeout.throwIfAborted();
+      release(); // A cached clip can buffer while the next request starts.
+      job.text = '';
+      updateQueue();
       if (!path) return turn;
       turn.videoPath = path;
       if (attachment) persist();
@@ -232,11 +256,8 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
         notice((timeout.aborted ? 'FLOAT timed out.' : error.message) + ' Continuing with audio.');
       }
     } finally {
-      if (!signal.aborted) {
-        if (stage.progress || !failed && !skip.signal.aborted) setProgress('');
-        if (stage.skip) stage.skip.hidden = true;
-        stage.setRendering?.(false);
-      }
+      active.delete(job);
+      updateQueue();
     }
     return turn;
   }

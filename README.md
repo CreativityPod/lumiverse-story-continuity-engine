@@ -114,7 +114,9 @@ Living Cast is optional. It animates assigned speakers during Cast Voices playba
 - **Audio first** starts speech as soon as it’s ready. A late clip joins at the current audio position or becomes available for later replay.
 - **Cached only** uses matching clips at the selected frame rate and shows stills for missing clips. It never starts a new animation render.
 
-**Preload next animation** prepares one passage ahead. **Show rendering progress** displays queue and render updates. Both default to on. Settings save automatically for this chat in this browser.
+**Preload next animation** lets SCE prepare speech up to two passages ahead. If a narrator speaks between two characters, SCE can submit the second character’s animation while the first character is still rendering or speaking. It keeps at most two animation jobs in progress. ComfyUI schedules the renders. In Synchronized mode, a pause is still possible if rendering takes longer than the available speech.
+
+**Show rendering progress** displays the active and queued jobs. Hover over a shortened message to see the full text. Both options default to on. Settings save automatically for this chat in this browser.
 
 ### Storage and limits
 

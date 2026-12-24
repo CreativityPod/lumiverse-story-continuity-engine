@@ -116,13 +116,17 @@ export function floatClient(address) {
     return info;
   }
 
-  async function render(image, emotion, buffer, signal, onProgress, { fps = 25, cachedOnly = false } = {}) {
+  const inFlight = new Map();
+  async function render(image, emotion, buffer, signal, onProgress, { fps = 25, cachedOnly = false, onSubmitted } = {}) {
     if (!LIVING_FPS.includes(fps)) throw new Error('Invalid Living Cast frame rate.');
     if (!floatPortrait.test(image) || !FLOAT_EMOTIONS.includes(emotion)) throw new Error('Invalid portrait settings.');
     signal.throwIfAborted();
     const wav = livingCastWav(buffer);
     const hash = await floatDigest(await wav.arrayBuffer());
     const index = 'sce:living:render:v1:' + origin + ':' + JSON.stringify([image, emotion, fps, hash]);
+    signal.throwIfAborted();
+    const existing = inFlight.get(index);
+    if (!cachedOnly && existing && !existing.signal.aborted) return existing.result;
     let cached;
     try { cached = window.localStorage.getItem(index); } catch { /* Optional cache. */ }
     if (cached && (livingVideoPath.test(cached) || cached.startsWith('/livingcast/jobs/'))) {
@@ -150,6 +154,17 @@ export function floatClient(address) {
     body.append('keep_uploaded_audio', 'false');
     const job = await request('/livingcast/render', signal, { method: 'POST', body });
     const path = livingJobPath(job?.job_id);
+    const result = monitor(path, index, signal, onProgress);
+    inFlight.set(index, { signal, result });
+    try {
+      onSubmitted?.();
+      return await result;
+    } finally {
+      if (inFlight.get(index)?.result === result) inFlight.delete(index);
+    }
+  }
+
+  async function monitor(path, index, signal, onProgress) {
     let terminal = false;
     try {
       for (;;) {
@@ -173,7 +188,7 @@ export function floatClient(address) {
         if (!['queued', 'running'].includes(result?.status)) throw new Error('Unexpected Living Cast job status.');
         signal.throwIfAborted();
         onProgress?.(result.status, result.progress);
-        await floatWait(650, signal);
+        await floatWait(result.status === 'queued' ? 400 : 200, signal);
       }
     } finally {
       // Stopping playback must not wait for cancellation, or interrupt unrelated ComfyUI jobs.

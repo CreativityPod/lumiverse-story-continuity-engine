@@ -288,6 +288,72 @@ test('Use audio now releases the waiting turn and cancels look-ahead without sen
   assert(skip.hidden);
 });
 
+test('two accepted jobs can overlap, keep progress ordered and release a slot as soon as either finishes', async t => {
+  browser(t);
+  const jobs = [];
+  const stage = { status: {}, progress: {}, skip: document.createElement('button') };
+  const portraits = new Map(['Ada', 'Bea', 'Cal'].map(name => [name, { name, image, emotion: 'happy' }]));
+  const client = { render(photo, emotion, samples, signal, report, { onSubmitted }) {
+    return new Promise(resolve => jobs.push({ onSubmitted, report, resolve }));
+  } };
+  const track = livingPerformance({ chatId: 'chat', signal: signal(), stage, player: { stop() {} },
+    portraits, client, notice: assert.fail });
+  const turns = [...portraits.keys()].map(name => track.prepare(name, buffer));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  assert.equal(jobs.length, 1, 'preserve submission order until the first POST returns');
+  jobs[0].onSubmitted();
+  jobs[0].report('running', .5);
+  await tick();
+  jobs[1].onSubmitted();
+  jobs[1].report('queued');
+  await tick();
+  assert.equal(jobs.length, 2);
+  assert.equal(stage.progress.textContent, 'Rendering Ada 50% · Queued Bea…');
+  jobs[1].resolve(null);
+  await tick();
+  assert.equal(jobs.length, 3);
+  assert(!stage.skip.hidden);
+  assert.match(stage.progress.textContent, /^Rendering Ada 50%/);
+  jobs[0].resolve(null);
+  jobs[2].resolve(null);
+  assert.deepEqual((await Promise.all(turns)).map(turn => turn.speakerId), ['Ada', 'Bea', 'Cal']);
+  assert.equal(stage.progress.textContent, '');
+  assert(stage.skip.hidden);
+});
+
+for (const action of ['skip', 'stop']) test(action + ' cancels both accepted jobs and prevents another submission', async t => {
+  browser(t);
+  const controller = new AbortController();
+  const skip = document.createElement('button');
+  const cancelled = [], submitted = [];
+  let polling = 0, bothStarted;
+  const ready = new Promise(resolve => { bothStarted = resolve; });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/livingcast/info') return info();
+    if (path === '/livingcast/render') {
+      submitted.push(init.body.get('emotion'));
+      return Response.json({ job_id: jobId(submitted.length) });
+    }
+    if (init.method === 'DELETE') {
+      cancelled.push(path);
+      return Response.json({ status: 'cancelled' });
+    }
+    if (++polling === 2) bothStarted();
+    return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+  });
+  const portraits = new Map(['happy', 'sad', 'angry'].map(emotion => [emotion, { image, emotion, name: emotion }]));
+  const track = livingPerformance({ chatId: 'chat', signal: controller.signal, stage: { status: {}, skip },
+    player: { stop() {} }, portraits, client: floatClient(endpoint), notice: assert.fail });
+  const turns = [...portraits.keys()].map(name => track.prepare(name, buffer));
+  await ready;
+  if (action === 'skip') skip.click(); else controller.abort();
+  assert((await Promise.all(turns)).every(turn => !turn.videoPath));
+  assert.deepEqual(submitted, ['happy', 'sad']);
+  assert.deepEqual(cancelled.sort(), [jobPath(1), jobPath(2)]);
+});
+
 test('completed turns preload the API video, save its origin and never replay on another server', async t => {
   browser(t);
   const client = floatClient(endpoint);
@@ -364,7 +430,9 @@ test('audio first joins a late animation at the live audio position and updates 
   const client = floatClient(endpoint);
   const options = [];
   client.render = async (...args) => {
-    options.push(args.at(-1));
+    const { onSubmitted, ...settings } = args.at(-1);
+    options.push(settings);
+    onSubmitted();
     return new Promise(resolve => { resolveRender = resolve; });
   };
   const card = document.createElement('figure');

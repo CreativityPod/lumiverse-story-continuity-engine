@@ -756,13 +756,17 @@ function floatClient(address) {
     return info;
   }
 
-  async function render(image, emotion, buffer, signal, onProgress, { fps = 25, cachedOnly = false } = {}) {
+  const inFlight = new Map();
+  async function render(image, emotion, buffer, signal, onProgress, { fps = 25, cachedOnly = false, onSubmitted } = {}) {
     if (!LIVING_FPS.includes(fps)) throw new Error('Invalid Living Cast frame rate.');
     if (!floatPortrait.test(image) || !FLOAT_EMOTIONS.includes(emotion)) throw new Error('Invalid portrait settings.');
     signal.throwIfAborted();
     const wav = livingCastWav(buffer);
     const hash = await floatDigest(await wav.arrayBuffer());
     const index = 'sce:living:render:v1:' + origin + ':' + JSON.stringify([image, emotion, fps, hash]);
+    signal.throwIfAborted();
+    const existing = inFlight.get(index);
+    if (!cachedOnly && existing && !existing.signal.aborted) return existing.result;
     let cached;
     try { cached = window.localStorage.getItem(index); } catch { /* Optional cache. */ }
     if (cached && (livingVideoPath.test(cached) || cached.startsWith('/livingcast/jobs/'))) {
@@ -790,6 +794,17 @@ function floatClient(address) {
     body.append('keep_uploaded_audio', 'false');
     const job = await request('/livingcast/render', signal, { method: 'POST', body });
     const path = livingJobPath(job?.job_id);
+    const result = monitor(path, index, signal, onProgress);
+    inFlight.set(index, { signal, result });
+    try {
+      onSubmitted?.();
+      return await result;
+    } finally {
+      if (inFlight.get(index)?.result === result) inFlight.delete(index);
+    }
+  }
+
+  async function monitor(path, index, signal, onProgress) {
     let terminal = false;
     try {
       for (;;) {
@@ -813,7 +828,7 @@ function floatClient(address) {
         if (!['queued', 'running'].includes(result?.status)) throw new Error('Unexpected Living Cast job status.');
         signal.throwIfAborted();
         onProgress?.(result.status, result.progress);
-        await floatWait(650, signal);
+        await floatWait(result.status === 'queued' ? 400 : 200, signal);
       }
     } finally {
       // Stopping playback must not wait for cancellation, or interrupt unrelated ComfyUI jobs.
@@ -981,16 +996,25 @@ function observeLivingReplay(chatId, player, ctx) {
   return () => document.removeEventListener('play', onPlay, true);
 }
 
-// Serialize GPU work independently of the audio clock. Audio-first clips that
-// finish after their line are useful for replay, but must never start out of turn.
+// ComfyUI schedules GPU work. Submit in speech order, but allow polling and
+// video buffering to overlap the next submission and the current audio.
 function livingPerformance({ chatId, client, portraits, stage, player, signal, notice,
   mode = 'sync', fps = 25, preloadNext = true }) {
   const turns = [];
   const progress = stage.progress ?? stage.status;
-  function setProgress(text) { progress.textContent = progress.title = text; }
-  let failed = false, elapsed = 0, pending = Promise.resolve();
-  let attachment;
+  const active = new Set();
+  const capacity = preloadNext ? 2 : 1;
+  let failed = false, elapsed = 0, nextSubmission = Promise.resolve(), attachment;
   const skip = new AbortController();
+  function updateQueue() {
+    if (signal.aborted) return;
+    if (stage.progress || !failed && !skip.signal.aborted) {
+      const text = [...active].map(job => job.text).filter(Boolean).join(' · ');
+      if (progress.textContent !== text) progress.textContent = progress.title = text;
+    }
+    if (stage.skip) stage.skip.hidden = !active.size;
+    stage.setRendering?.(active.size > 0);
+  }
   if (stage.skip) {
     stage.skip.textContent = mode === 'audio' ? 'Skip render' : 'Audio now';
     stage.skip.title = mode === 'audio' ? 'Skip rendering' : 'Use audio now';
@@ -1001,29 +1025,44 @@ function livingPerformance({ chatId, client, portraits, stage, player, signal, n
 
   function prepare(speakerId, buffer) {
     const turn = { speakerId, duration: buffer.duration, start: 0 };
-    pending = pending.then(() => render(turn, buffer));
-    return mode === 'audio' ? Promise.resolve(turn) : pending;
+    const portrait = portraits.get(speakerId);
+    if (!portrait || failed || signal.aborted || skip.signal.aborted) return Promise.resolve(turn);
+
+    // Only the next submission waits on this gate. Playback awaits the full
+    // job, including canplay. Cache hits and errors also release the gate.
+    const previous = nextSubmission;
+    let release;
+    nextSubmission = new Promise(resolve => { release = resolve; });
+    const job = { text: '' };
+    job.done = previous.then(async () => {
+      if (active.size >= capacity) await Promise.race([...active].map(item => item.done));
+      if (failed || signal.aborted || skip.signal.aborted) return turn;
+      return render(job, turn, portrait, buffer, release);
+    }).finally(release);
+    return mode === 'audio' ? Promise.resolve(turn) : job.done;
   }
-  async function render(turn, buffer) {
-    const portrait = portraits.get(turn.speakerId);
-    if (!portrait || failed || signal.aborted || skip.signal.aborted) return turn;
+  async function render(job, turn, portrait, buffer, release) {
     if (buffer.duration > 30) {
       notice('Passages over 30 seconds use a still portrait to limit FLOAT memory use.');
       return turn;
     }
-    if (stage.skip) stage.skip.hidden = false;
-    stage.setRendering?.(true);
+    active.add(job);
     const timeout = AbortSignal.any([signal, skip.signal, AbortSignal.timeout(90000)]);
-    setProgress(mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…');
+    job.text = mode === 'cached' ? '' : 'Preparing ' + portrait.name + '…';
+    updateQueue();
     try {
       Object.assign(turn, { image: portrait.image, emotion: portrait.emotion });
       turn.origin = client.origin;
       const path = await client.render(turn.image, turn.emotion, buffer, timeout, (status, fraction) => {
         if (timeout.aborted) return;
         const percent = Number.isFinite(fraction) ? ' ' + Math.round(fraction * 100) + '%' : '';
-        setProgress(status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent);
-      }, { fps, cachedOnly: mode === 'cached' });
+        job.text = status === 'queued' ? 'Queued ' + portrait.name + '…' : 'Rendering ' + portrait.name + percent;
+        updateQueue();
+      }, { fps, cachedOnly: mode === 'cached', onSubmitted: release });
       timeout.throwIfAborted();
+      release(); // A cached clip can buffer while the next request starts.
+      job.text = '';
+      updateQueue();
       if (!path) return turn;
       turn.videoPath = path;
       if (attachment) persist();
@@ -1058,11 +1097,8 @@ function livingPerformance({ chatId, client, portraits, stage, player, signal, n
         notice((timeout.aborted ? 'FLOAT timed out.' : error.message) + ' Continuing with audio.');
       }
     } finally {
-      if (!signal.aborted) {
-        if (stage.progress || !failed && !skip.signal.aborted) setProgress('');
-        if (stage.skip) stage.skip.hidden = true;
-        stage.setRendering?.(false);
-      }
+      active.delete(job);
+      updateQueue();
     }
     return turn;
   }
@@ -1651,12 +1687,21 @@ function createCastVoicePlayback(ctx, { context, readMessage, decide, living, fe
           const animate = () => performanceTrack?.prepare(item.speakerId, buffer);
           return { clip, buffer, animate, turn: performanceTrack?.preloadNext ? animate() : undefined };
         }).catch(error => ({ error }));
-      let pending = prepare(plan[0]);
-      for (let i = 0; i < plan.length; i++) {
-        const { clip, buffer, turn, animate, error } = await pending;
+      // Keep one TTS request in flight. With Living Cast enabled, look past an
+      // intervening narrator so the following portrait can render during speech.
+      const ahead = performanceTrack?.preloadNext ? 2 : 1;
+      const queue = [prepare(plan[0])];
+      let next = 1;
+      while (queue.length) {
+        const { clip, buffer, turn, animate, error } = await queue.shift();
         if (error) throw error;
         signal.throwIfAborted();
-        if (i + 1 < plan.length) pending = prepare(plan[i + 1]);
+        while (queue.length < ahead && next < plan.length) {
+          const item = plan[next++];
+          const previous = queue.at(-1);
+          queue.push(previous ? previous.then(result =>
+            result.error || signal.aborted ? result : prepare(item)) : prepare(item));
+        }
         await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await (turn ?? animate()));
         parts.push(clip);
       }

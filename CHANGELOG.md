@@ -3,6 +3,7 @@
 - Add optional Living Cast portraits for Cast Voices, including tracked NPCs and the narrator. Configure the local ComfyUI connection, portrait size and expressions per chat in this browser.
 - Use ComfyUI-LivingCast render API v1 for new animations. Send speech directly without retaining a WAV, show render progress and request cancellation only for the current job. Save output paths so animations can replay after job links expire or ComfyUI restarts.
 - Manage portrait assignments, expressions, gallery display and frame rate in **Manage Living Cast**. Choose Synchronized, Audio first or Cached only playback and control animation preloading and rendering progress.
+- Let Living Cast prepare the character after a narrator passage early. With preloading enabled, SCE can submit the next job while ComfyUI renders the previous one.
 - Preserve speaker identity when two people share a voice and synchronize silent FLOAT clips with live and saved message audio.
 - Keep video on the ComfyUI machine. Use audio immediately on request or when rendering fails. Existing audio-only chats remain unchanged by default.
 

@@ -180,12 +180,21 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
           const animate = () => performanceTrack?.prepare(item.speakerId, buffer);
           return { clip, buffer, animate, turn: performanceTrack?.preloadNext ? animate() : undefined };
         }).catch(error => ({ error }));
-      let pending = prepare(plan[0]);
-      for (let i = 0; i < plan.length; i++) {
-        const { clip, buffer, turn, animate, error } = await pending;
+      // Keep one TTS request in flight. With Living Cast enabled, look past an
+      // intervening narrator so the following portrait can render during speech.
+      const ahead = performanceTrack?.preloadNext ? 2 : 1;
+      const queue = [prepare(plan[0])];
+      let next = 1;
+      while (queue.length) {
+        const { clip, buffer, turn, animate, error } = await queue.shift();
         if (error) throw error;
         signal.throwIfAborted();
-        if (i + 1 < plan.length) pending = prepare(plan[i + 1]);
+        while (queue.length < ahead && next < plan.length) {
+          const item = plan[next++];
+          const previous = queue.at(-1);
+          queue.push(previous ? previous.then(result =>
+            result.error || signal.aborted ? result : prepare(item)) : prepare(item));
+        }
         await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await (turn ?? animate()));
         parts.push(clip);
       }

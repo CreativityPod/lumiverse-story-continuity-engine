@@ -1560,14 +1560,16 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
 });
 
 for (const preload of [true, false]) test('Living Cast dialog saves settings and plays with preload ' + preload, async t => {
-  const message = { id: 'line', content: 'Ada: “Here.”\nMara: “Yes.”', swipe_id: 0, hasAudio: false, audioId: null };
+  const message = { id: 'line', content: 'Ada: “Here.”\nThe door clicked.\nMara: “Yes.”', swipe_id: 0, hasAudio: false, audioId: null };
   const sources = [], jobs = [], speech = [];
+  let finishFirst;
+  const firstRender = new Promise(resolve => { finishFirst = resolve; });
   mockCastAudio(t, source => sources.push(source));
   globalThis.AudioContext.prototype.currentTime = 0;
   globalThis.AudioContext.prototype.decodeAudioData = async () => ({
     duration: 1, length: 4, sampleRate: 24000, numberOfChannels: 1, getChannelData: () => new Float32Array(4),
   });
-  const id = 'a24e71c8-904a-4354-94fd-933992670253';
+  const id = n => 'a24e71c8-904a-4354-94fd-93399267025' + n;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url.endsWith('/models')) return Response.json({ models: [] });
     if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'voice' }] });
@@ -1579,10 +1581,13 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     if (url.endsWith('/livingcast/info')) return Response.json({ version: 1, render: true });
     if (url.endsWith('/livingcast/render')) {
       jobs.push([init.body.get('fps'), init.body.get('emotion')]);
-      return Response.json({ job_id: id });
+      return Response.json({ job_id: id(jobs.length) });
     }
-    if (url.endsWith('/jobs/' + id)) return Response.json({ status: 'completed',
-      video_url: '/livingcast/jobs/' + id + '/video', video_path: 'LivingCast/dialogue/livingcast_00001.mp4' });
+    for (const n of [1, 2]) if (url.endsWith('/jobs/' + id(n))) {
+      if (n === 1) await firstRender;
+      return Response.json({ status: 'completed', video_url: '/livingcast/jobs/' + id(n) + '/video',
+        video_path: 'LivingCast/dialogue/livingcast_0000' + n + '.mp4' });
+    }
     if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 0, audio: { id: 'saved' } });
     throw new Error('Unexpected request ' + url);
   });
@@ -1656,7 +1661,11 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     const sizes = [];
     widget.setSize = (width, height) => sizes.push([width, height]);
     castSpeaker(h, 'line').click();
-    await waitForCast(() => sources.length === 1 && speech.length === 2 && (!preload || jobs.length === 2));
+    await waitForCast(() => jobs.length === (preload ? 2 : 1) && speech.length >= 2);
+    assert.deepEqual(speech, preload ? ['Here.', 'The door clicked.', 'Yes.'] : ['Here.', 'The door clicked.']);
+    assert.equal(sources.length, 0, 'synchronized playback still waits for Ada, even if Mara is ready');
+    finishFirst();
+    await waitForCast(() => sources.length === 1);
     assert(!stage.parentElement.hidden);
     assert.equal(stage.querySelector('figure:not([hidden]) img').alt, 'Ada');
     assert.deepEqual(sizes, [], 'rendering and speaking keep the same widget size');
@@ -1677,14 +1686,24 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert.equal(settings.size, 144);
     sizes.length = 0;
     sources[0].onended();
-    await waitForCast(() => sources.length === 2);
+    await waitForCast(() => sources.length === 2 && speech.length === 3);
+    assert.equal(stage.querySelector('figure:not([hidden])'), null, 'the narrator has no portrait');
+    assert.equal(jobs.length, preload ? 2 : 1);
+    sources[1].onended();
+    await waitForCast(() => sources.length === 3);
     assert.deepEqual(jobs, [['15', 'none'], ['15', 'happy']]);
     assert.equal(stage.querySelector('figure:not([hidden]) img').alt, 'Mara');
-    sources[1].onended();
+    sources[2].onended();
     const read = () => h.sent.find(entry => entry.type === 'story_cast_voice_message');
     await waitForCast(read);
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
     await waitForCast(() => window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
+    const timeline = JSON.parse(window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
+    assert.deepEqual(timeline.turns.map(turn => [turn.speakerId, turn.start, turn.videoPath]), [
+      ['char:ada', 0, 'LivingCast/dialogue/livingcast_00001.mp4'],
+      ['@narrator', 1, undefined],
+      ['npc:mara', 2, 'LivingCast/dialogue/livingcast_00002.mp4'],
+    ]);
     assert(stage.parentElement.hidden);
     assert.deepEqual(sizes, [], 'speaker changes and idle do not resize the widget');
     h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
