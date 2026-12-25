@@ -144,6 +144,12 @@ test('Cast Voices uses the existing speaker click, and saves ordered clips to th
     assert.equal(save.get('swipeId'), '2');
     assert.equal(save.get('messageId'), 'reply');
     assert.equal(save.getAll('segment').length, 5);
+    const audio = document.createElement('audio');
+    speaker.parentElement.append(audio);
+    audio.src = '/api/v1/audio/cast';
+    audio.dispatchEvent(new window.Event('loadstart'));
+    assert.equal(audio.volume, .8);
+    assert.equal(calls.filter(call => call.url.endsWith('/voiceSettings')).length, 1);
 
     const synthesisCount = () => calls.filter(call => call.url.endsWith('/synthesize')).length;
     const savedCount = () => calls.filter(call => call.url.endsWith('/save-message-audio')).length;
@@ -1480,6 +1486,125 @@ test("widget follows the active chat immediately and respects Home, disabled pre
   } finally { h.restore(); }
 });
 
+test('Cast Voices initializes existing and new message players once without Living Cast', async t => {
+  const h = mountHarness(false, {
+    connections: { list: async () => [] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  const getSettings = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, '/api/v1/settings/voiceSettings');
+    return Response.json({ value: { ttsVolume: 0.35 } });
+  });
+  try {
+    const bubble = h.message('story');
+    bubble.dataset.messageId = 'story';
+    function player(url, parent = bubble) {
+      const audio = document.createElement('audio');
+      audio.src = url;
+      parent.append(audio);
+      audio.dispatchEvent(new window.Event('loadstart'));
+      return audio;
+    }
+    const old = player('/api/v1/audio/old');
+    const adjusted = player('/api/v1/audio/adjusted');
+    const untouched = [player('/api/v1/audio/preview', document.body), player('https://example.org/api/v1/audio/old'),
+      player('/api/v1/images/old')];
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    adjusted.volume = .2; // User changed the slider while the setting was loading.
+    await waitForCast(() => old.volume === .35);
+    assert.equal(adjusted.volume, .2);
+    assert(untouched.every(audio => audio.volume === 1));
+    const saved = player('/api/v1/audio/new');
+    assert.equal(saved.volume, .35);
+    saved.volume = 1;
+    saved.muted = true;
+    saved.dispatchEvent(new window.Event('play'));
+    saved.src = '/api/v1/audio/replaced';
+    saved.dispatchEvent(new window.Event('loadstart'));
+    assert.equal(saved.volume, 1);
+    assert(saved.muted);
+    assert.equal(getSettings.mock.callCount(), 1);
+    h.status({ canUseCastVoices: true, castVoices: { enabled: false } });
+    assert.equal(player('/api/v1/audio/disabled').volume, 1);
+  } finally { h.restore(); }
+});
+
+test('Cast Voices drops pending volume initialization when switching chats', async t => {
+  const h = mountHarness(false, {
+    connections: { list: async () => [] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  let resolve, signal;
+  t.mock.method(globalThis, 'fetch', (_, options) => {
+    signal = options.signal;
+    return new Promise(done => { resolve = done; });
+  });
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    const bubble = h.message('story');
+    bubble.dataset.messageId = 'story';
+    const audio = document.createElement('audio');
+    audio.src = '/api/v1/audio/old';
+    bubble.append(audio);
+    audio.dispatchEvent(new window.Event('play'));
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    assert(signal.aborted);
+    resolve(Response.json({ value: { ttsVolume: 0 } }));
+    await new Promise(done => setImmediate(done));
+    assert.equal(audio.volume, 1);
+  } finally { h.restore(); }
+});
+
+test('Living Cast collapses both option groups and keeps disabled portraits editable across chat changes', async () => {
+  const key = 'sce:living:settings:chat';
+  const portraits = [{ id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' },
+    { id: '@narrator', image: 'b'.repeat(64) + '.png', emotion: 'none' }];
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({ enabled: true, origin: 'http://127.0.0.1:8188', portraits })));
+  const get = name => document.querySelector('[aria-label="' + name + '"]');
+  const show = () => {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    get('Manage Living Cast').click();
+  };
+  try {
+    show();
+    const options = get('Frame rate').closest('details');
+    assert(options.open && options.contains(get('Portrait size')));
+    assert(!options.contains(get('Upload portrait for Ada')));
+    const toggled = new Promise(done => options.addEventListener('toggle', done, { once: true }));
+    options.querySelector('summary').click();
+    await toggled;
+    assert(!options.open);
+    const ada = get('Animate portrait for Ada');
+    assert(ada.checked);
+    ada.click();
+    assert(!ada.checked && ada.isConnected);
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(key)).portraits, portraits);
+    assert.equal(document.querySelector('.sce-living-gallery img').alt, 'Narrator');
+    assert.equal(document.querySelectorAll('.sce-living-gallery img').length, 1);
+    assert(!get('Upload portrait for Ada').disabled && !get('Saved Portraits for Ada').disabled);
+    const emotion = get('FLOAT expression for Ada');
+    emotion.value = 'sad';
+    emotion.dispatchEvent(new window.Event('change'));
+    assert(!get('Animate portrait for Ada').checked);
+    get('Animate portrait for Narrator').click();
+    assert(!document.querySelector('.sce-living-stage'));
+    assert.equal(get('Manage Living Cast').textContent, 'Manage Living Cast · 2 portraits');
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    h.events.get('CHAT_SWITCHED')({ chatId: 'chat' });
+    show();
+    assert(!get('Frame rate').closest('details').open);
+    assert(!get('Animate portrait for Ada').checked);
+    assert(!get('Animate portrait for Narrator').checked);
+    get('Animate portrait for Ada').click();
+    const card = document.querySelector('.sce-living-gallery figure');
+    assert.equal(card.dataset.image, portraits[0].image);
+    assert.equal(card.dataset.emotion, 'sad');
+    assert.equal(document.querySelectorAll('.sce-living-gallery img').length, 1);
+  } finally { h.restore(); }
+});
+
 test('Living Cast switch reveals connection controls after Lumiverse releases detached components', async t => {
   mockCastAudio(t);
   const h = mountHarness(true, {
@@ -1584,6 +1709,7 @@ test('Living Cast connection checks leave the gallery and playback status alone'
 
 test('Living Cast protects the animation switch during saved replay and releases it on pause or end', async t => {
   mockCastAudio(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ value: { ttsVolume: 0 } }));
   const h = mountHarness(false, {
     connections: { list: async () => [] },
     messages: { getContent() {}, getRecent: () => [{ id: 'story', swipe_id: 0 }] }, tts: { stop() {} },
@@ -1603,6 +1729,8 @@ test('Living Cast protects the animation switch during saved replay and releases
     h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
     const toggle = document.querySelector('[aria-label="Animate portraits on this device"]');
     const gallery = document.querySelector('.sce-living-stage').parentElement;
+    document.querySelector('[aria-label="Manage Living Cast"]').click();
+    const speakerToggle = document.querySelector('[aria-label="Animate portrait for Ada"]');
     const audio = document.createElement('audio');
     const bubble = h.message('story');
     bubble.dataset.messageId = 'story';
@@ -1613,15 +1741,20 @@ test('Living Cast protects the animation switch during saved replay and releases
     assert(!toggle.disabled);
     audio.src = '/api/v1/audio/saved';
     audio.dispatchEvent(new window.Event('play'));
+    await waitForCast(() => audio.volume === 0);
+    assert(speakerToggle.disabled);
     assert(toggle.disabled);
     toggle.click();
     assert(toggle.checked);
     audio.paused = true;
     tick();
+    assert(!speakerToggle.disabled);
     assert(!toggle.disabled);
     assert(!gallery.hidden, 'pausing keeps the current portrait visible');
     audio.paused = false;
+    audio.volume = .45;
     audio.dispatchEvent(new window.Event('play'));
+    assert.equal(audio.volume, .45);
     assert(toggle.disabled);
     Object.defineProperty(audio, 'ended', { value: true });
     tick();
@@ -2010,6 +2143,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
       enabled: true, origin: 'http://127.0.0.1:8188', portraits: [
         { id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'none' },
         { id: 'npc:mara', image: 'b'.repeat(64) + '.png', emotion: 'happy' },
+        { id: '@narrator', image: 'c'.repeat(64) + '.png', emotion: 'none' },
       ],
     }));
   });
@@ -2047,13 +2181,16 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     await waitForCast(() => !get('Voice library').disabled);
     assert(!get('Portrait size'));
     const manage = get('Manage Living Cast');
-    assert.equal(manage.textContent, 'Manage Living Cast · 2 portraits');
+    assert.equal(manage.textContent, 'Manage Living Cast · 3 portraits');
     get('Animate portraits on this device').click();
     assert(manage.disabled);
-    assert.equal(manage.textContent, 'Manage Living Cast · 2 portraits');
+    assert.equal(manage.textContent, 'Manage Living Cast · 3 portraits');
     get('Animate portraits on this device').click();
     manage.click();
-    assert.equal(modal.root.querySelectorAll('input[type=checkbox]').length, 7);
+    assert.equal(modal.root.querySelectorAll('.sce-living-options input[type=checkbox]').length, 7);
+    assert.equal(modal.root.querySelectorAll('[role=switch]').length, 3);
+    get('Animate portrait for Narrator').click();
+    assert.equal(document.querySelectorAll('.sce-living-gallery img').length, 2);
     assert(modal.root.contains(get('Portrait for Narrator')));
     assert(modal.root.contains(get('Portrait for Mara')));
     assert.equal(get('FLOAT expression for Ada').selectedOptions[0].textContent, 'From speech');
@@ -2102,6 +2239,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     manage.click();
     assert.equal(get('Frame rate').value, '15');
     assert.equal(get('Preload queue size').value, '6');
+    assert(get('Animate portrait for Ada').disabled);
     assert.equal(get('Preload queue size').disabled, !preload);
     const video = stage.querySelector('video');
     assert(video);
@@ -2119,7 +2257,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     sources[0].onended();
     assert(toggle.disabled, 'stays locked between passages');
     await waitForCast(() => sources.length === 2 && speech.length === 3);
-    assert.equal(stage.querySelector('figure:not([hidden])'), null, 'the narrator has no portrait');
+    assert.equal(stage.querySelector('figure:not([hidden])'), null, 'the disabled narrator remains audible without rendering');
     assert.equal(jobs.length, preload ? 2 : 1);
     sources[1].onended();
     await waitForCast(() => sources.length === 3);
@@ -2129,6 +2267,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     const read = () => h.sent.find(entry => entry.type === 'story_cast_voice_message');
     await waitForCast(read);
     assert(!toggle.disabled, 'unlocked once speech and rendering finish');
+    assert(!get('Animate portrait for Ada').disabled);
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
     await waitForCast(() => window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
     const timeline = JSON.parse(window.localStorage.getItem('sce:living:audio:["chat","saved"]'));

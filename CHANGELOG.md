@@ -1,3 +1,9 @@
+# 1.11.1
+
+- Start saved message players in Cast Voices chats at the Lumiverse TTS volume, with or without Living Cast. Manual volume changes and mute still work.
+- Collapse **Display and Playback** together in **Manage Living Cast**. SCE remembers the choice per chat.
+- Switch individual speakers to audio only while keeping their portrait, expression and voice. Portrait controls remain available.
+
 # 1.11.0
 
 - Generate portraits for tracked main characters and NPCs through the optional QuickGen 0.2.0 review dialog. Review the physical description and ComfyUI settings, regenerate or confirm a crop in Manage Living Cast.

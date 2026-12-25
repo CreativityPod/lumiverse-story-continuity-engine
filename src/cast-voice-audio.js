@@ -1,3 +1,12 @@
+// Saved message players and portrait replay share the same Lumiverse URLs.
+export function castAttachmentId(audio) {
+  if (audio.tagName !== 'AUDIO' || !audio.src) return null;
+  let url;
+  try { url = new URL(audio.src); } catch { return null; }
+  if (url.origin !== window.location.origin) return null;
+  return url.pathname.match(/^\/api\/v1\/audio\/([^/]+)$/)?.[1] ?? null;
+}
+
 // Web Audio decodes all speakers at the playback context's sample rate.
 // Rendering and saving share the same immutable PCM copy of each decoded clip.
 const castWavs = new WeakMap();

@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.11.0** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.11.1** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.11.0.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.11.1.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
@@ -73,6 +73,8 @@ Individual assignments in **Continuity snapshot** override role defaults. Both i
 
 Select the speaker icon on a reply to generate or regenerate audio for that swipe. Use the message player to replay saved audio. Before enabling **Auto-play Cast Voices**, turn off Lumiverse’s **Auto-play responses** and interact with the chat once to allow browser audio.
 
+With Cast Voices enabled, saved message players start at the Lumiverse TTS volume. This works with existing recordings and with Living Cast on or off. You can adjust the player volume or mute it without changing the recording.
+
 When a reply has multiple passages, SCE saves them at the same sample rate so narration and dialogue keep their live pitch and timing. If an older recording sounds slow or unusually high or low, select the reply’s speaker icon and confirm **Regenerate Audio** once. This replaces the saved recording for that swipe. Download the old audio first if you want to keep it.
 
 **Speaker detection**
@@ -108,7 +110,9 @@ Living Cast is optional. It animates assigned speakers during Cast Voices playba
 
 ### Manage Living Cast
 
-**Animate portraits on this device** is temporarily disabled while Living Cast generates or plays a reply. Stop live playback or pause saved replay to change the switch. If a render is still running in **Audio first** mode, wait for it to finish or choose **Skip render**. **Manage Living Cast** stays available.
+Collapse **Display and Playback** to bring portraits to the top. Use the switch beside a character or the narrator to hide their portrait and skip animation during generation and replay. Their voice stays audible. You can still manage the image and expression while the switch is off. Switch it back on to use the assigned portrait again. SCE remembers these choices per chat in this browser.
+
+The speaker switches and **Animate portraits on this device** are temporarily disabled while Living Cast generates or plays a reply. Stop live playback or pause saved replay to change them. If a render is still running in **Audio first** mode, wait for it to finish or choose **Skip render**. **Manage Living Cast** stays available.
 
 **Saved Portraits** shows portraits saved by SCE in the connected ComfyUI server’s `input/LivingCast/portraits/` folder, newest first. Select a thumbnail and choose **Use portrait** to reuse the file in any chat without cropping or uploading it again. **Remove** clears only the speaker’s assignment. The portrait remains available here. This gallery requires ComfyUI-LivingCast with the `/api/livingcast/portraits` route and works independently of Image Browser. Thumbnails load through ComfyUI’s `/api/view` route.
 

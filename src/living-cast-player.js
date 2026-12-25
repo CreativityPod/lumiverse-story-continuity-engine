@@ -1,3 +1,5 @@
+import { castAttachmentId } from './cast-voice-audio.js';
+
 function livingVideo() {
   const clip = document.createElement('video');
   clip.muted = clip.defaultMuted = clip.playsInline = true;
@@ -142,9 +144,8 @@ export function observeLivingReplay(chatId, player, ctx) {
     const audio = event.target;
     if (audio.tagName !== 'AUDIO' || !audio.src) return;
     player.stopReplay();
-    const url = new URL(audio.src);
-    if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/v1/audio/')) return;
-    const id = url.pathname.slice('/api/v1/audio/'.length);
+    const id = castAttachmentId(audio);
+    if (!id) return;
     let saved;
     try { saved = JSON.parse(window.localStorage.getItem(livingTimelineKey(chatId, id))); } catch { return; }
     if (!Array.isArray(saved?.turns) || ctx.dom.getMessageId(audio) !== saved.messageId) return;

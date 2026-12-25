@@ -13,7 +13,7 @@ const livingModes = {
   cached: ['Cached only', 'Use existing clips or still portraits. No new animations are rendered.'],
 };
 const livingDefaults = { names: true, highlight: true, scroll: true, speakerOnly: false,
-  hideIdle: false, preloadNext: true, showProgress: true };
+  hideIdle: false, preloadNext: true, showProgress: true, optionsCollapsed: false };
 function livingPrefs(chatId) {
   let data;
   try { data = JSON.parse(window.localStorage.getItem(livingKey(chatId))); } catch { /* Disabled by default. */ }
@@ -25,6 +25,7 @@ function livingPrefs(chatId) {
     fps: LIVING_FPS.includes(data?.fps) ? data.fps : 25,
     preloadPassages: livingQueueSizes.includes(data?.preloadPassages) ? data.preloadPassages : 4,
     mode: typeof data?.mode === 'string' && Object.hasOwn(livingModes, data.mode) ? data.mode : 'sync',
+    disabledSpeakers: Array.isArray(data?.disabledSpeakers) ? data.disabledSpeakers.filter(id => typeof id === 'string') : [],
     portraits: Array.isArray(data?.portraits) ? data.portraits : [] };
 }
 
@@ -64,13 +65,24 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   manage.setAttribute('aria-haspopup', 'dialog');
   let modal;
   const settings = element('div', 'sce-living-settings');
-  function section(title) {
+  const preferences = element('details', 'sce-living-options');
+  const summary = element('summary', '', 'Display and Playback');
+  const columns = element('div', 'sce-living-columns');
+  preferences.append(summary, columns);
+  settings.append(preferences);
+  preferences.addEventListener('toggle', () => {
+    const collapsed = !preferences.open;
+    if (!chatId || prefs.optionsCollapsed === collapsed) return;
+    prefs.optionsCollapsed = collapsed;
+    store();
+  });
+  function section(parent, title) {
     const group = element('section', 'sce-living-group');
     group.append(element('h3', '', title));
-    settings.append(group);
+    parent.append(group);
     return group;
   }
-  const display = section('Display'), playback = section('Playback'), portraits = section('Portraits');
+  const display = section(columns, 'Display'), playback = section(columns, 'Playback'), portraits = section(settings, 'Portraits');
   const flags = new Map();
   function checkbox(group, key, title) {
     const label = element('label', 'sce-check');
@@ -132,7 +144,9 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   }
   const browserStatus = reason => pickerStatus(browserHint, '.sce-browse', 'Browse your Lumiverse image library', reason);
   const generateStatus = reason => pickerStatus(generateHint, '.sce-generate', 'Review a portrait prompt in QuickGen', reason);
-  portraits.append(generateHint, browserHint, feedback, rows);
+  const speakerHint = 'Turn off a speaker to hide their portrait and skip animation. Their voice and saved image stay the same.';
+  const switchHint = element('div', 'sce-hint', speakerHint);
+  portraits.append(switchHint, generateHint, browserHint, feedback, rows);
   const footer = element('div', 'sce-actions');
   footer.append(element('span', 'sce-hint', 'Changes save automatically for this chat.'));
   button(footer, 'Done', () => closeSettings(), true);
@@ -157,7 +171,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     quickGen = livingQuickGen(ctx, generateStatus);
     browser = livingImageBrowser(ctx, browserStatus);
     syncSettings();
-    settings.querySelector('select, button, input')?.focus({ preventScroll: true });
+    summary.focus({ preventScroll: true });
   }
   function closeSettings(dismiss = true) {
     if (!modal) return;
@@ -382,7 +396,20 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       thumb.replaceChildren(image);
     }
     const options = element('div', 'sce-living-choice');
-    options.append(element('strong', '', person.name));
+    const name = element('label', 'sce-living-name');
+    const toggle = element('input', 'sce-living-switch');
+    toggle.type = 'checkbox';
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', 'Animate portrait for ' + person.name);
+    toggle.checked = !prefs.disabledSpeakers.includes(person.id);
+    toggle.addEventListener('change', () => {
+      prefs.disabledSpeakers = prefs.disabledSpeakers.filter(id => id !== person.id);
+      if (!toggle.checked) prefs.disabledSpeakers.push(person.id);
+      store();
+      if (assigned) rebuildStage(client);
+    });
+    name.append(element('strong', '', person.name), toggle);
+    options.append(name);
     const choose = element('div', 'sce-actions');
     if (person.role !== 'narrator') {
       const generateSlot = element('span', 'sce-browse-slot');
@@ -475,6 +502,8 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       if (busy === active || lifecycle.signal.aborted) return;
       busy = active;
       master.disable(!available || busy);
+      for (const toggle of rows.querySelectorAll('.sce-living-switch')) toggle.disabled = busy;
+      switchHint.textContent = busy ? 'Stop playback or pause replay and wait for rendering to finish to change speakers.' : speakerHint;
       masterHint.textContent = busy ? 'Living Cast is active. Stop playback or wait for it to finish before changing this setting.' : animationHint;
     }
     function updateVisibility() {
@@ -520,16 +549,28 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     operation?.abort(); operation = null; check.disabled = false;
     if (session) { session.destroy(); session = null; }
   }
+  const assignedPortraits = new Map();
+  function rebuildStage(client) {
+    session?.destroy();
+    session = null;
+    const active = new Map([...assignedPortraits].filter(([id]) => !prefs.disabledSpeakers.includes(id)));
+    if (!active.size) return;
+    try { session = createStage(client, active); }
+    catch { settingsNotice('Living Cast needs UI Panels permission and floating widget support.'); }
+  }
   function redraw() {
     teardown();
     info.textContent = feedback.textContent = '';
     master.set(prefs.enabled); master.disable(!available);
     masterHint.textContent = animationHint;
+    switchHint.textContent = speakerHint;
+    preferences.open = !prefs.optionsCollapsed;
     server.value = prefs.origin;
     manage.disabled = content.hidden = !available || !prefs.enabled;
     uploadButtons.clear();
+    assignedPortraits.clear();
     rows.replaceChildren();
-    const client = floatClient(prefs.origin), portraits = new Map();
+    const client = floatClient(prefs.origin);
     for (const [role, title] of [['main', 'Main characters'], ['npc', 'NPCs'], ['narrator', 'Narrator']]) {
       const people = roster.filter(person => person.role === role);
       if (!people.length) continue;
@@ -540,16 +581,15 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
           try { client.mediaUrl(entry.image, true); } catch { entry = null; }
         }
         if (!content.hidden) portraitRow(person, client, entry);
-        if (entry) portraits.set(person.id, { ...entry, name: person.name });
+        if (entry) assignedPortraits.set(person.id, { ...entry, name: person.name });
       }
     }
-    manage.textContent = 'Manage Living Cast' + (portraits.size ? ' · ' + portraits.size + (portraits.size === 1 ? ' portrait' : ' portraits') : '');
+    const count = assignedPortraits.size;
+    manage.textContent = 'Manage Living Cast' + (count ? ' · ' + count + (count === 1 ? ' portrait' : ' portraits') : '');
     if (content.hidden) { closeSettings(); return; }
     browserStatus(browserHint.textContent);
     generateStatus(generateHint.textContent);
-    if (!portraits.size) return;
-    try { session = createStage(client, portraits); }
-    catch { settingsNotice('Living Cast needs UI Panels permission and floating widget support.'); }
+    rebuildStage(client);
   }
   return {
     update(id, enabled, snapshot) {

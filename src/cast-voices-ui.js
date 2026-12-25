@@ -780,6 +780,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     if (decisionSummary && Boolean(playbackNotice) !== settings.showPlaybackSummaryInChat)
       showChatPlaybackNotice(settings.showPlaybackSummaryInChat ? decisionSummary.text : '', decisionSummary.message.id, true);
     fields.disabled = !editable;
+    playback?.setReplayChat(editable && settings.enabled ? chatId : undefined);
     living?.update(chatId, editable && settings.enabled, characters);
     settingsScope.textContent = settingsSource === 'card' ? 'TTS settings and the Voice Library are shared across chats for this card.'
       : 'TTS settings and the Voice Library are saved for this chat.';

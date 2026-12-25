@@ -1,4 +1,4 @@
-import { castVoiceWav, joinCastWavs } from './cast-voice-audio.js';
+import { castAttachmentId, castVoiceWav, joinCastWavs } from './cast-voice-audio.js';
 import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_DECISION_TEXT, castSpeechQuotes, inheritedCastNarrator, normalizeCastPreviewText, parseCastSpeech, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
 
 export async function castVoiceRequest(path, options) {
@@ -9,11 +9,58 @@ export async function castVoiceRequest(path, options) {
 }
 
 const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(response => response.json());
+const castVolume = value => Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : .8;
+const readVoiceSettings = signal => requestJson('/settings/voiceSettings', AbortSignal.any([signal, AbortSignal.timeout(5000)]))
+  .then(setting => setting.value).catch(() => null);
+
+// The inline player normally starts at full volume, independently of TTS.
+// Initialize it before play when possible, leaving the actual recording untouched.
+function observeCastVolume(ctx, chatId) {
+  const controller = new AbortController();
+  const initialized = new WeakMap();
+  let volume, pending;
+  function initialize(audio) {
+    const id = castAttachmentId(audio);
+    if (!id || !ctx.dom.getMessageId(audio)) return;
+    const previous = initialized.get(audio);
+    // A regenerated reply can reuse the element. Keep manual slider changes
+    // even on a source swap, and never reset volume on resume or seek.
+    if (previous?.id === id || audio.volume !== (previous?.volume ?? 1)) return;
+    if (volume === undefined) {
+      pending ??= readVoiceSettings(controller.signal).then(settings => {
+        if (!controller.signal.aborted && volume === undefined) setVolume(settings?.ttsVolume);
+      });
+      return;
+    }
+    initialized.set(audio, { id, volume });
+    try { audio.volume = volume; } catch { /* Some devices only support system volume. */ }
+  }
+  function scan() {
+    for (const audio of document.querySelectorAll('audio[src]')) initialize(audio);
+  }
+  function setVolume(value) {
+    volume = castVolume(value);
+    scan();
+  }
+  const onAudio = event => initialize(event.target);
+  document.addEventListener('loadstart', onAudio, true);
+  document.addEventListener('play', onAudio, true);
+  scan();
+  return {
+    chatId, setVolume,
+    destroy() {
+      controller.abort();
+      document.removeEventListener('loadstart', onAudio, true);
+      document.removeEventListener('play', onAudio, true);
+    },
+  };
+}
+
 const abortError = () => new DOMException('Playback stopped', 'AbortError');
 const rejectedVoice = /\b(?:unknown|invalid|unsupported|unrecognized)\s+voice\b|\bvoice(?:[_ -]id)?[_ -](?:not[_ -]found|does not exist)\b|\bvoice[^\n]{0,90}\b(?:not found|does not exist|is invalid|is not supported)\b/i;
 
 export function createCastVoicePlayback(ctx, { context, readMessage, decide, living, feedback, decisionFeedback }) {
-  let audioContext, session, confirmation;
+  let audioContext, session, confirmation, replay;
   const forwarded = new WeakSet();
   const AudioEngine = globalThis.AudioContext ?? globalThis.webkitAudioContext;
 
@@ -37,7 +84,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
     signal.throwIfAborted();
     const source = audioContext.createBufferSource(), gain = audioContext.createGain();
     source.buffer = buffer;
-    gain.gain.value = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : .8;
+    gain.gain.value = castVolume(volume);
     source.connect(gain).connect(audioContext.destination);
     await new Promise((resolve, reject) => {
       let finish;
@@ -101,8 +148,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
   async function run(job, ready, { automatic = false, preview, expectedContent } = {}) {
     const { chatId, messageId, button, controller, routing } = job;
     const signal = controller.signal;
-    const settingsPromise = requestJson('/settings/voiceSettings', AbortSignal.any([signal, AbortSignal.timeout(5000)]))
-      .then(setting => setting.value).catch(() => null);
+    const settingsPromise = readVoiceSettings(signal);
     const parts = [];
     try {
       const message = preview ? null : await readMessage(chatId, messageId, signal, automatic || !routing.profile.narrator);
@@ -114,6 +160,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
       }
       const hostSettings = await settingsPromise;
       signal.throwIfAborted();
+      if (!preview && replay?.chatId === chatId) replay.setVolume(hostSettings?.ttsVolume);
       if (automatic && (!hostSettings?.ttsEnabled || hostSettings.ttsAutoPlay)) return;
       let narrator;
       if (!preview && !routing.profile.narrator) {
@@ -296,6 +343,11 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
   document.addEventListener('click', click, true);
   const unsubscribe = ctx.tts.subscribe?.(speaking => { if (speaking && session) stop(); });
   return {
+    setReplayChat(chatId) {
+      if (replay?.chatId === chatId) return;
+      replay?.destroy();
+      replay = chatId ? observeCastVolume(ctx, chatId) : null;
+    },
     preview(routing, voice, text) {
       if (!AudioEngine) return Promise.reject(new Error('Audio preview is unavailable in this browser.'));
       return start(routing, { preview: { voice, text: normalizeCastPreviewText(text) || DEFAULT_CAST_PREVIEW_TEXT } });
@@ -315,6 +367,6 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
         (payload.message.content !== session.message.content || (payload.message.swipe_id ?? 0) !== session.message.swipe_id)) stop();
     },
     stop,
-    destroy() { document.removeEventListener('click', click, true); unsubscribe?.(); stop(); audioContext?.close().catch(() => {}); },
+    destroy() { document.removeEventListener('click', click, true); replay?.destroy(); unsubscribe?.(); stop(); audioContext?.close().catch(() => {}); },
   };
 }
