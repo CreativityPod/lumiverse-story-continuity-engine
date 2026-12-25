@@ -1,3 +1,4 @@
+import { castAttachmentId, castVoiceWav, joinCastWavs } from './cast-voice-audio.js';
 import { DEFAULT_CAST_PREVIEW_TEXT, MAX_CAST_DECISION_TEXT, castSpeechQuotes, inheritedCastNarrator, normalizeCastPreviewText, parseCastSpeech, planCastSpeech, readCastVoiceRef } from './cast-voices.js';
 
 export async function castVoiceRequest(path, options) {
@@ -8,11 +9,58 @@ export async function castVoiceRequest(path, options) {
 }
 
 const requestJson = (path, signal) => castVoiceRequest(path, { signal }).then(response => response.json());
+const castVolume = value => Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : .8;
+const readVoiceSettings = signal => requestJson('/settings/voiceSettings', AbortSignal.any([signal, AbortSignal.timeout(5000)]))
+  .then(setting => setting.value).catch(() => null);
+
+// The inline player normally starts at full volume, independently of TTS.
+// Initialize it before play when possible, leaving the actual recording untouched.
+function observeCastVolume(ctx, chatId) {
+  const controller = new AbortController();
+  const initialized = new WeakMap();
+  let volume, pending;
+  function initialize(audio) {
+    const id = castAttachmentId(audio);
+    if (!id || !ctx.dom.getMessageId(audio)) return;
+    const previous = initialized.get(audio);
+    // A regenerated reply can reuse the element. Keep manual slider changes
+    // even on a source swap, and never reset volume on resume or seek.
+    if (previous?.id === id || audio.volume !== (previous?.volume ?? 1)) return;
+    if (volume === undefined) {
+      pending ??= readVoiceSettings(controller.signal).then(settings => {
+        if (!controller.signal.aborted && volume === undefined) setVolume(settings?.ttsVolume);
+      });
+      return;
+    }
+    initialized.set(audio, { id, volume });
+    try { audio.volume = volume; } catch { /* Some devices only support system volume. */ }
+  }
+  function scan() {
+    for (const audio of document.querySelectorAll('audio[src]')) initialize(audio);
+  }
+  function setVolume(value) {
+    volume = castVolume(value);
+    scan();
+  }
+  const onAudio = event => initialize(event.target);
+  document.addEventListener('loadstart', onAudio, true);
+  document.addEventListener('play', onAudio, true);
+  scan();
+  return {
+    chatId, setVolume,
+    destroy() {
+      controller.abort();
+      document.removeEventListener('loadstart', onAudio, true);
+      document.removeEventListener('play', onAudio, true);
+    },
+  };
+}
+
 const abortError = () => new DOMException('Playback stopped', 'AbortError');
 const rejectedVoice = /\b(?:unknown|invalid|unsupported|unrecognized)\s+voice\b|\bvoice(?:[_ -]id)?[_ -](?:not[_ -]found|does not exist)\b|\bvoice[^\n]{0,90}\b(?:not found|does not exist|is invalid|is not supported)\b/i;
 
-export function createCastVoicePlayback(ctx, { context, readMessage, decide, feedback, decisionFeedback }) {
-  let audioContext, session, confirmation;
+export function createCastVoicePlayback(ctx, { context, readMessage, decide, living, feedback, decisionFeedback }) {
+  let audioContext, session, confirmation, replay;
   const forwarded = new WeakSet();
   const AudioEngine = globalThis.AudioContext ?? globalThis.webkitAudioContext;
 
@@ -32,18 +80,20 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
     return ready;
   }
 
-  async function playClip(blob, volume, signal) {
-    const buffer = await audioContext.decodeAudioData(await blob.arrayBuffer());
+  async function playClip(buffer, volume, signal, performanceTrack, turn) {
     signal.throwIfAborted();
     const source = audioContext.createBufferSource(), gain = audioContext.createGain();
     source.buffer = buffer;
-    gain.gain.value = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : .8;
+    gain.gain.value = castVolume(volume);
     source.connect(gain).connect(audioContext.destination);
     await new Promise((resolve, reject) => {
-      const abort = () => { source.stop(); reject(abortError()); };
-      source.onended = () => { signal.removeEventListener('abort', abort); source.disconnect(); gain.disconnect(); resolve(); };
+      let finish;
+      const abort = () => { finish?.(); source.stop(); reject(abortError()); };
+      source.onended = () => { finish?.(); signal.removeEventListener('abort', abort); source.disconnect(); gain.disconnect(); resolve(); };
       signal.addEventListener('abort', abort, { once: true });
-      source.start();
+      const startTime = audioContext.currentTime;
+      source.start(startTime);
+      finish = performanceTrack?.start(turn, audioContext, startTime);
     });
   }
 
@@ -98,8 +148,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
   async function run(job, ready, { automatic = false, preview, expectedContent } = {}) {
     const { chatId, messageId, button, controller, routing } = job;
     const signal = controller.signal;
-    const settingsPromise = requestJson('/settings/voiceSettings', AbortSignal.any([signal, AbortSignal.timeout(5000)]))
-      .then(setting => setting.value).catch(() => null);
+    const settingsPromise = readVoiceSettings(signal);
     const parts = [];
     try {
       const message = preview ? null : await readMessage(chatId, messageId, signal, automatic || !routing.profile.narrator);
@@ -111,6 +160,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       }
       const hostSettings = await settingsPromise;
       signal.throwIfAborted();
+      if (!preview && replay?.chatId === chatId) replay.setVolume(hostSettings?.ttsVolume);
       if (automatic && (!hostSettings?.ttsEnabled || hostSettings.ttsAutoPlay)) return;
       let narrator;
       if (!preview && !routing.profile.narrator) {
@@ -125,7 +175,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       const speechRules = hostSettings?.speechDetectionRules;
       const segments = preview ? null : parseCastSpeech(message.content, routing.characters, speechRules).segments;
       const validPlan = plan => plan.length > 0 && plan.length <= 80 && plan.every(item => item.text.length <= 5000);
-      const options = { ...routing, narrator, speechRules, segments };
+      const performanceTrack = preview ? null : living?.begin(signal);
+      const options = { ...routing, narrator, speechRules, segments, identifySpeakers: Boolean(performanceTrack) };
       let plan = preview ? [{ connectionId: routing.connection.id, model: routing.connection.modelOverride, ...preview }] : planCastSpeech(message.content, options);
       if (!validPlan(plan)) {
         if (routing.connection.modelOverride) throw new Error('No valid playback plan for the selected TTS model.');
@@ -169,27 +220,62 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
       if (plan.some(item => item.model && !item.voice)) throw new Error('Choose a voice for the selected TTS model.');
       const unavailableVoices = new Set();
       const prepare = item => synthesizeCastSegment(item, hostSettings?.ttsSpeed, signal, unavailableVoices)
-        .then(clip => ({ clip }), error => ({ error }));
-      let pending = prepare(plan[0]);
-      for (let i = 0; i < plan.length; i++) {
-        const { clip, error } = await pending;
+        .then(async clip => {
+          signal.throwIfAborted();
+          const buffer = await audioContext.decodeAudioData(await clip.arrayBuffer());
+          signal.throwIfAborted();
+          // Speech can buffer ahead even when the next animation must wait its turn.
+          const animate = () => performanceTrack?.prepare(item.speakerId, buffer);
+          // Lumiverse joins segments using the first input's stream parameters.
+          // Save the decoded samples so a 48 kHz voice after a 24 kHz narrator
+          // keeps its original duration and pitch. One clip needs no joining.
+          const recording = plan.length > 1 ? castVoiceWav(buffer) : clip;
+          return { recording, buffer, animate, turn: performanceTrack?.preloadNext ? animate() : undefined };
+        }).catch(error => ({ error }));
+      // Only one TTS request runs at a time. Animation capacity is independent.
+      const ahead = performanceTrack?.speechAhead ?? 1;
+      // Keep the portrait switch locked across gaps between live passages.
+      performanceTrack?.setGenerating(true);
+      const queue = [prepare(plan[0])];
+      let next = 1;
+      while (queue.length) {
+        const { recording, buffer, turn, animate, error } = await queue.shift();
         if (error) throw error;
         signal.throwIfAborted();
-        if (i + 1 < plan.length) pending = prepare(plan[i + 1]);
-        await playClip(clip, hostSettings?.ttsVolume, signal);
-        parts.push(clip);
+        while (queue.length < ahead && next < plan.length) {
+          const item = plan[next++];
+          const previous = queue.at(-1);
+          queue.push(previous ? previous.then(result =>
+            result.error || signal.aborted ? result : prepare(item)) : prepare(item));
+        }
+        await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await (turn ?? animate()));
+        parts.push(recording);
       }
+      performanceTrack?.setGenerating(false);
       if (preview) return;
-      const current = await readMessage(chatId, messageId, signal, true);
-      if (!current || current.content !== message.content || current.swipe_id !== message.swipe_id
-        || current.hasAudio !== message.hasAudio || current.audioId !== message.audioId) return;
-      signal.throwIfAborted();
-      const form = new FormData();
-      form.append('chatId', chatId);
-      form.append('messageId', messageId);
-      form.append('swipeId', String(message.swipe_id));
-      parts.forEach((part, index) => form.append('segment', part, `cast-${index}`));
-      await castVoiceRequest('/tts/save-message-audio', { method: 'POST', body: form, signal });
+      async function saveRecording(segments, filename) {
+        const current = await readMessage(chatId, messageId, signal, true);
+        if (!current || current.content !== message.content || current.swipe_id !== message.swipe_id
+          || current.hasAudio !== message.hasAudio || current.audioId !== message.audioId) return;
+        signal.throwIfAborted();
+        const form = new FormData();
+        form.append('chatId', chatId);
+        form.append('messageId', messageId);
+        form.append('swipeId', String(message.swipe_id));
+        if (filename) form.append('filename', filename);
+        segments.forEach((part, index) => form.append('segment', part, `cast-${index}`));
+        return castVoiceRequest('/tts/save-message-audio', { method: 'POST', body: form, signal });
+      }
+      let saved;
+      try { saved = await saveRecording(parts); }
+      catch (error) {
+        // Only this explicit pre-save rejection is safe to retry. Network errors
+        // may mean the server already replaced the attachment.
+        if (parts.length < 2 || !error.message?.startsWith('naive concat fallback only supports audio/mpeg segments')) throw error;
+        signal.throwIfAborted();
+        saved = await saveRecording([joinCastWavs(parts, audioContext.sampleRate)], `tts-${messageId}-swipe-${message.swipe_id}.wav`);
+      }
+      if (saved && performanceTrack) performanceTrack.save(message, await saved.json().catch(() => null));
     } catch (error) {
       if (!signal.aborted) {
         controller.abort();
@@ -257,6 +343,11 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
   document.addEventListener('click', click, true);
   const unsubscribe = ctx.tts.subscribe?.(speaking => { if (speaking && session) stop(); });
   return {
+    setReplayChat(chatId) {
+      if (replay?.chatId === chatId) return;
+      replay?.destroy();
+      replay = chatId ? observeCastVolume(ctx, chatId) : null;
+    },
     preview(routing, voice, text) {
       if (!AudioEngine) return Promise.reject(new Error('Audio preview is unavailable in this browser.'));
       return start(routing, { preview: { voice, text: normalizeCastPreviewText(text) || DEFAULT_CAST_PREVIEW_TEXT } });
@@ -276,6 +367,6 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, fee
         (payload.message.content !== session.message.content || (payload.message.swipe_id ?? 0) !== session.message.swipe_id)) stop();
     },
     stop,
-    destroy() { document.removeEventListener('click', click, true); unsubscribe?.(); stop(); audioContext?.close().catch(() => {}); },
+    destroy() { document.removeEventListener('click', click, true); replay?.destroy(); unsubscribe?.(); stop(); audioContext?.close().catch(() => {}); },
   };
 }

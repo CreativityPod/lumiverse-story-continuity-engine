@@ -1,3 +1,52 @@
+# 1.11.2
+
+- Connect Living Cast to ComfyUI on this device or a trusted LAN using **ComfyUI URL**. The default stays `http://127.0.0.1:8188`. SCE accepts private IPv4 addresses and loopback over HTTP or HTTPS.
+- Restore each server’s portrait assignments and expressions when switching back to its URL. Existing local assignments carry over automatically.
+
+# 1.11.1
+
+- Start saved message players in Cast Voices chats at the Lumiverse TTS volume, with or without Living Cast. Manual volume changes and mute still work.
+- Collapse **Display and Playback** together in **Manage Living Cast**. SCE remembers the choice per chat.
+- Switch individual speakers to audio only while keeping their portrait, expression and voice. Portrait controls remain available.
+
+# 1.11.0
+
+- Generate portraits for tracked main characters and NPCs through the optional QuickGen 0.2.0 review dialog. Review the physical description and ComfyUI settings, regenerate or confirm a crop in Manage Living Cast.
+
+# 1.10.5
+
+- Use ComfyUI’s `/api` routes for Living Cast and document installation through ComfyUI Manager.
+- Show **Preload queue size** and its compact numeric selector on one row.
+- Disable **Animate portraits on this device** during Living Cast generation and playback. Stop live playback or pause saved replay to change the setting once rendering is idle.
+
+# 1.10.4
+
+- Place **Manage Living Cast** directly below **Living Cast** and above **TTS settings**. The button stays visible when collapsed and shows the portrait count even when animation is off.
+- Set **Preload queue size** to 2–6 future speech passages per chat. The default is 4. SCE still makes one speech request at a time and prepares at most two animations at once.
+
+# 1.10.3
+
+- Reuse an existing ComfyUI portrait in **Manage Living Cast → Saved Portraits**. Choose a thumbnail and select **Use portrait** to assign the original file without cropping or uploading. Requires the updated ComfyUI-LivingCast project with `/livingcast/portraits`.
+
+# 1.10.2
+
+- Fix slow, low-pitched or accelerated saved speech when narration and dialogue use different audio sample rates. Cast Voices and Living Cast now save multi-part replies using the same samples used during live playback.
+- Existing attachments stay unchanged. Use **Regenerate Audio** once on affected replies to replace them.
+
+# 1.10.1
+
+- Frame Living Cast portraits with a movable, resizable square and a live preview. **Upload** opens a local file and **Use portrait** saves a 512 × 512 PNG to ComfyUI.
+- Select generated or non-generated images with Image Browser 0.1.10 or later. A disabled **Image Browser** button explains how to enable the picker. No new SCE permissions are required.
+
+# 1.10.0
+
+- Add optional Living Cast portraits for Cast Voices, including tracked NPCs and the narrator. Configure the local ComfyUI connection, portrait size and expressions per chat in this browser.
+- Use ComfyUI-LivingCast render API v1 for new animations. Send speech directly without retaining a WAV, show render progress and request cancellation only for the current job. Save output paths so animations can replay after job links expire or ComfyUI restarts.
+- Manage portrait assignments, expressions, gallery display and frame rate in **Manage Living Cast**. Choose Synchronized, Audio first or Cached only playback and control animation preloading and rendering progress.
+- Let Living Cast prepare the character after a narrator passage early. With preloading enabled, SCE can submit the next job while ComfyUI renders the previous one.
+- Preserve speaker identity when two people share a voice and synchronize silent FLOAT clips with live and saved message audio.
+- Keep video on the ComfyUI machine. Use audio immediately on request or when rendering fails. Existing audio-only chats remain unchanged by default.
+
 # 1.9.3
 
 - Add **Save Library** and **Load Library** for reusable voice selections. Review exact ID matches, missing voices and unverified custom IDs before merging or replacing selections. Preserve assigned voices and role defaults.

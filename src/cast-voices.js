@@ -272,10 +272,11 @@ export function castSpeechQuotes(segments) {
   return segments.filter(({ action, quoteIndex }) => action === 'speech' && quoteIndex !== undefined);
 }
 
-export function planCastSpeech(content, { characters, profile, voices, connection, speechRules, narrator, segments }) {
+export function planCastSpeech(content, { characters, profile, voices, connection, speechRules, narrator, segments, identifySpeakers = false }) {
   const defaults = castVoiceDefaults(profile, voices, connection, characters);
   if (!connection?.id && !defaults.main && !Object.keys(profile.assignments).length) return [];
   const output = [];
+  const leads = identifySpeakers ? characters.filter(person => person.role === 'main') : [];
   for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
     const selectedVoice = speaker?.id && Object.hasOwn(profile.assignments, speaker.id)
       ? profile.assignments[speaker.id] : defaults.npcMatches.get(speaker?.id);
@@ -286,10 +287,13 @@ export function planCastSpeech(content, { characters, profile, voices, connectio
     const connectionId = inherited?.connectionId ?? connection?.id;
     const model = inherited || !voice ? undefined : connection?.modelOverride;
     const parameters = inherited?.parameters;
+    // A shared fallback voice must never cause two faces to share a clip.
+    const speakerId = !identifySpeakers ? undefined : action === 'narration' ? '@narrator'
+      : speaker?.id ?? (!speaker && leads.length === 1 ? leads[0].id : null);
     const last = output.at(-1);
-    if (last?.voice === voice && last.connectionId === connectionId && last.model === model && last.parameters === parameters
+    if (last && last.speakerId === speakerId && last.voice === voice && last.connectionId === connectionId && last.model === model && last.parameters === parameters
       && last.fallbackVoice === fallbackVoice && last.text.length + text.length < 3500) last.text += ` ${text}`;
-    else output.push({ voice, text, ...(connectionId ? { connectionId } : {}), ...(model ? { model } : {}), ...(parameters ? { parameters } : {}),
+    else output.push({ voice, text, ...(identifySpeakers ? { speakerId } : {}), ...(connectionId ? { connectionId } : {}), ...(model ? { model } : {}), ...(parameters ? { parameters } : {}),
       ...(fallbackVoice !== undefined ? { fallbackVoice } : {}) });
   }
   return output;
