@@ -18,7 +18,10 @@ export function createLivingPlayer(stage, client, notice) {
   let video, ahead;
   function matches(turn, card) {
     if (!card || !(turn.videoPath || turn.filename)) return false;
-    if (turn.videoPath && turn.origin !== client.origin) return false;
+    // Older filename-only timelines predate LAN support and have no origin.
+    if (turn.videoPath || turn.origin) {
+      if (turn.origin !== client.origin) return false;
+    } else if (!client.loopback) return false;
     return turn.image === card.dataset.image && turn.emotion === card.dataset.emotion;
   }
   function preloadSaved(turn) {

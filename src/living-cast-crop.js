@@ -95,7 +95,7 @@ export function portraitCrop(bitmap, { element, button, cancel, save, regenerate
       await save(blob);
     } catch (error) {
       if (signal.aborted) return;
-      status.textContent = error.message + ' Check the local ComfyUI connection and try again.';
+      status.textContent = error.message + ' Check the ComfyUI connection and try again.';
       if (retry) retry.disabled = false;
       use.disabled = reset.disabled = slider.disabled = false;
     }

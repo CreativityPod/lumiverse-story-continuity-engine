@@ -1,3 +1,8 @@
+# 1.11.2
+
+- Connect Living Cast to ComfyUI on this device or a trusted LAN using **ComfyUI URL**. The default stays `http://127.0.0.1:8188`. SCE accepts private IPv4 addresses and loopback over HTTP or HTTPS.
+- Restore each server’s portrait assignments and expressions when switching back to its URL. Existing local assignments carry over automatically.
+
 # 1.11.1
 
 - Start saved message players in Cast Voices chats at the Lumiverse TTS volume, with or without Living Cast. Manual volume changes and mute still work.

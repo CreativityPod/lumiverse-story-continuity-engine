@@ -1,6 +1,6 @@
 import { castVoiceWav } from './cast-voice-audio.js';
 
-// The browser talks only to the ComfyUI instance on this device. Never forward
+// The browser talks directly to the selected local or LAN ComfyUI. Never forward
 // Lumiverse credentials, arbitrary graph JSON, chat text or names to the renderer.
 export const FLOAT_EMOTIONS = ['none', 'angry', 'disgust', 'fear', 'happy', 'neutral', 'sad', 'surprise'];
 export const LIVING_FPS = [10, 12, 15, 20, 25];
@@ -21,11 +21,24 @@ export function floatWait(ms, signal) {
   });
 }
 
+const floatLoopback = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// HTTP(S) URL parsing normalizes IPv4 literals to four decimal octets.
+// Check the full hostname so a domain beginning with a private IP cannot pass.
+function privateFloatIPv4(hostname) {
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return false;
+  const [first, second] = hostname.split('.').map(Number);
+  return first === 10 || (first === 172 && second >= 16 && second <= 31)
+    || (first === 192 && second === 168);
+}
+
 export function floatOrigin(value) {
-  const url = new URL(value);
-  if (!['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  let url;
+  try { url = new URL(value); } catch { /* Show the same guidance for malformed addresses. */ }
+  if (!url || !['http:', 'https:'].includes(url.protocol)
+    || (!floatLoopback.has(url.hostname) && !privateFloatIPv4(url.hostname))
     || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
-    throw new Error('Use a local ComfyUI address such as http://127.0.0.1:8188');
+    throw new Error('Enter an HTTP or HTTPS URL for localhost or a private LAN IP address, with an optional port and no path.');
   }
   return url.origin;
 }
@@ -190,5 +203,5 @@ export function floatClient(address) {
       if (!terminal) void request(path, AbortSignal.timeout(5000), { method: 'DELETE' }).catch(() => {});
     }
   }
-  return { check, portrait, savedPortraits, render, mediaUrl, origin };
+  return { check, portrait, savedPortraits, render, mediaUrl, origin, loopback: floatLoopback.has(new URL(origin).hostname) };
 }

@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.11.1** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.11.2** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.11.1.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.11.2.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
@@ -98,15 +98,23 @@ Imports are limited to 4 MiB and 512 unique voice IDs. They affect only the curr
 
 ## Living Cast
 
-Living Cast is optional. It animates assigned speakers during Cast Voices playback using a **local** ComfyUI server. Speakers without a portrait, including an unassigned narrator, stay audio only. SCE still saves the usual message audio to Lumiverse. Video never goes to the Lumiverse server.
+Living Cast is optional. It animates assigned speakers during Cast Voices playback using ComfyUI on this device or a trusted LAN. Your browser sends portraits and speech directly to the selected ComfyUI server. Speakers without a portrait stay audio only. SCE still saves the usual message audio to Lumiverse.
 
 ### Setup
 
-1. Use Lumiverse over HTTPS or localhost in a modern browser on the **same computer as ComfyUI**. Enable Cast Voices, grant **Media** and **UI Panels**, then open **Story Continuity → Cast Voices → Living Cast**. Enable **Animate portraits on this device**.
-2. Open **ComfyUI Manager**, search for **LivingCast** (package ID `comfyui-livingcast`), and install or update it. Restart ComfyUI. For a manual installation, use the [ComfyUI-LivingCast repository](https://github.com/CreativityPod/ComfyUI-LivingCast). No workflow file is required. For separate browser origins, add the exact option shown in the drawer to your ComfyUI launch command and restart ComfyUI. For example, if you open Lumiverse at `https://stories.example/chat`, use `--enable-cors-header https://stories.example`. Include a non-default port when present. Use a trusted origin only. Keep ComfyUI bound to loopback and avoid wildcard CORS. This grants the named site access to ComfyUI's API.
-3. Enter the local ComfyUI address (default `http://127.0.0.1:8188`). Grant browser local network access if prompted. **Check connection** checks `/api/livingcast/info` without sending audio or generating media. Results appear in these settings only. If blocked, check ComfyUI's origin setting and the host's connection and media policies.
+1. Open Lumiverse over HTTPS or localhost in a modern browser. Enable Cast Voices, grant **Media** and **UI Panels**, then open **Story Continuity → Cast Voices → Living Cast**. Enable **Animate portraits on this device**.
+2. Open **ComfyUI Manager**, search for **LivingCast** (package ID `comfyui-livingcast`), and install or update it. Restart ComfyUI. For a manual installation, use the [ComfyUI-LivingCast repository](https://github.com/CreativityPod/ComfyUI-LivingCast). No workflow file is required. If Lumiverse and ComfyUI have different origins, add the exact `--enable-cors-header` option shown in the drawer to your ComfyUI launch command and restart ComfyUI. Use only your trusted Lumiverse origin, including its port. Avoid wildcard CORS.
+3. Set **ComfyUI URL**. Keep `http://127.0.0.1:8188` for this device. For another computer, see **LAN setup** below. Select **Check connection** and grant local network access if prompted. This checks `/api/livingcast/info` without sending speech or generating media.
 4. Select **Manage Living Cast** below **Living Cast** and above **TTS settings**. The button stays visible when the section is collapsed. It becomes available when Cast Voices and **Animate portraits on this device** are on. Choose **Saved Portraits** to reuse an image, or crop a new one with **Generate**, **Upload** or **Image Browser**. Select **Use portrait** to confirm. **From speech** lets FLOAT infer that speaker’s expression. You can also choose a fixed expression per portrait.
 5. Use the reply speaker icon to start or stop a performance. Use the saved message audio player for replay, pause, speed and seeking where available.
+
+### LAN setup
+
+Use the ComfyUI computer’s private IPv4 address, for example `https://10.0.1.25:8188`. The server must listen on that address. For example, if its LAN address is `10.0.1.25`, the [ComfyUI launch option](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/cli_args.py) `--listen 127.0.0.1,10.0.1.25` enables both local and LAN access. Restrict access to trusted devices using your firewall. Keep ComfyUI off the public internet. CORS alone does not restrict network access.
+
+SCE accepts HTTP and HTTPS for `localhost`, `127.0.0.1`, `[::1]` and the [private IPv4 ranges](https://www.rfc-editor.org/rfc/rfc1918.html) `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. Enter the address and optional port without credentials or a path. Public IPs and other hostnames are rejected. For LAN use, prefer HTTPS with a certificate your browser trusts. HTTP sends speech and images unencrypted and some browsers [block HTTP requests from HTTPS pages](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Mixed_content).
+
+SCE remembers portrait assignments and expressions separately for each server address in this chat. The protocol, host and port identify a server. Switching back restores that server’s assignments. Files stay on the original server. Use the original URL for saved animation replay.
 
 ### Manage Living Cast
 
@@ -124,7 +132,7 @@ Review the visible physical details from the selected character and edit the pro
 
 The crop editor accepts PNG, JPEG and WebP images up to 16 MB. Drag the square to move it, drag a corner to resize it, or tap the image to center the square there. Use **Crop size** for finer control. With the square focused, use the arrow keys to move it and + or − to resize. Hold Shift for larger steps. **Reset** restores the largest centered square.
 
-Check the live preview and leave enough room around the face. Selections below 512 pixels may look soft. **Use portrait** sends only the finished 512 × 512 PNG to local ComfyUI. Transparent areas get a dark background. The original stays unchanged. **Cancel** keeps the existing portrait and expression. Replacing a portrait preserves the expression.
+Check the live preview and leave enough room around the face. Selections below 512 pixels may look soft. **Use portrait** sends only the finished 512 × 512 PNG to the selected ComfyUI server. Transparent areas get a dark background. The original stays unchanged. **Cancel** keeps the existing portrait and expression. Replacing a portrait preserves the expression.
 
 **Display** controls portrait size, names, speaker highlighting and automatic scrolling. You can show only the active speaker or hide the gallery when idle. Portrait size affects the gallery only.
 
@@ -142,7 +150,7 @@ Turning preloading off disables the dropdown and keeps its saved value. SCE stil
 
 ### Storage and limits
 
-- ComfyUI keeps portraits under `input/LivingCast/portraits/` and silent MP4s under `output/LivingCast/dialogue/`. SCE sends speech to the local render API with `embed_audio` and `keep_uploaded_audio` off. Removing a portrait unassigns it. It leaves files on disk. Manage those directories manually when the files are no longer needed. ComfyUI may retain additional temporary files and history.
+- ComfyUI keeps portraits under `input/LivingCast/portraits/` and silent MP4s under `output/LivingCast/dialogue/`. SCE sends speech to the selected server’s render API with `embed_audio` and `keep_uploaded_audio` off. Removing a portrait unassigns it. It leaves files on disk. Manage those directories manually when the files are no longer needed. ComfyUI may retain additional temporary files and history.
 - Per-chat settings, file references and saved audio timelines live in this browser profile under this Lumiverse origin. Clearing site data or switching devices loses those references. No video bytes are stored in browser databases. Use the same browser profile and ComfyUI library to replay animations.
 - For next-day replay, update LivingCast in ComfyUI Manager, restart ComfyUI and select **Check connection** to verify saved replay support. Keep ComfyUI running at the same address when you play saved audio. New animations can replay after a restart or history cleanup as long as their MP4s remain in place. Missing clips, changed portraits or expressions, and expired links from older versions fall back to stills with saved audio.
 - Passages over 30 seconds use stills. If rendering fails or takes over 90 seconds, playback continues with audio. **Audio now** or **Skip render** skips further animation work for this reply. Other ComfyUI jobs are left alone.

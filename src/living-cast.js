@@ -26,6 +26,7 @@ function livingPrefs(chatId) {
     preloadPassages: livingQueueSizes.includes(data?.preloadPassages) ? data.preloadPassages : 4,
     mode: typeof data?.mode === 'string' && Object.hasOwn(livingModes, data.mode) ? data.mode : 'sync',
     disabledSpeakers: Array.isArray(data?.disabledSpeakers) ? data.disabledSpeakers.filter(id => typeof id === 'string') : [],
+    otherPortraits: data?.otherPortraits && typeof data.otherPortraits === 'object' ? data.otherPortraits : {},
     portraits: Array.isArray(data?.portraits) ? data.portraits : [] };
 }
 
@@ -36,15 +37,15 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
 
   let chatId, available = false, roster = [], characters = [], prefs = livingPrefs(null), currentKey, session, operation;
   const master = control('switch', body, 'Animate portraits on this device', false, {}, value => change({ enabled: value }));
-  const animationHint = 'Crop a new portrait around one face or reuse a saved portrait for each speaker. Local ComfyUI keeps portraits and silent clips. Speech is sent for rendering without saving a WAV.';
+  const animationHint = 'Crop a portrait around one face or reuse a saved portrait for each speaker. The selected ComfyUI server receives speech for rendering and keeps portraits and silent clips.';
   const masterHint = element('div', 'sce-hint', animationHint);
   body.append(masterHint);
   const content = element('div', 'sce-details-body');
   const server = element('input', 'sce-control');
   server.type = 'url';
-  server.setAttribute('aria-label', 'Local ComfyUI URL');
-  const label = element('label', 'sce-field', 'Local ComfyUI URL');
-  label.append(server);
+  server.setAttribute('aria-label', 'ComfyUI URL');
+  const label = element('label', 'sce-field', 'ComfyUI URL');
+  label.append(server, element('span', 'sce-hint', 'Supports localhost and private LAN IP addresses.'));
   content.append(label);
   const actions = element('div', 'sce-actions');
   content.append(actions);
@@ -205,11 +206,26 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   }
   server.addEventListener('change', applyServer);
   function applyServer() {
+    let origin;
     try {
-      const origin = floatOrigin(server.value.trim());
-      if (origin !== prefs.origin) change({ origin, portraits: [] });
-      return true;
-    } catch (error) { info.textContent = error.message; return false; }
+      origin = floatOrigin(server.value.trim());
+    } catch (error) {
+      operation?.abort();
+      server.setAttribute('aria-invalid', 'true');
+      info.textContent = error.message + ' Still using ' + prefs.origin + '.';
+      return false;
+    }
+    if (server.hasAttribute('aria-invalid')) info.textContent = '';
+    server.removeAttribute('aria-invalid');
+    server.value = origin;
+    if (origin === prefs.origin) return true;
+    // Keep the active list in its original slot for existing installations.
+    const otherPortraits = { ...prefs.otherPortraits };
+    const portraits = otherPortraits[origin];
+    delete otherPortraits[origin];
+    if (prefs.portraits.length) otherPortraits[prefs.origin] = prefs.portraits;
+    change({ origin, portraits: Array.isArray(portraits) ? portraits : [], otherPortraits });
+    return true;
   }
   function settingsNotice(text) {
     info.textContent = feedback.textContent = text;
@@ -224,7 +240,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       const result = await task(floatClient(prefs.origin), controller.signal);
       if (!controller.signal.aborted) output.textContent = result;
     } catch (error) {
-      if (!controller.signal.aborted) output.textContent = error.message + ' Check the local URL, browser permissions and ComfyUI origin.';
+      if (!controller.signal.aborted) output.textContent = error.message + ' Check the ComfyUI URL, listening address, CORS and browser network permissions.';
     } finally {
       if (operation === controller) { operation = null; check.disabled = false; }
     }
@@ -438,7 +454,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     choose.append(slot);
     const saved = button(choose, 'Saved Portraits', () => openSavedPortraits(person, assigned, saved, client));
     saved.setAttribute('aria-label', 'Saved Portraits for ' + person.name);
-    saved.title = 'Reuse a portrait saved in local ComfyUI';
+    saved.title = 'Reuse a portrait saved on the selected ComfyUI server';
     if (assigned) {
       const remove = button(choose, 'Remove', () => assign(person.id));
       remove.title = 'Remove this portrait assignment';
@@ -565,6 +581,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     masterHint.textContent = animationHint;
     switchHint.textContent = speakerHint;
     preferences.open = !prefs.optionsCollapsed;
+    server.removeAttribute('aria-invalid');
     server.value = prefs.origin;
     manage.disabled = content.hidden = !available || !prefs.enabled;
     uploadButtons.clear();

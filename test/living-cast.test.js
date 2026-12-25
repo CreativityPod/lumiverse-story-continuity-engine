@@ -36,10 +36,34 @@ test('mono PCM is derived from the same decoded samples that drive the player', 
   assert.deepEqual([44, 46, 48, 50].map(pos => bytes.readInt16LE(pos)), [-32768, 32767, 8192, 0]);
 });
 
-test('only loopback endpoints and managed media paths are accepted', async () => {
-  for (const url of ['https://other.test', 'http://127.0.0.1@other.test', 'http://localhost:81/path', 'ftp://localhost']) {
-    assert.throws(() => floatOrigin(url));
+test('ComfyUI accepts loopback and all three private IPv4 ranges over HTTP and HTTPS', () => {
+  for (const host of ['localhost', '127.0.0.1', '[::1]', '10.0.0.0', '10.255.255.255',
+    '172.16.0.0', '172.20.5.10', '172.31.255.255', '192.168.0.0', '192.168.255.255']) {
+    for (const protocol of ['http', 'https']) {
+      const origin = protocol + '://' + host + ':8188';
+      assert.equal(floatOrigin(origin + '/'), origin);
+    }
   }
+  assert.equal(floatOrigin('https://10.1.2.3:443/'), 'https://10.1.2.3');
+  assert.equal(floatOrigin('http://LOCALHOST:8188/'), 'http://localhost:8188');
+});
+
+test('ComfyUI rejects public and ambiguous destinations before making a request', t => {
+  const requests = t.mock.method(globalThis, 'fetch', assert.fail);
+  for (const host of ['9.255.255.255', '11.0.0.0', '172.15.255.255', '172.32.0.0', '192.167.255.255',
+    '192.169.0.0', '0.0.0.0', '169.254.0.1', '100.64.0.1', '8.8.8.8', '134744072', '0x08080808',
+    '10.0.0.256', 'localhost.example.com', '192.168.1.10.example.com', 'comfy.local', 'comfy',
+    '[2001:db8::1]', '[fd00::1]', '[::ffff:192.168.1.1]', '10.0.1.1@other.test', 'user:pass@10.0.1.1']) {
+    assert.throws(() => floatClient('http://' + host + ':8188'), /private LAN/, host);
+  }
+  for (const url of ['https://other.test', 'http://127.0.0.1@other.test', 'http://localhost:81/path',
+    'ftp://localhost', 'http://10.0.0.1?test=1', 'https://172.16.0.1/#a', '192.168.0.1:8188', '']) {
+    assert.throws(() => floatOrigin(url), /private LAN/, url);
+  }
+  assert.equal(requests.mock.callCount(), 0);
+});
+
+test('only managed media paths are accepted', async () => {
   const service = floatClient(endpoint);
   assert.throws(() => service.mediaUrl('../private.mp4'));
   assert.equal(new URL(service.mediaUrl(image, true)).searchParams.get('type'), 'input');
@@ -51,7 +75,8 @@ const jobPath = n => '/api/livingcast/jobs/' + jobId(n);
 const storedPath = 'LivingCast/dialogue/livingcast_' + 'd'.repeat(32) + '_00001.mp4';
 const info = () => Response.json({ version: 1, render: true, node: 'LivingCastApi' });
 
-test('one portrait upload, multipart speech, status polling, validated cache hits and expired job replacement', async t => {
+for (const endpoint of ['http://127.0.0.1:8188', 'https://10.10.1.5:8188'])
+test('portrait upload, speech, polling, cache hits and expired job replacement on ' + endpoint, async t => {
   browser(t);
   const client = floatClient(endpoint);
   let jobs = 0, checks = 0, uploads = 0, missing = false;
@@ -395,10 +420,18 @@ test('completed turns preload the API video, save its origin and never replay on
   card.append(document.createElement('small'));
   window.requestAnimationFrame = () => 1;
   window.cancelAnimationFrame = () => {};
-  const replay = createLivingPlayer({ cards: new Map([['ada', card]]) }, floatClient('http://localhost:9000'), assert.fail);
-  const stop = replay.follow({}, saved.turns, () => ({ time: 0, paused: true, rate: 1 }));
-  assert.equal(card.querySelector('video'), null);
-  stop();
+  for (const address of ['http://localhost:9000', 'https://172.16.0.10:8188']) {
+    const other = floatClient(address);
+    const replay = createLivingPlayer({ cards: new Map([['ada', card]]) }, other, assert.fail);
+    const clock = () => ({ time: 0, paused: true, rate: 1 });
+    replay.follow({}, saved.turns, clock);
+    assert.equal(card.querySelector('video'), null);
+    if (!other.loopback) {
+      replay.follow({}, [{ speakerId: 'ada', image, emotion: 'none', filename, start: 0, duration: 1 }], clock);
+      assert.equal(card.querySelector('video'), null);
+    }
+    replay.stop();
+  }
 });
 
 test('cached only uses the selected FPS and never submits speech on cache misses', async t => {

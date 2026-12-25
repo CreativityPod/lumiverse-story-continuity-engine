@@ -1634,7 +1634,8 @@ test('Living Cast switch reveals connection controls after Lumiverse releases de
     assert(manage.disabled);
     assert(!manage.closest('[hidden]'));
     living.open = true;
-    const url = get('Local ComfyUI URL');
+    const url = get('ComfyUI URL');
+    assert.match(url.parentElement.textContent, /Supports localhost and private LAN IP addresses/);
     assert(url.closest('[hidden]'));
     switcher.click();
     assert(switcher.checked);
@@ -1665,6 +1666,82 @@ test('Living Cast switch reveals connection controls after Lumiverse releases de
     h.status({ canUseCastVoices: true, castVoices: { enabled: false } });
     assert(manage.disabled);
     assert(!modal.root.isConnected);
+  } finally { h.restore(); }
+});
+
+test('Living Cast restores separate local and LAN assignments across restarts and rejects invalid changes', async t => {
+  const key = 'sce:living:settings:chat';
+  const local = 'http://127.0.0.1:8188', lan = 'https://172.25.1.10:8188';
+  const original = { id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' };
+  const remote = { ...original, image: 'b'.repeat(64) + '.jpg', emotion: 'none' };
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push(url);
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    if (url === lan + '/api/livingcast/info') return Response.json({ version: 1, render: true, video_path: true });
+    if (url === lan + '/api/livingcast/portraits') return Response.json({ portraits: [remote.image] });
+    assert.fail(url);
+  });
+  const get = name => document.querySelector('[aria-label="' + name + '"]');
+  const start = saved => {
+    const h = mountHarness(false, {
+      connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+    }, () => window.localStorage.setItem(key, JSON.stringify(saved)));
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    return h;
+  };
+  const prefs = () => JSON.parse(window.localStorage.getItem(key));
+  const setServer = value => {
+    const input = get('ComfyUI URL');
+    input.value = value;
+    input.dispatchEvent(new window.Event('change'));
+  };
+  const verify = (origin, portrait) => {
+    assert.equal(prefs().origin, origin);
+    assert.deepEqual(prefs().portraits, [portrait]);
+    assert.equal(new URL(document.querySelector('.sce-living-gallery img').src).origin, origin);
+  };
+  let h = start({ origin: local, enabled: true, portraits: [original] });
+  try {
+    setServer('https://8.8.8.8:8188');
+    h.button('Check connection').click();
+    assert.match(document.querySelector('main').textContent, /Enter an HTTP or HTTPS URL/);
+    assert.equal(get('ComfyUI URL').getAttribute('aria-invalid'), 'true');
+    assert.deepEqual(requests, []);
+    verify(local, original);
+    setServer(lan + '/');
+    assert(!get('ComfyUI URL').hasAttribute('aria-invalid'));
+    assert.equal(get('ComfyUI URL').value, lan);
+    assert(!document.querySelector('.sce-living-gallery'));
+    h.button('Check connection').click();
+    await waitForCast(() => document.body.textContent.includes('Living Cast is ready for saved replay.'));
+    get('Manage Living Cast').click();
+    get('Saved Portraits for Ada').click();
+    await waitForCast(() => document.querySelector('.sce-saved-grid img'));
+    const thumbnail = document.querySelector('.sce-saved-grid img');
+    assert.equal(new URL(thumbnail.src).origin, lan);
+    thumbnail.dispatchEvent(new window.Event('load'));
+    thumbnail.click();
+    h.button('Use portrait').click();
+    h.button('Done').click();
+    verify(lan, remote);
+    const saved = prefs();
+    h.restore();
+    h = start(saved);
+    verify(lan, remote);
+    setServer(local);
+    verify(local, original);
+    setServer(lan);
+    verify(lan, remote);
+    get('Manage Living Cast').click();
+    get('Remove portrait for Ada').click();
+    h.button('Done').click();
+    setServer(local);
+    verify(local, original);
+    setServer(lan);
+    assert.deepEqual(prefs().portraits, []);
+    assert.deepEqual(requests, [lan + '/api/livingcast/info', lan + '/api/livingcast/portraits']);
   } finally { h.restore(); }
 });
 
