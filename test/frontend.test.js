@@ -2414,7 +2414,8 @@ test('Living Cast reviews only the selected appearance and preserves the crop th
     assert.equal(data.chatId, 'chat');
     const result = h.events.get('quick_gen:portrait:result');
     result({ ...base, ...data, status: 'opened' });
-    const selected = { ...base, ...data, status: 'selected', imageId: 'portrait', editedPrompt: 'Short curls' };
+    const reference = { imageId: 'chosen-ref', connectionId: 'comfy', workflowId: 'portrait', prompt: 'Preserve curls' };
+    const selected = { ...base, ...data, status: 'selected', imageId: 'portrait', editedPrompt: 'Short curls', reference };
     result({ ...selected, chatId: 'other' });
     result({ ...selected, requestId: 'old' });
     result(selected);
@@ -2423,6 +2424,7 @@ test('Living Cast reviews only the selected appearance and preserves the crop th
     h.button('Regenerate').click();
     const retry = events.at(-1).data;
     assert.equal(retry.editedPrompt, 'Short curls');
+    assert.deepEqual(retry.reference, reference);
     assert.notEqual(retry.requestId, data.requestId);
     result({ ...base, ...retry, status: 'cancelled' });
     await waitForCast(() => !h.button('Use portrait').disabled);
@@ -2430,9 +2432,12 @@ test('Living Cast reviews only the selected appearance and preserves the crop th
     h.button('Use portrait').click();
     await waitForCast(() => generate());
     assert.equal(JSON.parse(window.localStorage.getItem(key)).portraits[0].id, 'npc:mira');
+    assert.doesNotMatch(window.localStorage.getItem(key), /chosen-ref|Preserve curls/);
     assert.equal(uploads, 1);
     generate().click();
     const pending = events.at(-1).data;
+    assert.equal(pending.reference, undefined);
+    assert.equal(pending.editedPrompt, undefined);
     h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
     assert.ok(events.some(e => e.name === 'quick_gen:portrait:cancel' && e.data.requestId === pending.requestId));
     result({ ...selected, ...pending });

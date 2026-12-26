@@ -354,13 +354,12 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       if (current.loading || signal.aborted) return;
       current.loading = true;
       try {
-        let file = localFile;
+        let file = localFile, result;
         if (generated) {
           feedback.textContent = 'Opening QuickGen…';
           review.prompt = livingPortraitPrompt(characters.find(char => char.id === person.id));
-          const result = await quickGen.pick(signal, review);
+          result = await quickGen.pick(signal, review);
           file = result?.file;
-          if (result) review.editedPrompt = result.editedPrompt;
         } else if (!file) {
           feedback.textContent = 'Opening Image Browser…';
           file = await browser.pick(signal);
@@ -384,6 +383,12 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
             usePortrait(person, assigned, image);
           },
         });
+        // Commit both drafts only when the new crop can replace the old one.
+        if (result) {
+          review.editedPrompt = result.editedPrompt;
+          if (result.reference) review.reference = result.reference;
+          else delete review.reference;
+        }
         bitmapController?.abort();
         bitmapController = next;
         (current.editor ?? settings).replaceWith(editor);

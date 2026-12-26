@@ -1,3 +1,7 @@
+# 1.11.3
+
+- Restore the selected Image Browser reference and separate prompt edits when regenerating a Living Cast portrait with QuickGen 0.3.0. The reference stays in memory for the current portrait session.
+
 # 1.11.2
 
 - Connect Living Cast to ComfyUI on this device or a trusted LAN using **ComfyUI URL**. The default stays `http://127.0.0.1:8188`. SCE accepts private IPv4 addresses and loopback over HTTP or HTTPS.

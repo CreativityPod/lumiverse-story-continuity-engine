@@ -104,7 +104,14 @@ function livingPicker(ctx, onChange, { provider, prefix, name, missing, update, 
         throw new Error('Choose an image up to 16 MB.');
       }
       const file = await response.blob();
-      return provider === 'image_browser' ? file : { file, editedPrompt: result.editedPrompt };
+      if (provider === 'image_browser') return file;
+      const review = { editedPrompt: result.editedPrompt };
+      const ref = result.reference;
+      if (ref && typeof ref.imageId === 'string' && /^[\w-]{1,256}$/.test(ref.imageId)
+        && typeof ref.prompt === 'string' && typeof ref.connectionId === 'string' && typeof ref.workflowId === 'string') {
+        review.reference = { imageId: ref.imageId, prompt: ref.prompt, connectionId: ref.connectionId, workflowId: ref.workflowId };
+      }
+      return { file, ...review };
     },
     destroy() {
       pending?.cancel();
