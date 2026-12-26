@@ -1,10 +1,10 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.11.3** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Persistent character and world state for any character card. Version **1.11.4** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.11.3.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
+1. Extract `release/Story_Continuity_Engine_v1.11.4.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
 2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
 3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
 4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
@@ -126,7 +126,9 @@ The speaker switches and **Animate portraits on this device** are temporarily di
 
 **Generate** opens a separate QuickGen review above Manage Living Cast for a main character or NPC. Enable QuickGen 0.2.0 or later and grant it **Image Generation**. Save a ComfyUI image workflow with a positive prompt mapping in Lumiverse ImgGen. No change to your Active Main Preset is needed.
 
-For a **reference portrait**, use QuickGen 0.3.0 or later and a workflow with a mapped initial image (`init_image`). Grant **Images** to both QuickGen and Image Browser. In QuickGen, select **Image Browser** below **Negative prompt**, choose one image and confirm **Use image**. The positive prompt switches to an editable instruction to preserve the person's appearance. You can generate even if the character has no tracked physical description. **Clear** restores your character prompt. **Regenerate** reopens the same reference and edits until you finish or cancel this portrait.
+For a **reference portrait**, use QuickGen 0.3.0 or later and a workflow with a mapped initial image (`init_image`). Grant **Images** to both QuickGen and Image Browser. In QuickGen, select **Image Browser** below **Negative prompt**, choose one image and confirm **Use image**. The positive prompt switches to an editable instruction to preserve the person's appearance. You can generate even if the character has no tracked physical description. **Clear** removes the override and restores the character prompt if no Load Image input remains selected. **Regenerate** reopens the same reference and edits until you finish or cancel this portrait.
+
+With QuickGen 0.3.1 or later, select a ComfyUI file in **Workflow fields** using a **Load Image** dropdown or its gallery button. The portrait prompt switches to the reference draft when a file is selected, including a workflow default. QuickGen remembers the filename with the workflow. Check it before generating for another character.
 
 Review the visible physical details from the selected character and edit the prompt, composition, negative prompt, workflow and custom fields. Enter a description if SCE has no appearance details. **Generate image** saves the original in Lumiverse and opens the same crop editor as Upload. **Regenerate** reopens the review with your edits. Cancelling that review keeps the previous crop. Only **Use portrait** uploads the crop to Living Cast and changes the assignment. Cancelling does not delete generated originals from Lumiverse.
 

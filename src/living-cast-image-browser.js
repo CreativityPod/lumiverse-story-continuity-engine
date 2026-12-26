@@ -107,9 +107,12 @@ function livingPicker(ctx, onChange, { provider, prefix, name, missing, update, 
       if (provider === 'image_browser') return file;
       const review = { editedPrompt: result.editedPrompt };
       const ref = result.reference;
-      if (ref && typeof ref.imageId === 'string' && /^[\w-]{1,256}$/.test(ref.imageId)
+      // A ComfyUI Load Image selection lives in QuickGen's workflow fields.
+      // Only an Image Browser override carries a Lumiverse source ID.
+      if (ref && (ref.imageId === undefined || (typeof ref.imageId === 'string' && /^[\w-]{1,256}$/.test(ref.imageId)))
         && typeof ref.prompt === 'string' && typeof ref.connectionId === 'string' && typeof ref.workflowId === 'string') {
-        review.reference = { imageId: ref.imageId, prompt: ref.prompt, connectionId: ref.connectionId, workflowId: ref.workflowId };
+        review.reference = { prompt: ref.prompt, connectionId: ref.connectionId, workflowId: ref.workflowId };
+        if (ref.imageId) review.reference.imageId = ref.imageId;
       }
       return { file, ...review };
     },

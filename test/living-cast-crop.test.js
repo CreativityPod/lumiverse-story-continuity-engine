@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { portraitSquare, resizePortrait, decodePortrait } from '../src/living-cast-crop.js';
-import { livingImageBrowser } from '../src/living-cast-image-browser.js';
+import { livingImageBrowser, livingQuickGen } from '../src/living-cast-image-browser.js';
 
 test('crop stays inside the original and each corner anchors its opposite', () => {
   assert.deepEqual(portraitSquare(1200, 800, 500, -20, 960), { x: 400, y: 0, side: 800 });
@@ -51,4 +51,27 @@ test('picker matches requests, rejects external references, cancels and releases
   assert.equal(requests.at(-1).name, 'image_browser:picker:cancel');
   picker.destroy();
   assert.equal(listeners.size, 0);
+});
+
+test('QuickGen can return an edited reference prompt without a library image ID', async t => {
+  const listeners = new Map();
+  let request;
+  const picker = livingQuickGen({ events: {
+    on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name); },
+    emit(name, data) { request = data; },
+  } }, () => {});
+  t.after(() => picker.destroy());
+  const base = { version: 1, provider: 'quick_gen', requesters: ['story_continuity_engine'] };
+  listeners.get('quick_gen:portrait:availability')({ ...base, available: true });
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, '/api/v1/images/generated');
+    return new Response('image');
+  });
+  const reference = { prompt: 'Keep the freckles', connectionId: 'local', workflowId: 'portrait' };
+  const pending = picker.pick(new AbortController().signal, { chatId: 'chat' });
+  listeners.get('quick_gen:portrait:result')({ ...base, ...request, status: 'selected', imageId: 'generated',
+    reference: { ...reference, filename: 'ignored.png' }, editedPrompt: 'Character draft' });
+  const result = await pending;
+  assert.deepEqual(result.reference, reference);
+  assert.equal(result.editedPrompt, 'Character draft');
 });

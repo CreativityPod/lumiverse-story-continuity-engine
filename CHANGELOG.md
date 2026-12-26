@@ -1,3 +1,7 @@
+# 1.11.4
+
+- Keep reference prompt edits on Regenerate for portraits using QuickGen 0.3.1's ComfyUI Load Image controls, even without an Image Browser override.
+
 # 1.11.3
 
 - Restore the selected Image Browser reference and separate prompt edits when regenerating a Living Cast portrait with QuickGen 0.3.0. The reference stays in memory for the current portrait session.
