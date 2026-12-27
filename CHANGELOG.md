@@ -1,3 +1,16 @@
+# 1.11.5
+
+- Open **Manage Living Cast** from the gear beside the floating widget title, including during playback.
+- Shortened the README to cover installation, the first chat, optional features and common tracking fixes.
+
+# 1.11.4
+
+- Keep reference prompt edits on Regenerate for portraits using QuickGen 0.3.1's ComfyUI Load Image controls, even without an Image Browser override.
+
+# 1.11.3
+
+- Restore the selected Image Browser reference and separate prompt edits when regenerating a Living Cast portrait with QuickGen 0.3.0. The reference stays in memory for the current portrait session.
+
 # 1.11.2
 
 - Connect Living Cast to ComfyUI on this device or a trusted LAN using **ComfyUI URL**. The default stays `http://127.0.0.1:8188`. SCE accepts private IPv4 addresses and loopback over HTTP or HTTPS.

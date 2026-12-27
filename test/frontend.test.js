@@ -1745,6 +1745,53 @@ test('Living Cast restores separate local and LAN assignments across restarts an
   } finally { h.restore(); }
 });
 
+test('Living Cast gear opens the same settings as the drawer and restores focus after a widget rebuild', async t => {
+  mockCastAudio(t);
+  const h = mountHarness(false, {
+    connections: { list: async () => [] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem('sce:living:settings:chat', JSON.stringify({
+    enabled: true, origin: 'http://127.0.0.1:8188', size: 144, portraits: [{ id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'none' }],
+  })));
+  const gear = () => document.querySelector('.sce-living-stage header button[aria-label="Manage Living Cast"]');
+  let modal, opened = 0;
+  h.ctx.ui.showModal = ({ title }) => {
+    assert.equal(title, 'Manage Living Cast');
+    opened++;
+    const root = document.createElement('div');
+    document.body.append(root);
+    let close;
+    modal = { root, onDismiss(fn) { close = fn; }, dismiss() { root.remove(); close(); } };
+    return modal;
+  };
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    const drawer = document.querySelector('main [aria-label="Manage Living Cast"]');
+    const original = gear();
+    assert.equal(original.previousElementSibling.textContent, 'Living Cast');
+    assert.equal(original.title, 'Manage Living Cast');
+    assert.equal(original.getAttribute('aria-haspopup'), 'dialog');
+    assert(original.querySelector('svg[aria-hidden=true]'));
+    assert(document.querySelector('.sce-living-stage header .sce-button').hidden);
+    original.click();
+    assert.equal(h.activated(), 0);
+    const settings = modal.root.querySelector('.sce-living-settings');
+    assert(settings.contains(document.activeElement));
+    drawer.click();
+    assert.equal(opened, 1);
+    const emotion = settings.querySelector('[aria-label="FLOAT expression for Ada"]');
+    emotion.value = 'happy';
+    emotion.dispatchEvent(new window.Event('change'));
+    assert(!original.isConnected);
+    h.button('Done').click();
+    assert.equal(document.activeElement, gear());
+    drawer.click();
+    assert(modal.root.contains(settings));
+    modal.dismiss();
+    assert.equal(document.activeElement, drawer);
+  } finally { h.restore(); }
+});
+
 test('Living Cast connection checks leave the gallery and playback status alone', async t => {
   mockCastAudio(t);
   const h = mountHarness(false, {
@@ -2305,6 +2352,15 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     const toggle = get('Animate portraits on this device');
     assert(toggle.disabled, 'locked while rendering before speech');
     assert(!manage.disabled);
+    const gear = stage.querySelector('.sce-living-gear');
+    const renderButton = stage.querySelector('header .sce-button');
+    assert.equal(renderButton.textContent, 'Audio now');
+    assert(!renderButton.hidden);
+    gear.click();
+    assert(get('Animate portrait for Ada').disabled);
+    h.button('Done').click();
+    assert.equal(document.activeElement, gear);
+    assert(!renderButton.hidden);
     finishFirst();
     await waitForCast(() => sources.length === 1);
     assert(toggle.disabled, 'locked during playback');
@@ -2313,7 +2369,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert.deepEqual(sizes, [], 'rendering and speaking keep the same widget size');
     assert.equal(stage.querySelectorAll('figure:not([hidden])').length, 1);
     assert.equal(jobs.length, preload ? 2 : 1);
-    manage.click();
+    gear.click();
     assert.equal(get('Frame rate').value, '15');
     assert.equal(get('Preload queue size').value, '6');
     assert(get('Animate portrait for Ada').disabled);
@@ -2414,7 +2470,8 @@ test('Living Cast reviews only the selected appearance and preserves the crop th
     assert.equal(data.chatId, 'chat');
     const result = h.events.get('quick_gen:portrait:result');
     result({ ...base, ...data, status: 'opened' });
-    const selected = { ...base, ...data, status: 'selected', imageId: 'portrait', editedPrompt: 'Short curls' };
+    const reference = { imageId: 'chosen-ref', connectionId: 'comfy', workflowId: 'portrait', prompt: 'Preserve curls' };
+    const selected = { ...base, ...data, status: 'selected', imageId: 'portrait', editedPrompt: 'Short curls', reference };
     result({ ...selected, chatId: 'other' });
     result({ ...selected, requestId: 'old' });
     result(selected);
@@ -2423,6 +2480,7 @@ test('Living Cast reviews only the selected appearance and preserves the crop th
     h.button('Regenerate').click();
     const retry = events.at(-1).data;
     assert.equal(retry.editedPrompt, 'Short curls');
+    assert.deepEqual(retry.reference, reference);
     assert.notEqual(retry.requestId, data.requestId);
     result({ ...base, ...retry, status: 'cancelled' });
     await waitForCast(() => !h.button('Use portrait').disabled);
@@ -2430,9 +2488,12 @@ test('Living Cast reviews only the selected appearance and preserves the crop th
     h.button('Use portrait').click();
     await waitForCast(() => generate());
     assert.equal(JSON.parse(window.localStorage.getItem(key)).portraits[0].id, 'npc:mira');
+    assert.doesNotMatch(window.localStorage.getItem(key), /chosen-ref|Preserve curls/);
     assert.equal(uploads, 1);
     generate().click();
     const pending = events.at(-1).data;
+    assert.equal(pending.reference, undefined);
+    assert.equal(pending.editedPrompt, undefined);
     h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
     assert.ok(events.some(e => e.name === 'quick_gen:portrait:cancel' && e.data.requestId === pending.requestId));
     result({ ...selected, ...pending });

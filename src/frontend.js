@@ -101,6 +101,10 @@ export function setup(ctx) {
     .sce-living-thumb img{width:100%;height:54px;object-fit:cover}
     .sce-living-stage{box-sizing:border-box;display:flex;flex-direction:column;height:100%;width:100%;padding:0 6px 6px;background:var(--lumiverse-bg,#191c23);color:var(--lumiverse-text,#eee);border:1px solid var(--lumiverse-border,#353848);box-shadow:0 6px 24px #0003;border-radius:16px;overflow:hidden;font-size:.8rem}
     .sce-living-stage header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;align-content:center;flex:0 0 50px;padding:0 2px;column-gap:3px;cursor:grab}
+    .sce-living-title{display:flex;align-items:center;min-width:0;gap:2px}
+    .sce-living-gear{display:grid;place-items:center;flex:none;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--lumiverse-text-muted,#aab1c0);cursor:pointer}
+    .sce-living-gear:hover,.sce-living-gear:focus-visible{background:var(--lumiverse-fill-subtle,#8882);color:var(--lumiverse-primary,#a78bfa)}
+    .sce-living-gear:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
     .sce-living-stage header strong{font-size:.75rem;font-weight:600}
     .sce-living-stage header strong,.sce-living-messages span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .sce-living-stage header .sce-button{padding:3px 4px;font-size:.68rem;line-height:1.3;white-space:nowrap}

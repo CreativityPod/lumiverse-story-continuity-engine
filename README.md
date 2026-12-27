@@ -1,192 +1,178 @@
 # Story Continuity Engine
 
-Persistent character and world state for any character card. Version **1.11.2** is a separate Lumiverse Spindle extension with its own **Story Continuity** drawer, backend storage, and `story_continuity.*` chat variables.
+Story Continuity Engine (SCE) helps Lumiverse remember what changes during a roleplay. If a character lends you a coat, SCE can track who has it, where you are and how much story time has passed. It brings relevant details into the next reply.
+
+[Install](#install) · [First chat](#start-your-first-chat) · [Drawer guide](#story-continuity-drawer) · [Cast Voices](#cast-voices) · [Living Cast](#living-cast) · [ImageGen](#imagegen)
 
 ## Install
 
-1. Extract `release/Story_Continuity_Engine_v1.11.2.zip` into your Lumiverse `data/extensions` directory. The archive contains the top-level `lumiverse-story-continuity-engine/` folder with `spindle.json` and ready-to-run `dist` entries. Use Lumiverse's local extension discovery/reload workflow for that installation.
-2. Grant **generation**, **interceptor**, **chat_mutation**, **characters**, and **chats**. These support quiet tracker calls, prompt injection, chat-variable mirrors, and card/chat reads. Grant **world_books** to include enabled constant entries from attached lorebooks and **ui_panels** for the floating widget. This extension does not modify character cards or lorebooks.
-3. Open an ordinary character chat. Choose **Import Saved Setup** or **Create From Character Card** beneath the opening message, or use the matching controls in the **Story Continuity** drawer. A new chat is recommended for the first run.
-4. Optionally select a tracker connection and structured-output mode. Changes save automatically. Without a connection selection, the host's default connection is used.
+1. In Lumiverse **1.1.6 or later**, open **Extensions → Add Extension**. Under **Install from Source**, paste the repository URL and install it.
 
-Built entries are included; installation does not require npm or the development dependencies. Core tracking uses the Lumiverse extension APIs. Optional Jev retrieval requires a host exposing the Decision API (`decisions-v1`); it is off by default and falls back to local selection when unavailable. A public repository has not been created or published.
+   ```text
+   https://github.com/CreativityPod/lumiverse-story-continuity-engine
+   ```
 
-## How it works
+2. Enable **Story Continuity Engine**. Grant `generation`, `interceptor`, `chat_mutation`, `characters` and `chats` for tracking. Add `world_books` to include constant lorebook entries and `ui_panels` for floating widgets.
 
-1. **Set up the chat.** Choose **Create From Character Card** to build a starting snapshot from the cards, selected opening, and enabled constant lore entries when permitted, or choose **Import Saved Setup** to reuse one. When creating from a card, the engine preserves established details and fills gaps in the starting date, time, weather, and outfits for model-controlled characters. **Fill missing scene details** also allows minor grooming, mood, and atmosphere. Unspecified profile facts such as age and gender stay `Unknown`.
-2. **Track the story.** After each eligible assistant turn, a background model call updates character profiles and appearance, outfits and items, relationships, places, objectives, and the fictional clock. The tracker preserves established facts until the story changes them. You retain control of your character’s actions and internal state.
-3. **Carry continuity forward.** The engine saves validated changes as a checkpoint and adds relevant saved details to the next roleplay prompt. If a tracker response is partly invalid, the engine can save valid changes and flag unresolved fields in the drawer.
+If you have the release ZIP, extract it into Lumiverse’s `data/extensions/` folder and choose **Add Extension → Import Local**. If you don’t see **Add Extension**, ask your server administrator to install SCE.
 
-Named deadlines are saved against the fictional clock. The engine shows current countdown readings even when the story date or time is unresolved. An exact current story clock and a current reading can establish the due time. Later readings update the countdown while the due time stays fixed. On a relative calendar such as Day 2, an exact elapsed hour also reduces a previously reported 47-hour countdown to 46 hours. A new end-of-turn reading starts a new relative calculation. Retry Incomplete Tracking preserves the accepted scene clock when repairing only a deadline. Private tracker diagnostics show the last reported reading, its source turn when available, and the clock or elapsed time used for the calculation. Public deadlines use the same month/day and AM/PM format as the current scene in the drawer. Active deadlines carry across scene changes in the roleplay prompt. Use **Reprocess Latest Turn** to pick up a missed reading in the latest eligible turn.
+## Start your first chat
 
-For image generation, use `{{getchatvar::story_continuity.visual_text_v1}}` to supply observable scene details. See the [ImageGen setup guide](IMGGEN.md) and [tracking architecture](ARCHITECTURE.md) for more detail.
+1. Open a new character chat. Under the opening message, choose **Create From Character Card**.
+2. Open the **Story Continuity** drawer directly or through the floating book icon. When you see **Story continuity is current**, check **Continuity snapshot** for the starting scene and cast.
+3. Chat as usual. SCE updates the story after each assistant reply using your default model connection. To choose another, open **Tracker settings → Connection settings → Tracker connection**.
 
-Profile creation uses the selected card variants and group scenario. A source section that appears to have been skipped is flagged for review in the drawer. Refresh Card Profiles stages extraction and history replay before replacing a working setup. On an unchanged opening, revised date, time, or weather needs evidence from an edited source.
+Tracking makes additional model requests that may count toward your usage. The model can receive private story details that are hidden from the snapshot.
 
-Turn updates include consecutive player messages and the recorded group speaker. Hidden drafts are excluded. Replacement swipes use the checkpoint before their target. The engine keeps completed objectives and closed deadlines in saved history, with a limit of 12 active records in each collection and the existing overall state-size limit.
+## Story Continuity drawer
 
-### Optional Jev-assisted retrieval
+The status at the top shows whether SCE is ready, updating or needs attention. **Revision** and **Last revised** show the saved version and when it changed. Open the sections below to look up a control by its name.
 
-Jev can bring additional saved characters, relationships, places, and objectives into roleplay prompts and tracker updates. It sends saved story state, including private details, and recent turn text to the configured Decision model. It only selects records. Core tracking uses local selection by default and falls back to it when Jev is unavailable.
+<details>
+<summary><strong>Saved setup</strong> — Start from a card or reuse a starting scene</summary>
 
-To enable Jev, use a Lumiverse host with the Decision API (`decisions-v1`), configure a Decision connection, and grant the extension **decisions** permission. In **Tracker settings → Connection settings**, set **Context retrieval** to **Jev-assisted selection** and choose a Decision connection or keep the default. [Retrieval details](ARCHITECTURE.md#jev-assisted-context-retrieval)
+| Control | What it does |
+| --- | --- |
+| **Create From Character Card** | Builds the cast and opening scene from the card, greeting and available lore. SCE fills gaps in the date, time, weather and character outfits. |
+| **Fill missing scene details** | Also lets the model add minor grooming details, mood and atmosphere. |
+| **Export Initial Setup** | Saves the original scene and private profiles as JSON. Later turns stay in the chat. Use **Download JSON File** if the browser offers it. |
+| **Import Setup — Choose File** | Loads that JSON in a fresh chat before your first message. The same action is called **Import Saved Setup** under the greeting. |
+| **Begin Story** | Generates an opening from the imported setup. |
+| **Show error details** · **Retry Setup** | Check why setup stopped, correct the problem and try again. |
 
-## Drawer and widget
+</details>
 
-The drawer uses Lumiverse native switches, selects, numeric inputs, checkbox, and badge when available; older hosts get themed HTML controls. Advanced and private sections use persistent details elements so mounted controls survive collapsing.
+<details>
+<summary><strong>Tracker settings</strong> — Control updates, model choice and context</summary>
 
-Deleting a chat automatically removes its tracking profile, including saved state, checkpoints and diagnostics, and clears that chat from the drawer. Removal starts immediately even when tracking is still running; a final cleanup after pending work prevents an already-started storage write from restoring the file. **Clean Unused Tracking Files** can remove older leftovers, for chats the host confirms are gone under the recorded owner. Opening a live chat establishes ownership for older tracking files. Cleanup retains files whose owner cannot be verified.
+| Control | What it does |
+| --- | --- |
+| **Tracking enabled** | Turns automatic story tracking on or off. |
+| **Show Widget** | Shows the floating book shortcut. Amber means setup, blue means updating, green means ready and red means attention. Requires **UI Panels**. |
+| **Connection settings → Tracker connection** | Chooses the model connection that reads each turn and updates the story. Leave it on **Active default connection** to follow Lumiverse. |
+| **Context retrieval** | **Local selection** finds relevant saved details on its own. **Jev-assisted selection** asks a Decision model to pick additional details for chat and tracking. |
+| **Retrieval Decision connection** | Chooses the model for Jev. It receives recent text and saved story details, including private information. Requires **Decisions** permission. |
+| **Advanced settings → Structured output mode** | Start with **Auto**. You can select a JSON Schema format for OpenAI or Google, **Anthropic Tool**, or **Plain JSON (prompt only)** for other models. |
+| **Maximum tracker output tokens** | Caps each update at 16,384 tokens by default. Raise it if updates get cut short. |
+| **Tracker timeout in seconds** | Sets how long SCE waits for an update (5–300 seconds). |
 
-- **Tracking enabled**, **Show Widget**, tracker connection, output mode, output budget, and timeout save automatically. Use **Refresh Connections** to reload the available connections.
-- Startup **Import Saved Setup** / **Create From Character Card** choices beneath the opening message, with matching drawer actions and running setup stages/elapsed time. Failure details remain in the drawer; inline controls show the available profile or paused status and offer **Retry Setup**. While a file picker or setup request is pending, both actions are disabled to avoid duplicate choices.
-- An observable snapshot of the world, characters/NPCs, public relationships, and recurring places.
-- **Fill Missing Age / Gender** extracts only missing age/gender from saved card sources. It leaves known values, scenes, identity prose and other tracking intact. It does not reread newly edited card definitions; use Refresh Card Profiles for a deliberate full refresh.
-- **Show Private Tracker State** explicitly reveals full state including profiles, secrets, knowledge, intentions, and objectives.
-- **Reprocess Latest Turn** reruns the latest eligible turn against its preceding checkpoint.
-- **Retry Incomplete Tracking** corrects unresolved components in the earliest partial checkpoint, preserving its accepted values before replaying later turns as needed.
-- **Refresh Card Profiles** rebuilds a native baseline from the edited card and reconciles selected history. For an imported setup, it fills missing stable profile fields from that setup's saved sources while preserving its recorded scene and existing facts. Card edits are flagged before this action; opening edits/swipes rebuild native baselines automatically.
-- **Clean Unused Tracking Files** scans only this extension's files, requires a second click to delete, and verifies candidates again. Malformed or unprovable files are retained.
-- Action buttons dim and disable while their request is pending. They become available again when the request finishes, subject to the current chat's tracking and generation status.
-- When **Show Widget** is enabled, the draggable, edge-snapping floating icon appears in an eligible chat as soon as its settings are available, including before a snapshot exists. It opens the drawer and reflects waiting for setup, generation, readiness or attention. It follows chat navigation, disappears on Home, respects reduced-motion preferences, and defers specialized cards to Date Simulator. Missing UI panels permission does not prevent tracking.
-- The widget matches Image Browser's **48 × 48** footprint and **32 × 32** artwork. A purple/indigo/cyan book with a gold bookmark stays colorful in every state; its small indicator is amber for setup, cyan while processing, green when ready and rose with an exclamation mark for attention. Keyboard focus remains visible and reduced-motion settings disable the indicator pulse and hover transition.
+</details>
 
-“Private” means omitted from ordinary replies and the default snapshot. The model receives private state, the user can inspect it, and Lumiverse's prompt inspection can show the injected block. It is not encryption. The tracker is instructed to classify private facts correctly, but extraction accuracy still depends on the selected model.
+**Cast Voices** adds [spoken dialogue](#cast-voices) and [animated portraits](#living-cast). Both are optional.
+
+**Continuity snapshot** shows the current time, weather, location, deadlines, character appearances, belongings, public relationships and places. With Cast Voices on, use the voice menu beside a character to override their default voice for this chat.
+
+### Actions
+
+| When you want to… | Choose |
+| --- | --- |
+| See a newly added tracker or Decision connection | **Refresh Connections** |
+| Recheck a detail missed in the latest reply | **Reprocess Latest Turn** |
+| Repair a partial update while keeping accepted details | **Retry Incomplete Tracking**. SCE may replay later turns. |
+| Rebuild profiles after editing a character card | **Refresh Card Profiles** |
+| Fill only unknown ages or genders from saved card details | **Fill Missing Age / Gender** |
+| Find leftover tracking files for deleted chats | **Clean Unused Tracking Files**. Review the count, then confirm deletion. |
+
+**Private tracker state** can reveal spoilers. Turn on **Show Private Tracker State** to inspect secrets, intentions and objectives. Open **Tracker diagnostics and response excerpt** to investigate a failed update.
 
 ## Cast Voices
 
-Cast Voices reads assistant replies aloud using separate voices for narration, the main character, and NPCs.
+Set up text-to-speech (TTS) in Lumiverse and grant SCE **Media** permission. Turn on **Use Cast Voices in this chat**, choose a **TTS connection** under **TTS settings**, then open **Voice library** to enable voices.
 
-1. Enable text-to-speech (TTS) in Lumiverse, set up a TTS connection, and grant SCE **Media** permission.
-2. In the Story Continuity drawer, open **Cast Voices** and enable **Use Cast Voices in this chat**.
-3. Under **TTS settings**, select a connection. Keep **Default model** to follow the connection’s current model, or select a specific model for this card. Switching connections resets this choice to **Default model**.
-4. Open **Voice library** to preview and enable voices or add a custom voice ID. Then set the defaults for each role.
+Click the speaker on a reply to generate or stop speech. Use the message player to replay it. **Regenerate Audio** replaces the recording for the selected reply.
 
-| Role | Voice and model |
+**Auto-play Cast Voices** reads new replies automatically. Turn off Lumiverse’s **Auto-play responses** first to avoid hearing replies twice.
+
+<details>
+<summary><strong>TTS settings</strong> — Choose voice defaults and identify speakers</summary>
+
+| Control | What it does |
 | --- | --- |
-| Narrator | **Follow Lumiverse narrator** uses the chat or global narrator’s voice and model. |
-| Main character | **Use connection default** uses the connection’s voice and model, even with an empty library. Choose a library voice to use the card’s selected model. |
-| NPCs | Leave **Default NPC voice** unset to inherit the main character’s voice and model. **Voice Library Match** selects voices by recorded gender and uses the main character default if no match is available. |
+| **TTS model** · **Refresh models** | Follow the connection’s **Default model** or select a specific one. Refresh reloads available models. |
+| **Default narrator voice** | Follows the Lumiverse narrator unless you choose a library voice. |
+| **Default main character voice** | **Use connection default** follows the connection’s voice and model. A library voice uses your selected TTS model. |
+| **Default NPC voice** | Inherit the main voice, pick one voice or use **Voice Library Match** to match enabled voices by tracked gender. |
+| **Speaker detection** | **Local** identifies speakers from the reply. **Local + Decision** also sends the reply and cast names to the **Speaker Decision connection**. Requires **Decisions** permission for model assistance. |
+| **Show playback summary in chat** | Shows how many quotes the Decision model matched and how many used local detection. |
 
-Individual assignments in **Continuity snapshot** override role defaults. Both individual assignments and **Voice Library Match** use the card’s selected model.
+</details>
 
-**Playback**
+<details>
+<summary><strong>Voice library</strong> — Preview, enable and transfer voices</summary>
 
-Select the speaker icon on a reply to generate or regenerate audio for that swipe. Use the message player to replay saved audio. Before enabling **Auto-play Cast Voices**, turn off Lumiverse’s **Auto-play responses** and interact with the chat once to allow browser audio.
+| Control | What it does |
+| --- | --- |
+| **Search voices** · **Enabled only** · **Refresh voices** | Find voices, filter to your selections or reload the provider’s catalog. |
+| **Preview text** · **Reset to default** | Enter a sample line or restore the original. Click a voice’s speaker icon to hear it. Check the box to make it available for assignments. |
+| **Add by voice ID** | Enter a provider’s custom ID and select **Add voice**. |
+| **Save Library** | Exports enabled voice IDs and details as JSON. Recordings and character assignments stay separate. |
+| **Load Library** | Review missing voices and unverified IDs. **Merge** adds to your selections. **Replace** keeps only imported selections. Confirm with **Load Voices**. |
 
-With Cast Voices enabled, saved message players start at the Lumiverse TTS volume. This works with existing recordings and with Living Cast on or off. You can adjust the player volume or mute it without changing the recording.
+Chats using the same card share TTS settings and the voice library. Individual voice assignments and auto-play are specific to each chat.
 
-When a reply has multiple passages, SCE saves them at the same sample rate so narration and dialogue keep their live pitch and timing. If an older recording sounds slow or unusually high or low, select the reply’s speaker icon and confirm **Regenerate Audio** once. This replaces the saved recording for that swipe. Download the old audio first if you want to keep it.
-
-**Speaker detection**
-
-SCE identifies speakers locally by default. For additional help, grant SCE **Decisions** permission and choose **Local + Decision** under **TTS settings → Speaker detection**. SCE sends the cleaned reply and tracked cast names to the Decision connection in one request. It falls back to local detection for uncertain matches, failed requests, or timeouts after three seconds. Unattributed dialogue uses the main character default.
-
-**Saved settings**
-
-Chats on the same card share TTS settings and the Voice Library. You can enable Cast Voices, turn on auto-play, and assign individual voices separately for each chat.
-
-Each card or group chat stores up to 16 connection and model combinations. Switching back restores the library, role defaults, and that chat’s assignments. If a selected model becomes unavailable, playback pauses until it returns or you choose another model.
-
-### Reuse a Voice Library
-
-1. In **Cast Voices → Voice library**, select **Save Library** to export enabled voice IDs, voice details, provider, and model as JSON. The file excludes audio, credentials, character data, assignments, and role defaults.
-2. In the destination library, select **Load Library** and choose the file. SCE checks exact, case-sensitive IDs against the live catalog. Use **Refresh voices** if the catalog is unavailable.
-3. Review **Missing voices**. SCE skips duplicates and missing IDs by default. Unverified custom IDs are optional and may fail during playback. SCE warns you if the model differs and asks for confirmation if the provider differs.
-4. Keep **Merge** to add voices or choose **Replace** to enable only imported voices. Select **Load Voices**. If no IDs qualify, the library stays unchanged.
-
-Imports are limited to 4 MiB and 512 unique voice IDs. They affect only the current connection and model. Assignments and role defaults stay intact, but **Voice Library Match** may select different NPC voices.
+</details>
 
 ## Living Cast
 
-Living Cast is optional. It animates assigned speakers during Cast Voices playback using ComfyUI on this device or a trusted LAN. Your browser sends portraits and speech directly to the selected ComfyUI server. Speakers without a portrait stay audio only. SCE still saves the usual message audio to Lumiverse.
+Living Cast animates portraits during Cast Voices playback. Use a trusted ComfyUI server because your browser sends it portraits and speech.
 
-### Setup
+1. Enable Cast Voices and grant **UI Panels**. Install [ComfyUI-LivingCast](https://github.com/CreativityPod/ComfyUI-LivingCast) through ComfyUI Manager and restart ComfyUI.
+2. Open Lumiverse over HTTPS or localhost. Under **Cast Voices → Living Cast**, turn on **Animate portraits on this device**. Set **ComfyUI URL** to your local or trusted LAN server and select **Check connection**. If needed, add the CORS option shown in the drawer to your ComfyUI launch command and restart it.
+3. Open **Manage Living Cast**, choose **Upload** or **Saved Portraits** beside a speaker, then select **Use portrait**. Click the speaker on a reply to play it.
 
-1. Open Lumiverse over HTTPS or localhost in a modern browser. Enable Cast Voices, grant **Media** and **UI Panels**, then open **Story Continuity → Cast Voices → Living Cast**. Enable **Animate portraits on this device**.
-2. Open **ComfyUI Manager**, search for **LivingCast** (package ID `comfyui-livingcast`), and install or update it. Restart ComfyUI. For a manual installation, use the [ComfyUI-LivingCast repository](https://github.com/CreativityPod/ComfyUI-LivingCast). No workflow file is required. If Lumiverse and ComfyUI have different origins, add the exact `--enable-cors-header` option shown in the drawer to your ComfyUI launch command and restart ComfyUI. Use only your trusted Lumiverse origin, including its port. Avoid wildcard CORS.
-3. Set **ComfyUI URL**. Keep `http://127.0.0.1:8188` for this device. For another computer, see **LAN setup** below. Select **Check connection** and grant local network access if prompted. This checks `/api/livingcast/info` without sending speech or generating media.
-4. Select **Manage Living Cast** below **Living Cast** and above **TTS settings**. The button stays visible when the section is collapsed. It becomes available when Cast Voices and **Animate portraits on this device** are on. Choose **Saved Portraits** to reuse an image, or crop a new one with **Generate**, **Upload** or **Image Browser**. Select **Use portrait** to confirm. **From speech** lets FLOAT infer that speaker’s expression. You can also choose a fixed expression per portrait.
-5. Use the reply speaker icon to start or stop a performance. Use the saved message audio player for replay, pause, speed and seeking where available.
+The **gear beside Living Cast** on the floating widget reopens the same dialog. Changes save automatically. If the widget is hidden, use the drawer.
 
-### LAN setup
+<details>
+<summary><strong>Manage Living Cast → Display and Playback</strong> — Adjust the gallery and animation timing</summary>
 
-Use the ComfyUI computer’s private IPv4 address, for example `https://10.0.1.25:8188`. The server must listen on that address. For example, if its LAN address is `10.0.1.25`, the [ComfyUI launch option](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/cli_args.py) `--listen 127.0.0.1,10.0.1.25` enables both local and LAN access. Restrict access to trusted devices using your firewall. Keep ComfyUI off the public internet. CORS alone does not restrict network access.
+| Control | What it does |
+| --- | --- |
+| **Portrait size** · **Show character names** | Resize the portraits in the widget and toggle captions. |
+| **Highlight active speaker** · **Automatically scroll to speaker** | Outline the speaker and bring their portrait into view. |
+| **Show active speaker only** · **Hide gallery when idle** | Limit the gallery to the speaker or hide the widget between performances. |
+| **Frame rate** | Choose 10, 12, 15, 20 or 25 frames per second for new clips. |
+| **Playback mode** | **Synchronized** waits for each animation. **Audio first** starts speech immediately and adds animation when ready. **Cached only** reuses existing clips and shows stills for missing ones. |
+| **Preload next animation** · **Preload queue size** | Prepare 2–6 speech passages ahead (default 4) to reduce pauses. Larger queues use more memory. |
+| **Show rendering progress** | Show active and queued work on the widget. During rendering, **Audio now** or **Skip render** continues this reply with audio. |
 
-SCE accepts HTTP and HTTPS for `localhost`, `127.0.0.1`, `[::1]` and the [private IPv4 ranges](https://www.rfc-editor.org/rfc/rfc1918.html) `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. Enter the address and optional port without credentials or a path. Public IPs and other hostnames are rejected. For LAN use, prefer HTTPS with a certificate your browser trusts. HTTP sends speech and images unencrypted and some browsers [block HTTP requests from HTTPS pages](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Mixed_content).
+</details>
 
-SCE remembers portrait assignments and expressions separately for each server address in this chat. The protocol, host and port identify a server. Switching back restores that server’s assignments. Files stay on the original server. Use the original URL for saved animation replay.
+<details>
+<summary><strong>Manage Living Cast → Portraits</strong> — Assign, crop or remove a portrait</summary>
 
-### Manage Living Cast
+| Control | What it does |
+| --- | --- |
+| **Speaker switch** | Turn it off to keep the voice and hide the portrait. Pause or stop playback and let rendering finish before changing it. |
+| **From speech** | Lets Living Cast infer the expression from speech. Choose a fixed expression to override it. |
+| **Upload** · **Image Browser** | Pick a local PNG, JPEG or WebP, or crop a Lumiverse image with [Image Browser](https://github.com/CreativityPod/lumiverse-image-browser) 0.1.10 or later. Grant Image Browser **Images** permission. |
+| **Saved Portraits** | Reuse an existing portrait from this ComfyUI server without cropping it again. |
+| **Generate** | Opens [QuickGen](https://github.com/CreativityPod/lumiverse-quick-gen) for a main character or NPC. |
+| **Crop size** · **Reset** | Drag the square to frame one face. Resize with a corner or slider. Reset restores the largest centered square. |
+| **Regenerate** · **Use portrait** | Regenerate reopens QuickGen with your edits. Use portrait confirms the selection. **Cancel** keeps the previous assignment. |
+| **Remove** | Unassigns the portrait. The saved file remains on ComfyUI. |
 
-Collapse **Display and Playback** to bring portraits to the top. Use the switch beside a character or the narrator to hide their portrait and skip animation during generation and replay. Their voice stays audible. You can still manage the image and expression while the switch is off. Switch it back on to use the assigned portrait again. SCE remembers these choices per chat in this browser.
+</details>
 
-The speaker switches and **Animate portraits on this device** are temporarily disabled while Living Cast generates or plays a reply. Stop live playback or pause saved replay to change them. If a render is still running in **Audio first** mode, wait for it to finish or choose **Skip render**. **Manage Living Cast** stays available.
+<details>
+<summary><strong>QuickGen · Portrait</strong> — Generate from a description or reference image</summary>
 
-**Saved Portraits** shows portraits saved by SCE in the connected ComfyUI server’s `input/LivingCast/portraits/` folder, newest first. Select a thumbnail and choose **Use portrait** to reuse the file in any chat without cropping or uploading it again. **Remove** clears only the speaker’s assignment. The portrait remains available here. This gallery requires ComfyUI-LivingCast with the `/api/livingcast/portraits` route and works independently of Image Browser. Thumbnails load through ComfyUI’s `/api/view` route.
+Use QuickGen 0.3.1 or later for the options below. Grant it **Image Generation** and save a ComfyUI workflow with a mapped positive prompt in Lumiverse ImgGen.
 
-**Generate** opens a separate QuickGen review above Manage Living Cast for a main character or NPC. Enable QuickGen 0.2.0 or later and grant it **Image Generation**. Save a ComfyUI text-to-image workflow with a positive prompt mapping in Lumiverse ImgGen. No change to your Active Main Preset is needed.
+| Control | What it does |
+| --- | --- |
+| **ComfyUI connection** · **Workflow** | Choose the server and saved workflow for this portrait. |
+| **Positive prompt** | Starts with the tracked appearance. With a reference, it switches to instructions for preserving identity. **Reset from SCE** or **Reset to default** restores the active prompt. |
+| **Composition** · **Negative prompt** | Set framing and lighting before the positive prompt. Describe what to avoid if the workflow supports it. |
+| **Reference image** | Map the initial image (`init_image`) to choose a reference through **Image Browser**. Grant **Images** to both extensions. **Clear** removes the override. |
+| **Workflow fields** | Adjust exposed settings. The picture icon beside **Load Image** opens a searchable gallery. **Refresh ComfyUI images** reloads the filenames. Both require QuickGen’s **CORS Proxy** permission. |
+| **Run options** · **Generate image** | Choose the output node and timeout. **Generate image** saves the original in Lumiverse and opens the crop editor. |
 
-Review the visible physical details from the selected character and edit the prompt, composition, negative prompt, workflow and custom fields. Enter a description if SCE has no appearance details. **Generate image** saves the original in Lumiverse and opens the same crop editor as Upload. **Regenerate** reopens the review with your edits. Cancelling that review keeps the previous crop. Only **Use portrait** uploads the crop to Living Cast and changes the assignment. Cancelling does not delete generated originals from Lumiverse.
+**Check the Load Image filename when switching characters.** A saved workflow image also activates the reference prompt, even after you clear an Image Browser selection.
 
-**Upload** opens your device’s file picker. **Image Browser** opens your Lumiverse library on **All**. Filter by **Generated** or **Non-generated**, select one image and click **Use image**. The button stays visible when unavailable. To enable it, install or update [Image Browser](https://github.com/CreativityPod/lumiverse-image-browser) to version 0.1.10 or later, enable the extension and grant it **Images**. Local uploads work independently.
+</details>
 
-The crop editor accepts PNG, JPEG and WebP images up to 16 MB. Drag the square to move it, drag a corner to resize it, or tap the image to center the square there. Use **Crop size** for finer control. With the square focused, use the arrow keys to move it and + or − to resize. Hold Shift for larger steps. **Reset** restores the largest centered square.
+## ImageGen
 
-Check the live preview and leave enough room around the face. Selections below 512 pixels may look soft. **Use portrait** sends only the finished 512 × 512 PNG to the selected ComfyUI server. Transparent areas get a dark background. The original stays unchanged. **Cancel** keeps the existing portrait and expression. Replacing a portrait preserves the expression.
+Add `{{getchatvar::story_continuity.visual_text_v1}}` to a **Chat-aware Custom** ImageGen preset to describe the visible scene. See the [ImageGen guide](IMGGEN.md) for a sample prompt.
 
-**Display** controls portrait size, names, speaker highlighting and automatic scrolling. You can show only the active speaker or hide the gallery when idle. Portrait size affects the gallery only.
-
-**Playback** defaults to 25 FPS and **Synchronized**. Choose a frame rate and mode for new performances.
-
-- **Synchronized** waits for each animation before starting its line.
-- **Audio first** starts speech as soon as it’s ready. A late clip joins at the current audio position or becomes available for later replay.
-- **Cached only** uses matching clips at the selected frame rate and shows stills for missing clips. It never starts a new animation render.
-
-With **Preload next animation** on, **Preload queue size** controls how many future speech passages SCE prepares during generation. Choose 2–6 passages per chat. The default is 4. A larger queue can reduce pauses between speakers, but uses more memory and can generate speech you never hear if you stop early. SCE requests one passage at a time and prepares at most two animations at once.
-
-Turning preloading off disables the dropdown and keeps its saved value. SCE still buffers the next speech passage and starts preparing its animation when that passage begins. Queue changes apply to the next generation. Saved replay continues to buffer just the next matching clip when preloading is on.
-
-**Show rendering progress** displays the active and queued jobs. Hover over a shortened message to see the full text. Both options default to on. Settings save automatically for this chat in this browser.
-
-### Storage and limits
-
-- ComfyUI keeps portraits under `input/LivingCast/portraits/` and silent MP4s under `output/LivingCast/dialogue/`. SCE sends speech to the selected server’s render API with `embed_audio` and `keep_uploaded_audio` off. Removing a portrait unassigns it. It leaves files on disk. Manage those directories manually when the files are no longer needed. ComfyUI may retain additional temporary files and history.
-- Per-chat settings, file references and saved audio timelines live in this browser profile under this Lumiverse origin. Clearing site data or switching devices loses those references. No video bytes are stored in browser databases. Use the same browser profile and ComfyUI library to replay animations.
-- For next-day replay, update LivingCast in ComfyUI Manager, restart ComfyUI and select **Check connection** to verify saved replay support. Keep ComfyUI running at the same address when you play saved audio. New animations can replay after a restart or history cleanup as long as their MP4s remain in place. Missing clips, changed portraits or expressions, and expired links from older versions fall back to stills with saved audio.
-- Passages over 30 seconds use stills. If rendering fails or takes over 90 seconds, playback continues with audio. **Audio now** or **Skip render** skips further animation work for this reply. Other ComfyUI jobs are left alone.
-- Speaker detection follows Cast Voices. A single main character can represent unattributed dialogue. Ambiguous group dialogue and untracked NPCs have no assigned portrait. Native playback that bypasses the saved HTML audio element cannot drive the gallery.
-
-
-## Original setup import/export
-
-**Export Initial Setup** saves the original first eligible opening checkpoint, even after later play or reprocessing. It includes card sources and complete private initial state, with portable provenance. It does not include later checkpoints, chat IDs, or transcript history.
-
-The secure-browser Save As API is used when available. Otherwise, **Download JSON File** appears. Canceling Save As writes nothing. Switching chats invalidates a pending export.
-
-**Import Saved Setup** in the startup controls and **Import Setup — Choose File** in the drawer use the same picker and accept this extension's JSON format in a fresh generic chat with no user turns or generation in progress. No unused extraction call is needed before importing. An already-created greeting baseline does not prevent a later import while the chat is still fresh. Import validates the file before appending one neutral confirmation with private metadata. The metadata anchor can restore state after sidecar loss or a fork. **Begin Story** generates an observable opening through the host's normal generation API without a tracker call or fictional-clock advance. Editing, swiping away, or deleting the import anchor deactivates its state. Use a matching card for a reusable setup so its voice remains consistent.
-
-## Compatibility and limits
-
-- Date Simulator v1.4/v1.5 and Storyteller v1.6 cards/anchors are deferred to **Date Simulator Continuity Engine**, preventing overlapping generic injection. Their existing extension is unchanged. Its setup files are not accepted here.
-- Initialization reads enabled **constant** lore entries attached to the cards when permitted. Conditional lore remains governed by Lumiverse activation; this release learns resulting facts from completed narrative rather than copying every conditional entry into state.
-- State supports up to 24 characters total, 48 relationships, 32 places, and 12 objectives. Text fields allow 1,600 characters; total canonical state is capped at 64,000 characters. Original card/lore sources are capped at 96,000 characters. These are ceilings, not target lengths.
-- Original-source retrieval uses local keywords and topic matching, capped at eight excerpts and 6,000 serialized characters per update. Long passages are marked partial. Matching is conservative and may miss a relevant detail; it does not make an extra LLM call to search. Use **Refresh Card Profiles** for deliberate re-extraction when needed.
-- Schema 3 is the minimum supported story state. The engine resumes v1.8.2 checkpoints and imports its initial setup files directly. Stable participant data includes identity, disposition, preferences, relationship context, and boundaries. The starting scene is saved in the world and character baseline. **Fill Missing Age / Gender** can backfill unknown values from saved sources.
-- `story_continuity.state_v3` contains the full state. Use `story_continuity.public_v2` for observable JSON with age and gender, or `story_continuity.visual_text_v1` for ImageGen text. Update presets that read the retired `state_v1`, `state_v2`, or `public_v1` keys. The engine removes those variables when it checks a chat, including an imported chat when it is opened. Lumiverse hosts with chat variable history cleanup also remove the keys from saved swipe snapshots.
-- Tracker output supports 400–32,768 tokens (default 16,384). Timeout supports 5–300 seconds (default 300). Original output and its one repair share a deadline, capped by the remaining 300-second reconciliation budget. Large existing chats can require another reprocess pass after that budget; completed checkpoints are retained.
-- **Auto**, **OpenAI-compatible JSON Schema**, **OpenAI Responses JSON Schema**, **Anthropic Tool**, **Google JSON Schema**, and **Plain JSON (prompt only)** are selectable. Auto selects a structured mode for recognized providers; other providers use prompt-only JSON. Quiet tracker requests clear narrative stop sequences and pin a resolved default connection. OpenAI mode uses Responses formatting when the selected preset requests it and is readable, otherwise Chat Completions formatting. Explicit Responses mode works without the additional host Presets permission. The drawer records the effective mode. Schemas enumerate entity aliases and permitted field paths; strict local validation owns cross-record dependencies, field bounds, role protection and provenance.
-- The engine records continuity. It does not autonomously simulate off-screen actions, forecast real weather, invent missing history, or replace the host's character definition.
-
-## Development and validation
-
-```sh
-npm ci
-npm run check
-npm run package
-```
-
-`npm run check` builds both entries, runs schema/alias/state/context/tracker/backend/DOM tests, and validates the package. Tests cover message-free setup choices, initialization stages/timing and explicit retries, legacy notice cleanup/filtering, GUID-free context, identity allocation and repair, cross-references, provider formats, routine context selection/budgets, retired variable cleanup, v3 saves, privacy/user control, branch edits and stale results, forks, import recovery, frozen exports, navigation, cleanup confirmation, and native/fallback drawer controls. Package validation starts the built backend and verifies the frontend's `setup` export.
-
-`npm run smoke` explains the opt-in live provider suite without making requests. To run it, set `LUMIVERSE_URL` to your local server, `STORY_SMOKE_CONNECTION` to an existing connection ID, and `LUMIVERSE_COOKIE` if your server requires session authentication; then use `npm run smoke -- --live`. Optional `STORY_SMOKE_OUTPUT_MODE` overrides Auto. The suite exercises initial extraction, clothing changes and a new NPC through Lumiverse's real quiet-generation endpoint, using synthetic fixtures and up to six generations. It creates no chats or saved story state and prints only outcome/usage/timing metadata. Live results are separate from deterministic unit-test coverage.
-
-For a standalone visual preview, serve this directory locally and open `test/browser-preview.html`. It uses the actual frontend with fixture data and simulated setup transitions, including an import-picker cancellation. It does not access Lumiverse or make model calls. Startup controls, the pre-generation widget and the drawer have been inspected in dark and light themes. Live provider behavior and an installed Lumiverse session still require an integration run.
+[How tracking works](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
