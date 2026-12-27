@@ -1555,6 +1555,82 @@ test('Cast Voices drops pending volume initialization when switching chats', asy
   } finally { h.restore(); }
 });
 
+test('Living Cast snapshots the immediate parent once per branch and leaves replay history separate', () => {
+  const key = id => 'sce:living:settings:' + id;
+  const audioKey = id => 'sce:living:audio:' + JSON.stringify([id, 'clip']);
+  const parent = {
+    enabled: true, origin: 'http://192.168.1.20:8188', size: 288, fps: 15, mode: 'audio', preloadPassages: 6,
+    names: false, optionsCollapsed: true, disabledSpeakers: ['@narrator'],
+    portraits: [{ id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' },
+      { id: 'npc:lee', image: 'b'.repeat(64) + '.png', emotion: 'sad' }],
+    otherPortraits: { 'http://127.0.0.1:8188': [{ id: 'char:ada', image: 'c'.repeat(64) + '.png', emotion: 'none' }] },
+  };
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key('chat'), JSON.stringify(parent)));
+  const storage = window.localStorage;
+  const read = id => JSON.parse(storage.getItem(key(id)));
+  const fork = (sourceChatId, forkedChatId) => h.events.get('CHAT_FORKED')({ sourceChatId, forkedChatId });
+  const get = name => document.querySelector('main [aria-label="' + name + '"]');
+  const open = chatId => {
+    h.events.get('CHAT_SWITCHED')({ chatId });
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:lee', name: 'Lee', role: 'npc' });
+    h.status({ chatId, snapshot, canUseCastVoices: true, castVoices: { enabled: true } });
+  };
+  try {
+    storage.setItem(audioKey('chat'), 'parent timeline');
+    open('chat');
+    fork('chat', 'branch');
+    assert.deepEqual(read('branch'), parent);
+    assert.equal(storage.getItem(audioKey('branch')), null);
+    get('Manage Living Cast').click();
+    get('Animate portrait for Ada').click();
+    open('branch');
+    assert.equal(get('ComfyUI URL').value, parent.origin);
+    get('Manage Living Cast').click();
+    assert.equal(get('Frame rate').value, '15');
+    assert.equal(get('Playback mode').value, 'audio');
+    assert.equal(get('Preload queue size').value, '6');
+    assert(get('Animate portrait for Ada').checked);
+    assert(!get('Animate portrait for Narrator').checked);
+    assert.equal(get('FLOAT expression for Lee').value, 'sad');
+    get('Animate portrait for Lee').click();
+    fork('chat', 'branch');
+    assert.deepEqual(read('branch').disabledSpeakers, ['@narrator', 'npc:lee']);
+    assert.deepEqual(read('chat').disabledSpeakers, ['@narrator', 'char:ada']);
+    fork('branch', 'nested');
+    assert.deepEqual(read('nested'), read('branch'));
+    open('unrelated');
+    assert.equal(read('unrelated'), null);
+    assert(get('Manage Living Cast').disabled);
+  } finally { h.restore(); }
+});
+
+test('Living Cast refreshes an already open branch and respects saved disabled settings', () => {
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  });
+  try {
+    const fork = h.events.get('CHAT_FORKED');
+    const settings = JSON.stringify({ enabled: true, origin: 'http://127.0.0.1:8188' });
+    window.localStorage.setItem('sce:living:settings:parent', settings);
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    const manage = document.querySelector('main [aria-label="Manage Living Cast"]');
+    assert(manage.disabled);
+    fork({ sourceChatId: 'parent', forkedChatId: 'chat' });
+    assert(!manage.disabled);
+    const disabled = JSON.stringify({ enabled: false, origin: 'http://localhost:8188' });
+    window.localStorage.setItem('sce:living:settings:existing', disabled);
+    fork({ sourceChatId: 'parent', forkedChatId: 'existing' });
+    assert.equal(window.localStorage.getItem('sce:living:settings:existing'), disabled);
+    fork({ sourceChatId: 'existing', forkedChatId: 'nested' });
+    assert.equal(window.localStorage.getItem('sce:living:settings:nested'), disabled);
+    fork({ sourceChatId: 'missing', forkedChatId: 'empty' });
+    assert.equal(window.localStorage.getItem('sce:living:settings:empty'), null);
+  } finally { h.restore(); }
+});
+
 test('Living Cast collapses both option groups and keeps disabled portraits editable across chat changes', async () => {
   const key = 'sce:living:settings:chat';
   const portraits = [{ id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' },
