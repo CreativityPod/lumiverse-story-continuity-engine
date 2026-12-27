@@ -1,3 +1,7 @@
+# 1.11.6
+
+- New branches inherit their parent’s Living Cast settings and portrait assignments on this device. Each chat can then be edited independently.
+
 # 1.11.5
 
 - Open **Manage Living Cast** from the gear beside the floating widget title, including during playback.

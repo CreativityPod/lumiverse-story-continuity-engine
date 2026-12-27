@@ -122,6 +122,8 @@ Living Cast animates portraits during Cast Voices playback. Use a trusted ComfyU
 
 The **gear beside Living Cast** on the floating widget reopens the same dialog. Changes save automatically. If the widget is hidden, use the drawer.
 
+When you branch a chat, the new chat copies its parent’s Living Cast settings and portrait assignments from this browser. Later changes stay in the chat where you make them.
+
 <details>
 <summary><strong>Manage Living Cast → Display and Playback</strong> — Adjust the gallery and animation timing</summary>
 

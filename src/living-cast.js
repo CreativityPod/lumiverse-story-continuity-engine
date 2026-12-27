@@ -629,6 +629,26 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     generateStatus(generateHint.textContent);
     rebuildStage(client);
   }
+  const unsubscribeFork = ctx.events.on('CHAT_FORKED', payload => {
+    const { sourceChatId, forkedChatId } = payload ?? {};
+    if (typeof sourceChatId !== 'string' || !sourceChatId || typeof forkedChatId !== 'string' || !forkedChatId || sourceChatId === forkedChatId) return;
+    // Snapshot only the immediate parent's settings. Replay timelines stay with their chat.
+    try {
+      const target = livingKey(forkedChatId);
+      if (window.localStorage.getItem(target) !== null) return;
+      const saved = window.localStorage.getItem(livingKey(sourceChatId));
+      if (!saved) return;
+      window.localStorage.setItem(target, saved);
+    } catch {
+      if (chatId === forkedChatId) settingsNotice('Browser storage unavailable. Living Cast settings could not be copied.');
+      return;
+    }
+    // The chat switch can arrive before the fork notification.
+    if (chatId === forkedChatId) {
+      prefs = livingPrefs(chatId);
+      redraw();
+    }
+  });
   return {
     update(id, enabled, snapshot) {
       characters = snapshot;
@@ -662,6 +682,6 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       return { ...track, speechAhead: preloadNext ? preloadPassages : 1, setGenerating: stage.setGenerating };
     },
     messageChanged(type, payload) { session?.player.stopReplay(payload.messageId ?? payload.message?.id); },
-    destroy() { closeSettings(); teardown(); },
+    destroy() { unsubscribeFork(); closeSettings(); teardown(); },
   };
 }
