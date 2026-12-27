@@ -64,7 +64,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   manage.disabled = true;
   manage.setAttribute('aria-label', 'Manage Living Cast');
   manage.setAttribute('aria-haspopup', 'dialog');
-  let modal;
+  let modal, openedFromWidget;
   const settings = element('div', 'sce-living-settings');
   const preferences = element('details', 'sce-living-options');
   const summary = element('summary', '', 'Display and Playback');
@@ -153,9 +153,11 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   button(footer, 'Done', () => closeSettings(), true);
   settings.append(footer);
   body.append(content);
-  function openSettings() {
+  function openSettings(event) {
     if (modal || manage.disabled) return;
-    if (!applyServer()) {
+    openedFromWidget = event.currentTarget !== manage;
+    // The widget already has a connected stage. Leave unfinished URL edits in the drawer.
+    if (!openedFromWidget && !applyServer()) {
       details.open = true;
       server.focus();
       return;
@@ -185,7 +187,9 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     browser = null;
     settings.remove();
     if (dismiss) dialog.dismiss();
-    if (!content.hidden) manage.focus({ preventScroll: true });
+    // Changing a portrait can replace the widget while this dialog is open.
+    const trigger = openedFromWidget && session?.gear.isConnected ? session.gear : manage;
+    if (!content.hidden) trigger.focus({ preventScroll: true });
   }
   function syncSettings() {
     size.value = String(prefs.size);
@@ -499,7 +503,19 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     messages.append(status, progress);
     const skip = element('button', 'sce-button');
     skip.type = 'button';
-    header.append(element('strong', '', 'Living Cast'), skip, messages);
+    const title = element('div', 'sce-living-title');
+    const gear = element('button', 'sce-living-gear');
+    gear.type = 'button';
+    gear.title = 'Manage Living Cast';
+    gear.setAttribute('aria-label', gear.title);
+    gear.setAttribute('aria-haspopup', 'dialog');
+    gear.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10.4 2h3.2l.6 2.5 1.6.7L18 3.9 20.1 6l-1.3 2.2.7 1.6 2.5.6v3.2l-2.5.6-.7 1.6 1.3 2.2-2.1 2.1-2.2-1.3-1.6.7-.6 2.5h-3.2l-.6-2.5-1.6-.7L6 20.1 3.9 18l1.3-2.2-.7-1.6-2.5-.6v-3.2l2.5-.6.7-1.6L3.9 6 6 3.9l2.2 1.3 1.6-.7Z"/>
+      <circle cx="12" cy="12" r="3.4"/>
+    </svg>`;
+    gear.addEventListener('click', openSettings);
+    title.append(element('strong', '', 'Living Cast'), gear);
+    header.append(title, skip, messages);
     skip.hidden = true;
     const list = element('div', 'sce-living-gallery');
     const cards = new Map();
@@ -561,7 +577,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     refresh();
     const player = createLivingPlayer(stage, client, notice);
     const unsubscribe = observeLivingReplay(chatId, player, ctx);
-    return { stage, player, client, portraits, refresh, notice,
+    return { stage, player, client, portraits, refresh, notice, gear,
       destroy() { lifecycle.abort(); unsubscribe(); player.stop(); widget.destroy(); } };
   }
 

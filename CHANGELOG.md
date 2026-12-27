@@ -1,3 +1,8 @@
+# 1.11.5
+
+- Open **Manage Living Cast** from the gear beside the floating widget title, including during playback.
+- Shortened the README to cover installation, the first chat, optional features and common tracking fixes.
+
 # 1.11.4
 
 - Keep reference prompt edits on Regenerate for portraits using QuickGen 0.3.1's ComfyUI Load Image controls, even without an Image Browser override.
