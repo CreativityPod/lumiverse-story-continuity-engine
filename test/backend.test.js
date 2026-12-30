@@ -56,6 +56,66 @@ function addLegacyNotice(h, phase = "ready", id = "legacy-notice") {
   h.messages.get("chat").push(notice); return notice;
 }
 
+test("only play-time entities can be deleted at the latest checkpoint, with history and references intact", async () => {
+  const h = harness();
+  h.cards.get("ada").description += " Orin runs Sandlight Hall.";
+  const initial = fixtureState();
+  initial.characters.push({ ...character("npc:fenn", "npc"), name: "Fenn" });
+  h.setResponse(async () => ({ content: JSON.stringify(modelOutput(initial, { initialize: true })) }));
+  await h.select();
+  const baseline = (await h.engine.loadStore("chat")).baseline;
+  const added = structuredClone(baseline);
+  added.characters.push({ ...character("npc:mara", "npc"), name: "Mara" }, { ...character("npc:orin", "npc"), name: "Orin" });
+  added.places.push({ ...initial.places[0], id: "place:ember", name: "Ember Point" }, { ...initial.places[0], id: "place:sandlight", name: "Sandlight Hall" });
+  added.relationships.push({ id: "rel:mara", fromId: "npc:mara", toId: "char:ada", publicStatus: "Friends", privateState: "Unknown", boundaryOrConcern: "Unknown", sourceMessageId: "a1" });
+  added.objectives.push({ id: "objective:mara", ownerId: "npc:mara", objective: "Meet Ada", status: "active", timing: "Unknown", sourceMessageId: "a1" });
+  h.setResponse(async () => ({ content: JSON.stringify(modelOutput(added, { previousState: baseline })) }));
+  h.addTurn("Mara explored Ember Point. Orin returned to Sandlight Hall.");
+  await h.engine.schedule("chat", {}, "owner");
+
+  const earlier = (await h.engine.loadStore("chat")).checkpoints["a1::0"];
+  const { characters, places } = earlier.state;
+  const mara = characters.find(char => char.name === "Mara"), orin = characters.find(char => char.name === "Orin");
+  const ember = places.find(place => place.name === "Ember Point"), sandlight = places.find(place => place.name === "Sandlight Hall");
+  const fenn = characters.find(char => char.name === "Fenn");
+  const next = structuredClone(earlier.state);
+  next.characters.find(char => char.id === orin.id).name = "Orry";
+  next.characters.find(char => char.id === fenn.id).visible.activity = "Waiting for a train";
+  h.setResponse(async () => ({ content: JSON.stringify(modelOutput(next, { previousState: earlier.state })) }));
+  h.addTurn("Orin now goes by Orry. Fenn waits at the Station.", "a2");
+  await h.engine.schedule("chat", {}, "owner");
+
+  const status = await h.engine.status("chat", "owner");
+  assert.deepEqual(status.removableEntities, { characters: [mara.id], places: [ember.id] });
+  const remove = async (kind, entityId, revision = status.revision) => {
+    await h.engine.handleFrontend({ type: "story_remove_snapshot_entity", requestId: "remove", chatId: "chat", kind, entityId, revision }, "owner");
+    return h.sent.at(-1).payload;
+  };
+  for (const id of [fenn.id, orin.id, "char:ada"]) assert.equal((await remove("characters", id)).ok, false);
+  for (const id of [sandlight.id, "place:station"]) assert.equal((await remove("places", id)).ok, false);
+  assert.equal((await remove("characters", mara.id, status.revision - 1)).ok, false);
+  const reply = h.messages.get("chat").at(-1);
+  reply.swipe_id = 1;
+  assert.equal((await remove("characters", mara.id)).ok, false);
+  reply.swipe_id = 0;
+
+  assert.equal((await remove("characters", mara.id)).ok, true);
+  assert.equal((await remove("places", ember.id, status.revision + 1)).ok, true);
+  const store = await h.engine.loadStore("chat");
+  assert.deepEqual(store.checkpoints["a1::0"], earlier);
+  assert.deepEqual(store.checkpoints["a2::0"].state, store.current);
+  assert.deepEqual(store.current.characters.map(char => char.name), ["Ada", "Fenn", "Orry"]);
+  assert.deepEqual(store.current.places.map(place => place.name), ["Station", "Sandlight Hall"]);
+  assert.deepEqual(store.current.relationships, []);
+  assert.deepEqual(store.current.objectives, []);
+  assert.deepEqual(JSON.parse(h.variables.get(`chat:${CHAT_KEYS.state}`)), store.current);
+
+  const prompt = [{ role: "user", content: "Look for Mara at Ember Point." }];
+  const assembled = await h.engine.intercept(prompt, { chatId: "chat", userId: "owner" });
+  assert.doesNotMatch(assembled.messages.find(message => message.storyContinuityOwned).content, /Mara|Ember Point/);
+  assert.deepEqual((await h.engine.loadStore("chat")).current, store.current);
+});
+
 test('group chats keep their Cast Voices settings when the story profile is rebuilt', async () => {
   const h = harness();
   h.chats.get('chat').metadata = { group: true, character_ids: ['ada'] };

@@ -1113,6 +1113,11 @@ function activePartialUpdates(store) {
     const accepted = normalizeAcceptedUpdates([...changedStateFields(previous, checkpoint.state), ...(normalizeAcceptedUpdates(checkpoint.acceptedUpdates) ?? [])]);
     for (const [key, entry] of pending) {
       const issue = entry.issue;
+      if (issue.kind !== "world" && issue.id && previous?.[issue.kind]?.some(record => record.id === issue.id)
+        && !checkpoint.state?.[issue.kind]?.some(record => record.id === issue.id)) {
+        pending.delete(key);
+        continue;
+      }
       const receipt = accepted.find(update => update.kind === issue.kind && (issue.kind === "world" || issue.id && update.id === issue.id));
       // Unidentified failures cannot be matched by an array index or stale alias.
       const required = issue.fields ?? trackerFieldPaths(issue.kind);
@@ -2322,6 +2327,35 @@ function validCheckpointPrefix(store, turns) {
   return { previousState, count, checkpoints };
 }
 
+function removableSnapshotEntities(store) {
+  if (!store?.current || !store.baseline || !store.sources) return { characters: [], places: [] };
+  const { cards = [], lore = [], selectedOpening } = store.sources;
+  const normalize = text => String(text ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+  const sources = [selectedOpening, ...cards.flatMap(card => [card.name, card.description, card.personality, card.scenario,
+    card.selectedGreeting, card.exampleDialogue, card.creatorNotes]), ...lore.flatMap(entry => [entry.name, entry.content])].map(text => ` ${normalize(text)} `);
+  const opening = selectedOpening && !store.epoch.startsWith("import:") ? store.initialSetup?.state : null;
+  const originalNames = { characters: new Map(), places: new Map() };
+  // The last-change source can move forward after a rename or an ordinary update.
+  for (const checkpoint of Object.values(store.checkpoints)) for (const kind of ["characters", "places"]) {
+    const records = checkpoint?.state?.[kind];
+    if (Array.isArray(records)) for (const record of records) {
+      if (record?.id && !originalNames[kind].has(record.id)) originalNames[kind].set(record.id, record.name);
+    }
+  }
+  const eligible = (kind, candidates) => {
+    const startingRecords = [...store.baseline[kind], ...(opening?.[kind] ?? [])];
+    const startingIds = new Set(startingRecords.map(record => record.id));
+    const startingNames = new Set(startingRecords.map(record => normalize(record.name)));
+    const isProtected = name => startingNames.has(name) || sources.some(text => text.includes(` ${name} `));
+    return candidates.filter(record => {
+      const name = normalize(record.name), originalName = normalize(originalNames[kind].get(record.id));
+      return name && originalName && record.sourceMessageId !== "card-baseline" && !startingIds.has(record.id)
+        && !isProtected(name) && !isProtected(originalName);
+    }).map(record => record.id);
+  };
+  return { characters: eligible("characters", store.current.characters.filter(char => char.role === "npc")), places: eligible("places", store.current.places) };
+}
+
 function validateSetupFile(input) {
   if (typeof input === "string" && new TextEncoder().encode(input).length > MAX_SETUP_BYTES) throw new Error("Setup exceeds 256 KiB");
   const value = typeof input === "string" ? JSON.parse(input) : input;
@@ -2893,6 +2927,7 @@ function createStoryEngine(api) {
           reviewSource: issue.code === "review_source_section", shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
       revision: store?.revision ?? 0, lastRevisionAt: store?.lastRevisionAt ?? "", cardChanged: Boolean(store?.pendingCardFingerprint),
       snapshot: store && !store.blocked ? publicTrackerSnapshot(store.current) : null, canExport: Boolean(store?.initialSetup),
+      removableEntities: ["active", "partial"].includes(code) && !generating.has(chatId) ? removableSnapshotEntities(store) : null,
       ...castPlaybackSettings(castChat ? store.castVoices : defaultCastVoices, castCard), canUseCastVoices: Boolean(castChat),
       setupPreview: !store?.blocked && !store?.current && store?.setupDraft ? {
         snapshot: previewForDrawer(store.setupDraft), unavailableFields: store.setupDraft.unavailableFields, capturedAt: store.setupDraft.capturedAt,
@@ -3446,6 +3481,50 @@ function createStoryEngine(api) {
     });
   }
 
+  async function removeSnapshotEntity(chatId, userId, { kind, entityId, revision }) {
+    return enqueue(chatId, async () => {
+      const store = await loadStore(chatId), config = await loadConfig();
+      if (!config.enabled || required.some(permission => !has(permission))) throw new Error("Enable tracking and grant the required permissions first.");
+      const canEdit = () => selection(userId) === chatId && !generating.has(chatId) && !deleted.has(chatId);
+      const stale = "The latest snapshot changed. Wait for tracking to finish and try again.";
+      if (!canEdit() || store.revision !== revision || !store.current || store.blocked || store.lastError) throw new Error(stale);
+      if (!["characters", "places"].includes(kind) || !removableSnapshotEntities(store)[kind].includes(entityId)) {
+        throw new Error("Only NPCs and places added during play can be deleted from the latest snapshot.");
+      }
+      const messages = await api.chat.getMessages(chatId), context = transcriptContext(messages);
+      const turns = listEligibleTurns(messages, context, store.sources), turn = turns.at(-1);
+      const prefix = validCheckpointPrefix(store, turns);
+      if (!turn || prefix.count !== turns.length || fingerprint(prefix.previousState) !== fingerprint(store.current)) throw new Error(stale);
+      const fresh = await getSources(chatId, messages, userId);
+      const epoch = context.anchor ? `import:${context.anchor.id}` : `cards:${fresh.cards.map(card => card.id).join(",")}`;
+      if (store.epoch !== epoch || isSpecializedCard(fresh.cards, messages)
+        || (context.anchor ? store.sourceFingerprint !== context.anchor.fingerprint : store.sources.selectedOpening !== fresh.sources.selectedOpening)) throw new Error(stale);
+
+      const checkpoint = prefix.checkpoints[turn.key], state = checkpoint.state;
+      const entity = state[kind].find(entry => entry.id === entityId);
+      const removed = new Map([[kind, new Set([entityId])]]);
+      if (kind === "characters") {
+        removed.set("relationships", new Set(state.relationships.filter(rel => rel.fromId === entityId || rel.toId === entityId).map(rel => rel.id)));
+        removed.set("objectives", new Set(state.objectives.filter(objective => objective.ownerId === entityId).map(objective => objective.id)));
+      }
+      for (const [collection, ids] of removed) state[collection] = state[collection].filter(entry => !ids.has(entry.id));
+      const retained = entry => !removed.get(entry.kind)?.has(entry.id);
+      if (checkpoint.partial) checkpoint.partial = normalizePartialUpdate({ ...checkpoint.partial, issues: checkpoint.partial.issues.filter(retained) });
+      checkpoint.acceptedUpdates = checkpoint.acceptedUpdates?.filter(retained);
+      checkpoint.state = validateState(state);
+
+      const latest = await api.chat.getMessages(chatId);
+      if (!canEdit() || required.some(permission => !has(permission)) || prefixFingerprint(latest, latest.length - 1) !== prefixFingerprint(messages, messages.length - 1)) throw new Error(stale);
+      store.checkpoints[turn.key] = checkpoint;
+      store.current = checkpoint.state;
+      commitRevision(store);
+      await saveStore(store);
+      try { await mirror(store); }
+      catch { api.log.warn("Snapshot deletion was saved, but continuity mirrors could not be updated."); }
+      return `Deleted ${entity.name} from the latest continuity snapshot.`;
+    });
+  }
+
   async function readCastVoiceMessage(chatId, messageId) {
     const find = messages => messages.find(entry => entry.id === messageId);
     const lean = api.host?.capabilities?.["chat-lean-messages-v1"] >= 1;
@@ -3660,6 +3739,9 @@ function createStoryEngine(api) {
         send({ type: "story_setup_result", chatId, requestId: payload.requestId, ok: true, message: "Initial profiles and story state are ready." }, userId);
       } else if (type === "story_fill_identity") {
         const message = await fillMissingIdentity(chatId, userId, payload.includePrivate);
+        send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message }, userId);
+      } else if (type === "story_remove_snapshot_entity") {
+        const message = await removeSnapshotEntity(chatId, userId, payload);
         send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message }, userId);
       } else if (type === "story_reprocess" || type === "story_retry_partial" || type === "story_refresh_cards") {
         await schedule(chatId, { reprocess: type === "story_reprocess", retryPartial: type === "story_retry_partial", refreshCards: type === "story_refresh_cards", includePrivate: payload.includePrivate }, userId);

@@ -235,6 +235,35 @@ export function validCheckpointPrefix(store, turns) {
   return { previousState, count, checkpoints };
 }
 
+export function removableSnapshotEntities(store) {
+  if (!store?.current || !store.baseline || !store.sources) return { characters: [], places: [] };
+  const { cards = [], lore = [], selectedOpening } = store.sources;
+  const normalize = text => String(text ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+  const sources = [selectedOpening, ...cards.flatMap(card => [card.name, card.description, card.personality, card.scenario,
+    card.selectedGreeting, card.exampleDialogue, card.creatorNotes]), ...lore.flatMap(entry => [entry.name, entry.content])].map(text => ` ${normalize(text)} `);
+  const opening = selectedOpening && !store.epoch.startsWith("import:") ? store.initialSetup?.state : null;
+  const originalNames = { characters: new Map(), places: new Map() };
+  // The last-change source can move forward after a rename or an ordinary update.
+  for (const checkpoint of Object.values(store.checkpoints)) for (const kind of ["characters", "places"]) {
+    const records = checkpoint?.state?.[kind];
+    if (Array.isArray(records)) for (const record of records) {
+      if (record?.id && !originalNames[kind].has(record.id)) originalNames[kind].set(record.id, record.name);
+    }
+  }
+  const eligible = (kind, candidates) => {
+    const startingRecords = [...store.baseline[kind], ...(opening?.[kind] ?? [])];
+    const startingIds = new Set(startingRecords.map(record => record.id));
+    const startingNames = new Set(startingRecords.map(record => normalize(record.name)));
+    const isProtected = name => startingNames.has(name) || sources.some(text => text.includes(` ${name} `));
+    return candidates.filter(record => {
+      const name = normalize(record.name), originalName = normalize(originalNames[kind].get(record.id));
+      return name && originalName && record.sourceMessageId !== "card-baseline" && !startingIds.has(record.id)
+        && !isProtected(name) && !isProtected(originalName);
+    }).map(record => record.id);
+  };
+  return { characters: eligible("characters", store.current.characters.filter(char => char.role === "npc")), places: eligible("places", store.current.places) };
+}
+
 export function validateSetupFile(input) {
   if (typeof input === "string" && new TextEncoder().encode(input).length > MAX_SETUP_BYTES) throw new Error("Setup exceeds 256 KiB");
   const value = typeof input === "string" ? JSON.parse(input) : input;

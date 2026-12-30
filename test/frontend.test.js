@@ -1049,6 +1049,58 @@ for (const native of [false, true]) test(`Jev settings and unavailable saved Dec
     assert.deepEqual(h.sent.slice(-2).map(message => message.type), ["story_get_connections", "story_get_retrieval_connections"]);
   } finally { h.restore(); }
 });
+test("NPC and place details collapse independently and keep NPC voice controls accessible", () => {
+  const h = mountHarness(false, { connections: { list: async () => [] },
+    messages: { getContent: () => null, getRecent: () => [] }, tts: { stop() {} } });
+  try {
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: "npc:mara", name: "Mara", role: "npc" });
+    snapshot.places.push({ ...snapshot.places[0], id: "place:ember", name: "Ember Point" });
+    const removableEntities = { characters: ["npc:mara"], places: ["place:ember"] };
+    const show = () => h.status({ snapshot, removableEntities, canUseCastVoices: true });
+    const entry = title => [...document.querySelectorAll(".sce-record-details")].find(details => details.firstElementChild.textContent === title);
+    show();
+    const npc = entry("Mara · NPC"), place = entry("Ember Point"), station = entry("Station");
+    const voice = document.querySelector('[aria-label="Voice for Mara"]');
+    assert.equal(npc.open, false);
+    assert.equal(place.open, false);
+    assert.ok(voice);
+    assert.equal(voice.closest("details"), null);
+    assert.equal(voice.closest(".sce-record"), npc.parentElement);
+    assert.equal(station.querySelector("button"), null);
+
+    npc.firstElementChild.click();
+    assert.equal(npc.open, true);
+    assert.equal(place.open, false);
+    show();
+    assert.equal(entry("Mara · NPC").open, true);
+    assert.equal(entry("Ember Point").open, false);
+
+    const remove = entry("Mara · NPC").querySelector('button[aria-label="Delete Mara from the latest snapshot"]');
+    remove.click();
+    assert.equal(h.sent.some(payload => payload.type === "story_remove_snapshot_entity"), false);
+    const confirmation = entry("Mara · NPC").querySelector(".sce-delete-confirmation");
+    assert.equal(confirmation.hidden, false);
+    assert.match(confirmation.textContent, /tracked relationships and objectives/);
+    h.button("Cancel").click();
+    assert.equal(confirmation.hidden, true);
+    remove.click();
+    h.button("Confirm Delete").click();
+    const deletion = h.sent.at(-1);
+    assert.equal(deletion.type, "story_remove_snapshot_entity");
+    assert.equal(deletion.chatId, "chat");
+    assert.equal(deletion.kind, "characters");
+    assert.equal(deletion.entityId, "npc:mara");
+    assert.equal(deletion.revision, 2);
+    h.backend({ type: "story_action_result", chatId: "chat", requestId: deletion.requestId, ok: true, message: "Deleted Mara." });
+    assert.equal(document.querySelector(".sce-snapshot-feedback").textContent, "Deleted Mara.");
+    assert.equal(h.sent.at(-1).type, "story_get_status");
+
+    h.status({ snapshot: null, setupPreview: { snapshot, unavailableFields: [] }, removableEntities });
+    assert.equal(document.querySelectorAll("[data-snapshot-delete]").length, 0);
+  } finally { h.restore(); }
+});
+
 test("drawer dates omit years and exact times show AM/PM with narrative descriptions", () => {
   const h = mountHarness();
   try {

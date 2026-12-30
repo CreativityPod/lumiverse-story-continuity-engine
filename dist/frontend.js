@@ -3627,6 +3627,9 @@ export function setup(ctx) {
     .sce-details>summary{cursor:pointer;font-weight:500;font-size:.8rem}.sce-details-body{display:grid;gap:12px;padding-top:12px}
     .sce-check{display:flex;align-items:center;gap:8px}.sce-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px}.sce-record{border:1px solid var(--lumiverse-border);border-radius:9px;padding:12px;display:grid;gap:7px}
     .sce-record h4{margin:0;font-size:.8rem}.sce-row{display:grid;grid-template-columns:100px 1fr;gap:8px;font-size:.76rem;line-height:1.5;overflow-wrap:anywhere}.sce-row dt{color:var(--lumiverse-text-muted)}.sce-row dd{margin:0;white-space:pre-wrap}
+    .sce-record-details>summary{cursor:pointer;font-weight:600;font-size:.8rem;overflow-wrap:anywhere}.sce-record-details>summary::marker{color:var(--lumiverse-primary)}
+    .sce-record-fields,.sce-delete-confirmation{display:grid;gap:7px;padding-top:7px}.sce-delete-confirmation[hidden],.sce-snapshot-feedback:empty{display:none}
+    .sce-snapshot-delete{justify-self:start;color:var(--lumiverse-danger,var(--lumiverse-text))}
     .sce-json{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font-size:.72rem;line-height:1.5;max-height:550px;overflow:auto}
     .sce-notice{color:var(--lumiverse-warning,#c89b62)}
     .sce-widget{display:grid;place-items:center;width:100%;height:100%;padding:0;border:0;border-radius:10px;background:transparent;cursor:pointer;position:relative;transition:transform .18s ease;--sce-widget-status:#f59e0b}
@@ -3819,7 +3822,8 @@ export function setup(ctx) {
   const castVoices = createCastVoicesUI(ctx, section("Cast Voices"), { element, control, button, requestStatus, requestId, downloadJson });
   cleanups.push(() => castVoices.destroy());
   const snapshotSection = section("Continuity snapshot"), snapshotContent = element("div", "sce-field"), previewNotice = element("div", "sce-hint");
-  previewNotice.hidden = true; snapshotSection.append(previewNotice, snapshotContent);
+  const snapshotFeedback = element("div", "sce-hint sce-snapshot-feedback"); snapshotFeedback.setAttribute("role", "status");
+  previewNotice.hidden = true; snapshotSection.append(previewNotice, snapshotFeedback, snapshotContent);
   const actionSection = section("Actions"), actions = element("div", "sce-actions"), feedback = element("div", "sce-hint"); feedback.setAttribute("aria-live", "polite"); actionSection.append(actions, feedback);
   const privateDetails = element("details", "sce-details"), privateBody = element("div", "sce-details-body"), privateText = element("pre", "sce-json", "Private state is hidden.");
   const diagnosticDetails = element("details", "sce-details"), diagnosticText = element("pre", "sce-json");
@@ -3833,16 +3837,16 @@ export function setup(ctx) {
   }); privateBody.append(privateText, diagnosticDetails);
   const actionReply = { story_get_connections: "story_connections",
     story_get_retrieval_connections: "story_retrieval_connections", story_scan_cleanup: "story_cleanup_scan" };
-  function actionButton(label, pendingText, buildRequests, { chatScoped = false } = {}) {
-    const control = button(actions, label, () => {
+  function actionButton(label, pendingText, buildRequests, { chatScoped = false, root = actions, feedbackTarget = feedback } = {}) {
+    const control = button(root, label, () => {
       if (control.disabled) return;
       if (chatScoped) flushTrackerSettings();
       const id = requestId(), requests = buildRequests();
-      pendingActions.set(id, { control, chatId: chatScoped ? activeChatId : undefined,
+      pendingActions.set(id, { control, feedbackTarget, chatId: chatScoped ? activeChatId : undefined,
         replies: new Set(requests.map(request => actionReply[request.type] ?? "story_action_result")) });
-      feedback.textContent = pendingText; updateButtons();
+      feedbackTarget.textContent = pendingText; updateButtons();
       try { for (const request of requests) send({ ...request, requestId: id }); }
-      catch (error) { pendingActions.delete(id); feedback.textContent = error.message; updateButtons(); }
+      catch (error) { pendingActions.delete(id); feedbackTarget.textContent = error.message; updateButtons(); }
     });
     return control;
   }
@@ -3950,6 +3954,7 @@ export function setup(ctx) {
         : [reprocess, refreshCards, fillIdentity].includes(control) && (chatBusy || !latestStatus?.snapshot));
       if (busy) control.setAttribute("aria-busy", "true"); else control.removeAttribute("aria-busy");
     }
+    for (const control of snapshotContent.querySelectorAll("[data-snapshot-delete]")) control.disabled = chatBusy;
     if (inlineSetup) {
       inlineSetup.create.textContent = createButton.textContent;
       inlineSetup.create.disabled = createButton.disabled; inlineSetup.import.disabled = importButton.disabled;
@@ -3987,17 +3992,45 @@ export function setup(ctx) {
     root.insertBefore(inlineSetup.progress.root, hint); renderSetupProgress();
     updateButtons();
   }
-  function renderSnapshot(snapshot) {
+  function addSnapshotDelete(root, name, kind, entityId, revision) {
+    const confirmation = element("div", "sce-delete-confirmation"), controls = element("div", "sce-actions");
+    confirmation.hidden = true;
+    const remove = button(root, "Delete", () => { remove.hidden = true; confirmation.hidden = false; cancel.focus(); });
+    remove.classList.add("sce-snapshot-delete");
+    remove.setAttribute("aria-label", `Delete ${name} from the latest snapshot`);
+    remove.dataset.snapshotDelete = "";
+    const message = kind === "characters" ? `Delete ${name} and their tracked relationships and objectives from the latest snapshot?`
+      : `Delete ${name} from the latest snapshot?`;
+    confirmation.append(element("div", "sce-hint", message), controls);
+    const cancel = button(controls, "Cancel", () => { confirmation.hidden = true; remove.hidden = false; remove.focus(); });
+    const confirm = actionButton("Confirm Delete", `Deleting ${name}…`, () => [{ type: "story_remove_snapshot_entity", kind, entityId, revision }],
+      { chatScoped: true, root: controls, feedbackTarget: snapshotFeedback });
+    confirm.classList.add("sce-snapshot-delete");
+    confirm.dataset.snapshotDelete = "";
+    root.append(confirmation);
+  }
+  function renderSnapshot(snapshot, removableEntities, revision) {
+    const expanded = new Set([...snapshotContent.querySelectorAll("details[data-snapshot-entry][open]")].map(details => details.dataset.snapshotEntry));
     castVoices.clearProfiles();
     snapshotContent.replaceChildren();
     if (!snapshot) { snapshotContent.append(element("div", "sce-hint", "No tracked scene is available yet.")); return; }
     const labels = { age: "Age", gender: "Gender", date: "Date", time: "Time", weather: "Weather", location: "Location", immediateContext: "Context", proximityAndContact: "Proximity / contact", sceneStatus: "Scene",
       face: "Face", eyes: "Eyes", skin: "Skin", body: "Body", distinguishingFeatures: "Features", hairAndGrooming: "Hair / grooming", dressAndLayers: "Clothing / layers", physicalState: "Condition", position: "Position", activity: "Activity", items: "Items", description: "Description", currentState: "Current state", connections: "Connections" };
-    const record = (title, data) => {
-      const root = element("div", "sce-record"); root.append(element("h4", "", title));
+    const record = (title, data, entry) => {
+      const root = element("div", "sce-record");
+      let fields = root;
+      if (entry) {
+        const details = element("details", "sce-record-details");
+        details.dataset.snapshotEntry = `${entry.kind}:${entry.id}`;
+        details.open = expanded.has(details.dataset.snapshotEntry);
+        fields = element("div", "sce-record-fields");
+        details.append(element("summary", "", title), fields);
+        root.append(details);
+      } else root.append(element("h4", "", title));
       for (const [key, value] of Object.entries(data)) if (value && value !== "Unknown") {
-        const row = element("dl", "sce-row"); row.style.margin = "0"; row.append(element("dt", "", labels[key] ?? key), element("dd", "", String(value))); root.append(row);
+        const row = element("dl", "sce-row"); row.style.margin = "0"; row.append(element("dt", "", labels[key] ?? key), element("dd", "", String(value))); fields.append(row);
       }
+      if (entry && removableEntities?.[entry.kind]?.includes(entry.id)) addSnapshotDelete(fields, entry.name, entry.kind, entry.id, revision);
       snapshotContent.append(root);
       return root;
     };
@@ -4011,13 +4044,14 @@ export function setup(ctx) {
         ...(unresolved ? { Timing: timing } : {}), Countdown: countdown && remainingIsReading ? `${countdown} (last reported)` : countdown });
     }
     for (const char of snapshot.characters ?? []) {
-      const profile = record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`, { age: char.age, gender: char.gender, ...char.appearance, ...char.visible });
+      const profile = record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`,
+        { age: char.age, gender: char.gender, ...char.appearance, ...char.visible }, char.role === "npc" ? { ...char, kind: "characters" } : null);
       castVoices.addProfile(profile, char);
     }
     castVoices.renderProfiles();
     const names = new Map((snapshot.characters ?? []).map(char => [char.id, char.name]));
     for (const rel of snapshot.relationships ?? []) record(`${names.get(rel.fromId) ?? rel.fromId} → ${names.get(rel.toId) ?? rel.toId}`, { Relationship: rel.publicStatus });
-    for (const place of snapshot.places ?? []) record(place.name, { description: place.description, currentState: place.currentState, connections: place.connections });
+    for (const place of snapshot.places ?? []) record(place.name, { description: place.description, currentState: place.currentState, connections: place.connections }, { ...place, kind: "places" });
   }
   function destroyWidget() { if (widget) { try { widget.destroy(); } catch { /* host teardown */ } } widget = widgetButton = null; }
   function updateWidget(status) {
@@ -4078,7 +4112,8 @@ export function setup(ctx) {
     cardNotice.textContent = "The card changed. Use Refresh Card Profiles to rebuild continuity from the edited card and selected history.";
     previewNotice.hidden = Boolean(status.snapshot || !status.setupPreview);
     previewNotice.textContent = previewNotice.hidden ? "" : `Setup incomplete — showing validated profiles and available scene details. ${status.setupPreview.unavailableFields?.length ? `Needs repair: ${status.setupPreview.unavailableFields.join(", ")}. ` : ""}These results are a preview until setup completes.`;
-    renderSnapshot(status.snapshot ?? status.setupPreview?.snapshot); renderSetupChoices(); updateButtons();
+    renderSnapshot(status.snapshot ?? status.setupPreview?.snapshot, status.snapshot ? status.removableEntities : null, status.revision);
+    renderSetupChoices(); updateButtons();
     const diagnosticKey = `${info?.lastAttemptAt ?? 0}:${info?.outcome ?? ""}`;
     if (!showPrivate) { privateText.textContent = "Private state is hidden."; diagnosticText.textContent = ""; diagnosticDetails.hidden = true; }
     else if (status.privateStateIncluded) {
@@ -4116,7 +4151,7 @@ export function setup(ctx) {
     stopProgressTimer(); drawerProgress.root.hidden = true; drawerProgress.details.open = false; drawerProgress.error.textContent = "";
     activeChatId = chatId; castVoices.setChat(chatId); routeGeneration++; latestStatus = null; pendingSetup = null; downloadText = null; download.hidden = true; startupFeedback = "";
     generationBusy = false; lastPrivateRevision = -1; cleanupToken = null; fillMissingSceneDetails = false; sceneChoiceDirty = false;
-    cleanupButton.textContent = cleanupLabel; feedback.textContent = "";
+    cleanupButton.textContent = cleanupLabel; feedback.textContent = snapshotFeedback.textContent = "";
     privateText.textContent = showPrivate ? "Loading private state…" : "Private state is hidden.";
     diagnosticText.textContent = ""; diagnosticDetails.hidden = true; diagnosticDetails.open = false; privateDiagnosticKey = ""; effectiveMode.textContent = trackingHint.textContent = "";
     statusText.textContent = chatId ? "Loading chat continuity…" : "Open a character chat to begin.";
@@ -4136,7 +4171,7 @@ export function setup(ctx) {
     const showActionReply = !payload?.requestId || actionReplyReceived && (pending.chatId === undefined || pending.chatId === activeChatId);
     if (actionReplyReceived && (!pending.replies.size || actionFailed)) {
       pendingActions.delete(payload.requestId); updateButtons();
-      if (showActionReply) feedback.textContent = payload.message ?? "Connections refreshed.";
+      if (showActionReply) pending.feedbackTarget.textContent = payload.message ?? "Connections refreshed.";
     }
     if (payload?.type === "story_chat_deleted" && payload.chatId === activeChatId) changeChat(null);
     if (payload?.type === "story_status") renderStatus(payload);
@@ -4152,7 +4187,10 @@ export function setup(ctx) {
     }
     if (payload?.type === "story_setup_result") handleSetupResult(payload);
     if (payload?.type === "story_cleanup_scan" && showActionReply) { feedback.textContent = payload.message; cleanupToken = payload.count ? payload.token : null; cleanupButton.textContent = cleanupToken ? `Delete ${payload.count} Unused Files` : cleanupLabel; }
-    if (payload?.type === "story_action_result" && showActionReply && (!payload.chatId || payload.chatId === activeChatId)) { feedback.textContent = payload.message; requestStatus(); }
+    if (payload?.type === "story_action_result" && showActionReply && (!payload.chatId || payload.chatId === activeChatId)) {
+      if (!pending) feedback.textContent = payload.message;
+      requestStatus();
+    }
   }));
   cleanups.push(ctx.events.on("CHAT_SWITCHED", payload => changeChat(typeof payload?.chatId === "string" ? payload.chatId : null)));
   cleanups.push(ctx.events.on("CHAT_DELETED", payload => { if ((payload?.id ?? payload?.chatId) === activeChatId) changeChat(null); }));
