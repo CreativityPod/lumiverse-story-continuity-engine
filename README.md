@@ -179,7 +179,7 @@ Use QuickGen 0.3.1 or later for the options below. Grant it **Image Generation**
 
 ### Generate a scene from a reply
 
-Enable QuickGen 0.4.0 or later. Select **Generate Scene with QuickGen** at the left of the Bubble toolbar or in the Minimal footer. The dialog shows the selected swipe and its saved visual details. This works with Cast Voices and Living Cast turned off.
+Enable QuickGen 0.4.0 or later. Select **Generate Scene with QuickGen** at the left of the Bubble toolbar or in the Minimal footer. Expand **Selected reply** in the updated QuickGen dialog to read the full message. The heading shows the swipe position when there are alternatives. The **Context messages** hint accounts for the history available at that reply. This works with Cast Voices and Living Cast turned off.
 
 1. Choose a ComfyUI workflow, Main Preset and characters. For a reference workflow, select an assigned portrait, Saved Portraits or Image Browser where supported.
 2. Choose **Generate Prompt** for a chat-aware preset. SCE uses the tracking LLM connection and up to ten messages ending at that reply. **Apply Prompt** resolves a plain Custom preset directly. **Manual prompt** skips both steps.

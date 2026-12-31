@@ -27,15 +27,17 @@ export function sceneSnapshot(store, history, input) {
     ? buildVisualContext(state, { sources: store.sources, visualCharacterIds: selected.map(c => c.id) }) : "";
   const token = fingerprint([prefixFingerprint(messages, index), store.epoch, state ?? null, partial]);
   if (input.token !== undefined && input.token !== token) throw new Error("The reply or its checkpoint changed. Reopen Generate Scene.");
+  const eligible = state ? messages.slice(context.startIndex).filter(m => isNarrativeMessage(m) && !m.metadata?.quickGen) : [reply];
   const source = { messageId: reply.id, swipeId: reply.swipe_id ?? 0, token, text, visual,
+    swipeCount: Array.isArray(reply.swipes) ? reply.swipes.length : undefined, availableContext: eligible.length,
+    // Keep the original label for older QuickGen clients.
     label: turns.at(-1)?.key === messageKey(reply) ? "Turn " + turns.length : "Message " + (index + 1),
     tracked: !!state, partial,
     warning: state ? partial ? "Tracking is incomplete for this turn." : ""
       : beforeSetup ? "This reply predates the imported setup." : "No valid checkpoint for this reply.",
     characters: cast.map(({ id, name }) => ({ id, name })) };
   const limit = Math.min(10, Math.max(1, Number.isInteger(input.limit) ? input.limit : 3));
-  const rows = state ? messages.slice(context.startIndex).filter(m => isNarrativeMessage(m) && !m.metadata?.quickGen).slice(-limit) : [reply];
-  return { source, selected, rows };
+  return { source, selected, rows: eligible.slice(-limit) };
 }
 
 function sceneLiteral(value) {

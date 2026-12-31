@@ -1815,6 +1815,8 @@ test("Scene reads the selected checkpoint, resolves the Main Preset locally and 
   const h = harness();
   await h.select();
   h.addTurn("Ada looks up at the clock.");
+  const reply = h.messages.get("chat").at(-1);
+  reply.swipes = [reply.content, "An unselected variation", "Another variation"];
   await h.engine.schedule("chat", {}, "owner");
   h.addTurn("Coat removed. Door opened.", "a2");
   await h.engine.schedule("chat", {}, "owner");
@@ -1826,6 +1828,10 @@ test("Scene reads the selected checkpoint, resolves the Main Preset locally and 
   const { data: scene } = await call();
   assert.equal(scene.tracked, true);
   assert.equal(scene.label, "Turn 2");
+  assert.equal(scene.swipeCount, 3);
+  assert.equal(scene.availableContext, 3);
+  assert.equal((await call({ messageId: "a0" })).data.availableContext, 1);
+  assert.doesNotMatch(JSON.stringify(scene), /unselected variation/);
   assert.match(scene.visual, /Blue coat/);
   assert.doesNotMatch(scene.visual, /White shirt|Lantern Guild|Hidden tunnel|Knows the signal/);
   h.setResponse(async () => ({ content: JSON.stringify({ prompt: "Film still", negative_prompt: "text" }) }));
@@ -1847,6 +1853,9 @@ test("Scene reads the selected checkpoint, resolves the Main Preset locally and 
   assert.match((await call(input)).error, /changed/);
   const fallback = (await call()).data;
   assert.equal(fallback.tracked, false);
+  assert.equal(fallback.availableContext, 1);
+  assert.equal(fallback.swipeCount, 3);
+  assert.equal(fallback.swipeId, 1);
   assert.equal(fallback.visual, "");
   const missing = { ...input, token: fallback.token, swipeId: 1 };
   assert.match((await call(missing)).error, /message-only/);
