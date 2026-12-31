@@ -1,4 +1,5 @@
 import { formatDeadlineRemaining, formatStoryClockValue } from "./clock.js";
+import { sceneActions } from "./scene-actions.js";
 import { createCastVoicesUI } from "./cast-voices-ui.js";
 
 const STORY_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4z"/><path d="M20 4h-4a3 3 0 0 0-3 3v14a4 4 0 0 1 4-3h3z"/><path d="M7 8h3M7 12h3M16 8h1M16 12h1"/></svg>';
@@ -667,11 +668,14 @@ export function setup(ctx) {
     }
     if (pending.route === routeGeneration) { downloadText = payload.fileText; download.hidden = false; setupFeedback.textContent = "Setup ready. Select Download JSON File to save it."; }
   }
+  const scenes = sceneActions(ctx, () => activeChatId);
+  cleanups.push(() => scenes.destroy());
   function changeChat(chatId) {
     if (chatId === activeChatId) return;
     flushTrackerSettings();
     clearSetupChoices();
     stopProgressTimer(); drawerProgress.root.hidden = true; drawerProgress.details.open = false; drawerProgress.error.textContent = "";
+    scenes.close();
     activeChatId = chatId; castVoices.setChat(chatId); routeGeneration++; latestStatus = null; pendingSetup = null; downloadText = null; download.hidden = true; startupFeedback = "";
     generationBusy = false; lastPrivateRevision = -1; cleanupToken = null; fillMissingSceneDetails = false; sceneChoiceDirty = false;
     cleanupButton.textContent = cleanupLabel; feedback.textContent = snapshotFeedback.textContent = "";
@@ -718,7 +722,7 @@ export function setup(ctx) {
   cleanups.push(ctx.events.on("CHAT_SWITCHED", payload => changeChat(typeof payload?.chatId === "string" ? payload.chatId : null)));
   cleanups.push(ctx.events.on("CHAT_DELETED", payload => { if ((payload?.id ?? payload?.chatId) === activeChatId) changeChat(null); }));
   for (const name of ["GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED"]) cleanups.push(ctx.events.on(name, payload => { if (payload?.chatId === activeChatId) { generationBusy = name === "GENERATION_STARTED"; updateButtons(); if (name === "GENERATION_ENDED") castVoices.autoPlay(payload); } }));
-  for (const name of ["MESSAGE_SENT", "MESSAGE_EDITED", "MESSAGE_DELETED", "MESSAGE_SWIPED", "SWIPE_EDITED"]) cleanups.push(ctx.events.on(name, payload => { if (activeChatId && payload?.chatId === activeChatId) { castVoices.messageChanged(name, payload); requestStatus(); } }));
+  for (const name of ["MESSAGE_SENT", "MESSAGE_EDITED", "MESSAGE_DELETED", "MESSAGE_SWIPED", "SWIPE_EDITED"]) cleanups.push(ctx.events.on(name, payload => { if (activeChatId && payload?.chatId === activeChatId) { if (name !== "MESSAGE_SENT") scenes.close(); castVoices.messageChanged(name, payload); requestStatus(); } }));
   for (const name of ["CHARACTER_MESSAGE_RENDERED", "USER_MESSAGE_RENDERED"]) cleanups.push(ctx.events.on(name, payload => { if (payload?.chatId === activeChatId && payload.messageId === latestStatus?.setupTargetMessageId) renderSetupChoices(); }));
   cleanups.push(tab.onActivate(() => { requestStatus(); castVoices.activate(); }));
   ctx.ready();

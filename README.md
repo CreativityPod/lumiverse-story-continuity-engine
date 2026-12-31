@@ -177,6 +177,16 @@ Use QuickGen 0.3.1 or later for the options below. Grant it **Image Generation**
 
 ## ImageGen
 
+### Generate a scene from a reply
+
+Enable QuickGen 0.4.0 or later. Select **Generate Scene with QuickGen** at the left of the Bubble toolbar or in the Minimal footer. The dialog shows the selected swipe and its saved visual details. This works with Cast Voices and Living Cast turned off.
+
+1. Choose a ComfyUI workflow, Main Preset and characters. For a reference workflow, select an assigned portrait, Saved Portraits or Image Browser where supported.
+2. Choose **Generate Prompt** for a chat-aware preset. SCE uses the tracking LLM connection and up to ten messages ending at that reply. **Apply Prompt** resolves a plain Custom preset directly. **Manual prompt** skips both steps.
+3. Review the text and choose **Generate Image**. The result stays in the image library. **Insert into chat** adds a new message at the end, leaving earlier replies intact.
+
+If tracking is unavailable, **Use this message only** explicitly limits the draft to that reply. The assigned portrait reflects the current Living Cast choice for this chat and server. See the [Scene guide](IMGGEN.md#quickgen-scene) for details.
+
 Add `{{getchatvar::story_continuity.visual_text_v1}}` to a **Chat-aware Custom** ImageGen preset to describe the visible scene. See the [ImageGen guide](IMGGEN.md) for a sample prompt.
 
 [How tracking works](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)

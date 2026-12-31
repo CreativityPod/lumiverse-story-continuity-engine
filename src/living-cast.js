@@ -14,7 +14,7 @@ const livingModes = {
 };
 const livingDefaults = { names: true, highlight: true, scroll: true, speakerOnly: false,
   hideIdle: false, preloadNext: true, showProgress: true, optionsCollapsed: false };
-function livingPrefs(chatId) {
+export function livingPrefs(chatId) {
   let data;
   try { data = JSON.parse(window.localStorage.getItem(livingKey(chatId))); } catch { /* Disabled by default. */ }
   let origin = livingDefault;
@@ -351,6 +351,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     const current = edit = { controller, trigger };
     const generated = source === 'generate';
     const review = { chatId, name: person.name };
+    if (assigned?.image) review.assignment = { origin: prefs.origin, image: assigned.image, name: person.name };
     let bitmapController;
     signal.addEventListener('abort', () => bitmapController?.abort(), { once: true });
 

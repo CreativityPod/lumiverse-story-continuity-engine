@@ -1,3 +1,8 @@
+# 1.12.0
+
+- Added Generate Scene for completed assistant replies in Bubble and Minimal with QuickGen 0.4.0. The prompt generator uses the selected historical checkpoint and existing Main Preset instructions.
+- Added current Living Cast portrait shortcuts for compatible ComfyUI workflows and preserved saved portrait references on Regenerate.
+
 # 1.11.6
 
 - New branches inherit their parent’s Living Cast settings and portrait assignments on this device. Each chat can then be edited independently.

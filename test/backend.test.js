@@ -1810,3 +1810,71 @@ test("setup flags missing source-backed profile sections and a private deadline 
   assert.ok(drawer.partialUpdates.some(item => item.components.some(row => row.label === "Deadline")));
   assert.equal((await h.engine.status("chat", "owner", true)).countdownDiagnostics[0].name, "Hidden rendezvous");
 });
+
+test("Scene reads the selected checkpoint, resolves the Main Preset locally and never rewinds tracking", async () => {
+  const h = harness();
+  await h.select();
+  h.addTurn("Ada looks up at the clock.");
+  await h.engine.schedule("chat", {}, "owner");
+  h.addTurn("Coat removed. Door opened.", "a2");
+  await h.engine.schedule("chat", {}, "owner");
+  const before = structuredClone([h.files, h.variables, h.messages]);
+  const call = async (input = {}) => {
+    await h.engine.handleFrontend({ chatId: "chat", type: "story_scene_read", requestId: "scene", messageId: "a1", ...input }, "owner");
+    return h.sent.at(-1).payload;
+  };
+  const { data: scene } = await call();
+  assert.equal(scene.tracked, true);
+  assert.equal(scene.label, "Turn 2");
+  assert.match(scene.visual, /Blue coat/);
+  assert.doesNotMatch(scene.visual, /White shirt|Lantern Guild|Hidden tunnel|Knows the signal/);
+  h.setResponse(async () => ({ content: JSON.stringify({ prompt: "Film still", negative_prompt: "text" }) }));
+  const input = { type: "story_scene_prompt", mode: "parsed_custom", limit: 2, token: scene.token, swipeId: scene.swipeId,
+    instructions: "Photograph. {{getchatvar::story_continuity.visual_text_v1}}", extra: "Soft lighting", hasReference: true,
+    referenceCharacterId: "char:ada", characterIds: ["char:ada"] };
+  assert.deepEqual((await call(input)).data, { prompt: "Film still", negativePrompt: "text" });
+  const rows = h.requests.at(-1).messages;
+  assert.deepEqual(rows.slice(1, -1).map(m => m.content), ["Continue", scene.text]);
+  assert.match(rows[0].content, /reference for Ada/);
+  assert.match(rows.at(-1).content, /Photograph.*Blue coat.*Soft lighting/s);
+  assert.doesNotMatch(JSON.stringify(rows), /Coat removed|White shirt|Lantern Guild|\{\{getchatvar/);
+  const count = h.requests.length;
+  assert.equal((await call({ ...input, mode: "custom" })).data.prompt, "Photograph. " + scene.visual);
+  assert.match((await call({ ...input, instructions: "{{getchatvar::future}}" })).error, /Unsupported/);
+  assert.equal(h.requests.length, count);
+  assert.deepEqual([h.files, h.variables, h.messages], before);
+  h.messages.get("chat")[2].swipe_id = 1;
+  assert.match((await call(input)).error, /changed/);
+  const fallback = (await call()).data;
+  assert.equal(fallback.tracked, false);
+  assert.equal(fallback.visual, "");
+  const missing = { ...input, token: fallback.token, swipeId: 1 };
+  assert.match((await call(missing)).error, /message-only/);
+  await call({ ...missing, messageOnly: true });
+  assert.deepEqual(h.requests.at(-1).messages.slice(1, -1).map(m => m.content), [scene.text]);
+  h.messages.get("chat")[2].extra = { hidden: true };
+  assert.match((await call()).error, /unavailable/);
+});
+
+test("Scene rejects an edited transcript during prompt generation and cancels quiet requests", async () => {
+  const h = harness();
+  await h.select();
+  const base = { chatId: "chat", messageId: "a0", requestId: "test", type: "story_scene_read" };
+  const call = payload => h.engine.handleFrontend({ ...base, ...payload }, "owner");
+  await call({});
+  const input = { type: "story_scene_prompt", mode: "parsed_custom", instructions: "Generate", token: h.sent.at(-1).payload.data.token };
+  h.setResponse(async req => {
+    await call({ type: "story_scene_cancel" });
+    assert.ok(req.signal.aborted);
+    return { content: "discard" };
+  });
+  const count = h.sent.length;
+  await call(input);
+  assert.equal(h.sent.length, count);
+  h.setResponse(async () => {
+    h.messages.get("chat")[0].content = "New opening";
+    return { content: "outdated" };
+  });
+  await call(input);
+  assert.match(h.sent.at(-1).payload.error, /changed/);
+});

@@ -5,6 +5,7 @@ import { CHAT_KEYS, RETIRED_CHAT_KEYS, IMPORT_LOADED_TEXT, isInitializationNotic
   validateSetupFile, importedSetupForMessage, exportInitialSetup, injectContinuity } from "./state.js";
 import { DEFAULT_CONFIG, normalizeConfig, runTracker, recoverSetupPreview } from "./tracker.js";
 import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
+import { sceneSnapshot, composeScenePrompt } from "./scene.js";
 import { buildVisualContext } from "./context.js";
 import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
@@ -824,9 +825,40 @@ export function createStoryEngine(api) {
     }).catch(() => {});
   }
 
-  async function handleFrontend(payload, userId) {
+  const sceneJobs = new Map();
+  async function handleScene(payload, userId, frontendSessionId) {
+    const { chatId, requestId, type } = payload;
+    if (typeof chatId !== "string" || !chatId || typeof requestId !== "string" || !requestId) return;
+    const key = JSON.stringify([userKey(userId), chatId, requestId]);
+    if (type === "story_scene_cancel") { sceneJobs.get(key)?.abort(); return; }
+    const result = { type: "story_scene_result", chatId, requestId };
+    const controller = new AbortController();
+    sceneJobs.set(key, controller);
+    try {
+      const read = async () => {
+        if (!has("chats") || selection(userId) !== chatId || !await api.chats.get(chatId, userId))
+          throw new Error("Open the original chat and try again.");
+        return sceneSnapshot(await loadStore(chatId), await api.chat.getMessages(chatId), payload);
+      };
+      const snapshot = await read();
+      controller.signal.throwIfAborted();
+      if (type === "story_scene_prompt") {
+        if (payload.mode === "parsed_custom" && !has("generation")) throw new Error("Grant SCE Generation permission.");
+        const config = await loadConfig();
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeoutMs)]);
+        result.data = await composeScenePrompt(api, snapshot, payload, config, userId, signal);
+        await read();
+      } else result.data = snapshot.source;
+      if (selection(userId) !== chatId) throw new Error("Chat changed.");
+    } catch (error) { result.error = error.message; }
+    finally { sceneJobs.delete(key); }
+    if (!controller.signal.aborted) api.sendToFrontend(result, userId, { frontendSessionId });
+  }
+
+  async function handleFrontend(payload, userId, frontendSessionId) {
     const type = payload?.type;
     if (!type?.startsWith("story_")) return;
+    if (["story_scene_read", "story_scene_prompt", "story_scene_cancel"].includes(type)) return handleScene(payload, userId, frontendSessionId);
     if (type === "story_cast_voice_decide" || type === "story_cast_voice_decision_cancel")
       return handleCastDecision(payload, userId, type === "story_cast_voice_decision_cancel");
     if (type === "story_cast_voice_preview_get" || type === "story_cast_voice_preview_save") {
