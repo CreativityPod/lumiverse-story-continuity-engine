@@ -1814,10 +1814,14 @@ test("setup flags missing source-backed profile sections and a private deadline 
 test("Scene reads the selected checkpoint, resolves the Main Preset locally and never rewinds tracking", async () => {
   const h = harness();
   await h.select();
+  const tracked = fixtureState();
+  tracked.world.location = "{{user}}'s railway station";
+  h.setResponse(async () => ({ content: JSON.stringify(modelOutput(tracked)) }));
   h.addTurn("Ada looks up at the clock.");
   const reply = h.messages.get("chat").at(-1);
   reply.swipes = [reply.content, "An unselected variation", "Another variation"];
   await h.engine.schedule("chat", {}, "owner");
+  h.setResponse(null);
   h.addTurn("Coat removed. Door opened.", "a2");
   await h.engine.schedule("chat", {}, "owner");
   const before = structuredClone([h.files, h.variables, h.messages]);
@@ -1842,12 +1846,16 @@ test("Scene reads the selected checkpoint, resolves the Main Preset locally and 
   const rows = h.requests.at(-1).messages;
   assert.deepEqual(rows.slice(1, -1).map(m => m.content), ["Continue", scene.text]);
   assert.match(rows[0].content, /reference for Ada/);
-  assert.match(rows.at(-1).content, /Photograph.*Blue coat.*Soft lighting/s);
+  assert.match(rows.at(-1).content, /Photograph.*\{\{user\}\}'s railway station.*Blue coat.*Soft lighting/s);
   assert.doesNotMatch(JSON.stringify(rows), /Coat removed|White shirt|Lantern Guild|\{\{getchatvar/);
   const count = h.requests.length;
   assert.equal((await call({ ...input, mode: "custom" })).data.prompt, "Photograph. " + scene.visual);
-  assert.match((await call({ ...input, instructions: "{{getchatvar::future}}" })).error, /Unsupported/);
   assert.equal(h.requests.length, count);
+  h.setResponse(async () => ({ content: "{{user}} watches the scene." }));
+  const withMacro = await call({ ...input, negativePrompt: "<bot>", instructions: "Photograph {{getchatvar::future}}." });
+  assert.deepEqual(withMacro.data, { prompt: "{{user}} watches the scene.", negativePrompt: "<bot>" });
+  assert.match(h.requests.at(-1).messages.at(-1).content, /Photograph .*future/);
+  h.setResponse(async () => ({ content: JSON.stringify({ prompt: "Film still", negative_prompt: "text" }) }));
   assert.deepEqual([h.files, h.variables, h.messages], before);
   h.messages.get("chat")[2].swipe_id = 1;
   assert.match((await call(input)).error, /changed/);
