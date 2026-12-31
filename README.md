@@ -60,7 +60,7 @@ The status at the top shows whether SCE is ready, updating or needs attention. *
 
 **Cast Voices** adds [spoken dialogue](#cast-voices) and [animated portraits](#living-cast). Both are optional.
 
-**Continuity snapshot** shows the current scene, deadlines, cast, public relationships and places. Select an NPC or place name to expand its details. With Cast Voices on, the voice menu stays visible when the NPC is collapsed.
+**Continuity snapshot** shows the current scene, deadlines, cast, public relationships and places. Select **World and current scene**, a character name or a place name to expand its details. Each section starts collapsed and keeps its open or closed state as the snapshot updates. The main character and NPC voice menus stay visible below their headings when collapsed. The user character has no voice menu.
 
 Expand a play-time NPC or place and select **Delete** to remove it from the latest snapshot. Deleting an NPC also removes their tracked relationships and objectives from that snapshot. SCE protects the original setup and names it finds in saved card or lore sources. Earlier snapshots and chat messages are preserved. Reprocessing turns or encountering the entity again can bring it back.
 

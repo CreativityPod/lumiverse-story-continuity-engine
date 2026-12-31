@@ -5,7 +5,7 @@ import { JSDOM } from "jsdom";
 import { setup } from "../src/frontend.js";
 import { publicTrackerSnapshot } from "../src/schemas.js";
 import { DEFAULT_CAST_PREVIEW_TEXT } from "../src/cast-voices.js";
-import { fixtureState } from "./fixtures.js";
+import { character, fixtureState } from "./fixtures.js";
 
 function mountHarness(native = false, extensions = {}, initialize) {
   const dom = new JSDOM("<!doctype html><html><body><main></main></body></html>", { url: "http://localhost" });
@@ -1049,6 +1049,41 @@ for (const native of [false, true]) test(`Jev settings and unavailable saved Dec
     assert.deepEqual(h.sent.slice(-2).map(message => message.type), ["story_get_connections", "story_get_retrieval_connections"]);
   } finally { h.restore(); }
 });
+test("world, main and user details collapse independently with only the main voice outside the details", () => {
+  const h = mountHarness(false, { connections: { list: async () => [] },
+    messages: { getContent: () => null, getRecent: () => [] }, tts: { stop() {} } });
+  try {
+    const state = fixtureState();
+    state.characters.push(character("user", "user"));
+    const show = () => h.status({ snapshot: publicTrackerSnapshot(state), canUseCastVoices: true });
+    const entry = key => document.querySelector(`details[data-snapshot-entry="${key}"]`);
+    const world = () => entry("world"), main = () => entry("characters:char:ada"), user = () => entry("characters:user");
+    show();
+    assert.deepEqual([world(), main(), user()].map(group => group.querySelector("summary").textContent),
+      ["World and current scene", "Ada · Main character", "Traveler · User character"]);
+    assert.deepEqual([world().open, main().open, user().open], [false, false, false]);
+    const voice = document.querySelector('[aria-label="Voice for Ada"]');
+    assert.equal(voice.closest(".sce-record"), main().parentElement);
+    assert.equal(voice.closest("details"), null);
+    assert.equal(user().parentElement.querySelector("select"), null);
+    world().querySelector("summary").click();
+    user().querySelector("summary").click();
+    assert.deepEqual([world().open, main().open, user().open], [true, false, true]);
+    state.world.weather = "Snow";
+    state.characters.reverse();
+    show();
+    assert.deepEqual([world().open, main().open, user().open], [true, false, true]);
+    assert.match(world().textContent, /Snow/);
+    main().querySelector("summary").click();
+    world().querySelector("summary").click();
+    show();
+    assert.deepEqual([world().open, main().open, user().open], [false, true, true]);
+    assert.equal(main().parentElement.querySelectorAll('[aria-label="Voice for Ada"]').length, 1);
+    assert.equal(user().parentElement.querySelector("select"), null);
+    assert.equal(document.querySelector("[data-snapshot-delete]"), null);
+  } finally { h.restore(); }
+});
+
 test("NPC and place details collapse independently and keep NPC voice controls accessible", () => {
   const h = mountHarness(false, { connections: { list: async () => [] },
     messages: { getContent: () => null, getRecent: () => [] }, tts: { stop() {} } });
@@ -1107,7 +1142,7 @@ test("drawer dates omit years and exact times show AM/PM with narrative descript
     const snapshot = publicTrackerSnapshot(fixtureState());
     Object.assign(snapshot.world, { date: "2031-10-17 (Fall)", time: "14:54" });
     h.status({ snapshot });
-    const world = [...document.querySelectorAll(".sce-record")].find(record => record.querySelector("h4").textContent === "World and current scene");
+    const world = document.querySelector('[data-snapshot-entry="world"]');
     assert.ok(world.textContent.includes("October 17 (Fall)")); assert.ok(world.textContent.includes("02:54 PM (Afternoon)"));
     assert.ok(!world.textContent.includes("2031")); assert.equal(snapshot.world.time, "14:54");
     Object.assign(snapshot.world, { date: "Fall", time: "Late afternoon" }); h.status({ snapshot });
@@ -1122,7 +1157,7 @@ test("the deadline drawer uses the scene's date and time format and shows the la
     state.deadlines = [{ id: "deadline:alarm", name: "Alarm", dueAt: "Unknown", timing: "48 hours from the start",
       remaining: "47h", status: "active", visibility: "public", sourceMessageId: "card-baseline" }];
     h.status({ snapshot: publicTrackerSnapshot(state) });
-    const rows = () => [...document.querySelectorAll(".sce-record")].find(record => record.querySelector("h4").textContent === "Alarm").textContent;
+    const rows = () => [...document.querySelectorAll(".sce-record")].find(record => record.querySelector("h4")?.textContent === "Alarm").textContent;
     assert.match(rows(), /Due atUnresolved/);
     assert.match(rows(), /Countdown47 hours remaining \(last reported\)/);
     Object.assign(state.world, { date: "2031-12-31", time: "23:50" });
@@ -1141,14 +1176,14 @@ test("drawer displays age/gender and provides a scoped action for older chats", 
   try {
     const state = fixtureState(); Object.assign(state.characters[0].profile, { age: "Early thirties", gender: "Woman" });
     h.status({ snapshot: publicTrackerSnapshot(state) });
-    const record = [...document.querySelectorAll(".sce-record")].find(node => node.querySelector("h4")?.textContent.includes("Ada"));
+    const record = document.querySelector('[data-snapshot-entry="characters:char:ada"]');
     assert.ok(record.textContent.includes("AgeEarly thirties")); assert.ok(record.textContent.includes("GenderWoman"));
     assert.ok(!record.textContent.includes("Lantern Guild"));
     const button = h.button("Fill Missing Age / Gender"); assert.equal(button.disabled, false); button.click();
     assert.equal(h.sent.at(-1).type, "story_fill_identity"); assert.equal(h.sent.at(-1).chatId, "chat");
     h.status({ processing: true }); assert.equal(button.disabled, true);
     h.status({ snapshot: publicTrackerSnapshot(fixtureState()) });
-    const blank = [...document.querySelectorAll(".sce-record")].find(node => node.querySelector("h4")?.textContent.includes("Ada"));
+    const blank = document.querySelector('[data-snapshot-entry="characters:char:ada"]');
     assert.ok(![...blank.querySelectorAll("dt")].some(node => ["Age", "Gender"].includes(node.textContent)));
   } finally { h.restore(); }
 });

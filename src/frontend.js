@@ -540,13 +540,13 @@ export function setup(ctx) {
     if (!snapshot) { snapshotContent.append(element("div", "sce-hint", "No tracked scene is available yet.")); return; }
     const labels = { age: "Age", gender: "Gender", date: "Date", time: "Time", weather: "Weather", location: "Location", immediateContext: "Context", proximityAndContact: "Proximity / contact", sceneStatus: "Scene",
       face: "Face", eyes: "Eyes", skin: "Skin", body: "Body", distinguishingFeatures: "Features", hairAndGrooming: "Hair / grooming", dressAndLayers: "Clothing / layers", physicalState: "Condition", position: "Position", activity: "Activity", items: "Items", description: "Description", currentState: "Current state", connections: "Connections" };
-    const record = (title, data, entry) => {
+    const record = (title, data, entryKey, removable) => {
       const root = element("div", "sce-record");
       let fields = root;
-      if (entry) {
+      if (entryKey) {
         const details = element("details", "sce-record-details");
-        details.dataset.snapshotEntry = `${entry.kind}:${entry.id}`;
-        details.open = expanded.has(details.dataset.snapshotEntry);
+        details.dataset.snapshotEntry = entryKey;
+        details.open = expanded.has(entryKey);
         fields = element("div", "sce-record-fields");
         details.append(element("summary", "", title), fields);
         root.append(details);
@@ -554,11 +554,13 @@ export function setup(ctx) {
       for (const [key, value] of Object.entries(data)) if (value && value !== "Unknown") {
         const row = element("dl", "sce-row"); row.style.margin = "0"; row.append(element("dt", "", labels[key] ?? key), element("dd", "", String(value))); fields.append(row);
       }
-      if (entry && removableEntities?.[entry.kind]?.includes(entry.id)) addSnapshotDelete(fields, entry.name, entry.kind, entry.id, revision);
+      if (removable && removableEntities?.[removable.kind]?.includes(removable.id)) {
+        addSnapshotDelete(fields, removable.name, removable.kind, removable.id, revision);
+      }
       snapshotContent.append(root);
       return root;
     };
-    record("World and current scene", { ...snapshot.world, date: formatStoryClockValue("date", snapshot.world.date), time: formatStoryClockValue("time", snapshot.world.time) });
+    record("World and current scene", { ...snapshot.world, date: formatStoryClockValue("date", snapshot.world.date), time: formatStoryClockValue("time", snapshot.world.time) }, "world");
     for (const { name, dueAt, timing, remainingSeconds, remainingIsReading } of snapshot.deadlines ?? []) {
       const unresolved = !dueAt || dueAt === "Unknown";
       const [date, time] = unresolved ? [] : dueAt.split("T");
@@ -569,13 +571,14 @@ export function setup(ctx) {
     }
     for (const char of snapshot.characters ?? []) {
       const profile = record(`${char.name} · ${char.role === "npc" ? "NPC" : char.role === "user" ? "User character" : "Main character"}`,
-        { age: char.age, gender: char.gender, ...char.appearance, ...char.visible }, char.role === "npc" ? { ...char, kind: "characters" } : null);
+        { age: char.age, gender: char.gender, ...char.appearance, ...char.visible }, `characters:${char.id}`,
+        char.role === "npc" ? { ...char, kind: "characters" } : null);
       castVoices.addProfile(profile, char);
     }
     castVoices.renderProfiles();
     const names = new Map((snapshot.characters ?? []).map(char => [char.id, char.name]));
     for (const rel of snapshot.relationships ?? []) record(`${names.get(rel.fromId) ?? rel.fromId} → ${names.get(rel.toId) ?? rel.toId}`, { Relationship: rel.publicStatus });
-    for (const place of snapshot.places ?? []) record(place.name, { description: place.description, currentState: place.currentState, connections: place.connections }, { ...place, kind: "places" });
+    for (const place of snapshot.places ?? []) record(place.name, { description: place.description, currentState: place.currentState, connections: place.connections }, `places:${place.id}`, { ...place, kind: "places" });
   }
   function destroyWidget() { if (widget) { try { widget.destroy(); } catch { /* host teardown */ } } widget = widgetButton = null; }
   function updateWidget(status) {
