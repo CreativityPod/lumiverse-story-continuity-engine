@@ -113,6 +113,8 @@ function livingPicker(ctx, onChange, { provider, prefix, name, missing, update, 
         && typeof ref.prompt === 'string' && typeof ref.connectionId === 'string' && typeof ref.workflowId === 'string') {
         review.reference = { prompt: ref.prompt, connectionId: ref.connectionId, workflowId: ref.workflowId };
         if (ref.imageId) review.reference.imageId = ref.imageId;
+        if (ref.files) review.reference.files = Object.fromEntries(Object.entries(ref.files).filter(([key, value]) =>
+          /^[\w-]+:image$/.test(key) && typeof value === 'string' && /^LivingCast\/portraits\/[a-f0-9]{64}(?: \(\d+\))?\.(png|jpe?g|webp)$/.test(value)));
       }
       return { file, ...review };
     },

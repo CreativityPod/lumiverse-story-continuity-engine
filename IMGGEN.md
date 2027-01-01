@@ -75,3 +75,13 @@ Whole field values or records may be omitted, while complete canonical JSON
 remains saved. The image budget is spent entirely on observable fields.
 JSON integrations can use `story_continuity.public_v2` for observable state plus
 age and gender.
+
+## QuickGen Scene
+
+QuickGen reads Main Presets when the dialog opens. SCE uses the selected preset instructions, the chosen subjects and a history window ending at the selected swipe. The default window is three visible messages, including the selected reply. The selected checkpoint supplies the scene even when the live story has moved on. The review flags incomplete tracking.
+
+SCE expands `{{getchatvar::story_continuity.visual_text_v1}}` from that checkpoint in the positive and negative instructions. If the preset omits this macro, SCE includes the visual description separately for chat-aware generation. Disabling tracked details or confirming message-only mode leaves the macro empty. Other macros remain in the text for review or for the prompt-writing model to interpret from the supplied scene. QuickGen warns if an editable image prompt still contains a live macro. Users can edit the prompt or proceed with generation, where Lumiverse may expand the macro using the current chat.
+
+**Generate Prompt** uses SCE's tracking connection or the host default. The LLM receives text, including optional identity guidance. The reference file goes to ComfyUI. **Generate Image** sends the reviewed prompt with native parsing disabled. Regenerate reuses this text, workflow and reference. Editing a message or changing swipes can invalidate the review. Reopen it to use the updated history.
+
+A custom field mapped to the standard Load Image node accepts a verified file on the selected server. Saved Portraits requires ComfyUI-LivingCast and QuickGen's CORS Proxy permission. An assigned shortcut requires the same server origin as the device's Living Cast assignment. Image Browser requires a mapped `init_image` and Images permissions. When the same field supports both sources, an Image Browser selection overrides the file. Choosing a portrait for that input removes the override.

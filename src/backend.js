@@ -1,10 +1,11 @@
 import { normalizePartialUpdate, normalizeAcceptedUpdates, activePartialUpdates } from "./partial.js";
 import { validateState, publicTrackerSnapshot, remapStateSources } from "./schemas.js";
 import { CHAT_KEYS, RETIRED_CHAT_KEYS, IMPORT_LOADED_TEXT, isInitializationNotice, stripInitializationNotices, isHiddenMessage, isNarrativeMessage, speakerId, cardSources, changedSetupTexts, fingerprint, isSpecializedCard, contentToText,
-  transcriptContext, listEligibleTurns, prefixFingerprint, createStore, normalizeStore, validCheckpointPrefix,
+  transcriptContext, listEligibleTurns, prefixFingerprint, createStore, normalizeStore, validCheckpointPrefix, removableSnapshotEntities,
   validateSetupFile, importedSetupForMessage, exportInitialSetup, injectContinuity } from "./state.js";
 import { DEFAULT_CONFIG, normalizeConfig, runTracker, recoverSetupPreview } from "./tracker.js";
 import { TRACKER_CONTRACT_VERSION } from "./protocol.js";
+import { sceneSnapshot, composeScenePrompt } from "./scene.js";
 import { buildVisualContext } from "./context.js";
 import { createInitialWorldDefaults, countdownValue, deadlineRemainingSeconds } from "./clock.js";
 import { retrieveRelevantState, decisionRetrievalAvailability, clearRetrievalCache } from "./retrieval.js";
@@ -173,6 +174,7 @@ export function createStoryEngine(api) {
           reviewSource: issue.code === "review_source_section", shortened: issue.code === "truncated_text", ...(issue.originalLength ? { originalLength: issue.originalLength } : {}) }))) })),
       revision: store?.revision ?? 0, lastRevisionAt: store?.lastRevisionAt ?? "", cardChanged: Boolean(store?.pendingCardFingerprint),
       snapshot: store && !store.blocked ? publicTrackerSnapshot(store.current) : null, canExport: Boolean(store?.initialSetup),
+      removableEntities: ["active", "partial"].includes(code) && !generating.has(chatId) ? removableSnapshotEntities(store) : null,
       ...castPlaybackSettings(castChat ? store.castVoices : defaultCastVoices, castCard), canUseCastVoices: Boolean(castChat),
       setupPreview: !store?.blocked && !store?.current && store?.setupDraft ? {
         snapshot: previewForDrawer(store.setupDraft), unavailableFields: store.setupDraft.unavailableFields, capturedAt: store.setupDraft.capturedAt,
@@ -726,6 +728,50 @@ export function createStoryEngine(api) {
     });
   }
 
+  async function removeSnapshotEntity(chatId, userId, { kind, entityId, revision }) {
+    return enqueue(chatId, async () => {
+      const store = await loadStore(chatId), config = await loadConfig();
+      if (!config.enabled || required.some(permission => !has(permission))) throw new Error("Enable tracking and grant the required permissions first.");
+      const canEdit = () => selection(userId) === chatId && !generating.has(chatId) && !deleted.has(chatId);
+      const stale = "The latest snapshot changed. Wait for tracking to finish and try again.";
+      if (!canEdit() || store.revision !== revision || !store.current || store.blocked || store.lastError) throw new Error(stale);
+      if (!["characters", "places"].includes(kind) || !removableSnapshotEntities(store)[kind].includes(entityId)) {
+        throw new Error("Only NPCs and places added during play can be deleted from the latest snapshot.");
+      }
+      const messages = await api.chat.getMessages(chatId), context = transcriptContext(messages);
+      const turns = listEligibleTurns(messages, context, store.sources), turn = turns.at(-1);
+      const prefix = validCheckpointPrefix(store, turns);
+      if (!turn || prefix.count !== turns.length || fingerprint(prefix.previousState) !== fingerprint(store.current)) throw new Error(stale);
+      const fresh = await getSources(chatId, messages, userId);
+      const epoch = context.anchor ? `import:${context.anchor.id}` : `cards:${fresh.cards.map(card => card.id).join(",")}`;
+      if (store.epoch !== epoch || isSpecializedCard(fresh.cards, messages)
+        || (context.anchor ? store.sourceFingerprint !== context.anchor.fingerprint : store.sources.selectedOpening !== fresh.sources.selectedOpening)) throw new Error(stale);
+
+      const checkpoint = prefix.checkpoints[turn.key], state = checkpoint.state;
+      const entity = state[kind].find(entry => entry.id === entityId);
+      const removed = new Map([[kind, new Set([entityId])]]);
+      if (kind === "characters") {
+        removed.set("relationships", new Set(state.relationships.filter(rel => rel.fromId === entityId || rel.toId === entityId).map(rel => rel.id)));
+        removed.set("objectives", new Set(state.objectives.filter(objective => objective.ownerId === entityId).map(objective => objective.id)));
+      }
+      for (const [collection, ids] of removed) state[collection] = state[collection].filter(entry => !ids.has(entry.id));
+      const retained = entry => !removed.get(entry.kind)?.has(entry.id);
+      if (checkpoint.partial) checkpoint.partial = normalizePartialUpdate({ ...checkpoint.partial, issues: checkpoint.partial.issues.filter(retained) });
+      checkpoint.acceptedUpdates = checkpoint.acceptedUpdates?.filter(retained);
+      checkpoint.state = validateState(state);
+
+      const latest = await api.chat.getMessages(chatId);
+      if (!canEdit() || required.some(permission => !has(permission)) || prefixFingerprint(latest, latest.length - 1) !== prefixFingerprint(messages, messages.length - 1)) throw new Error(stale);
+      store.checkpoints[turn.key] = checkpoint;
+      store.current = checkpoint.state;
+      commitRevision(store);
+      await saveStore(store);
+      try { await mirror(store); }
+      catch { api.log.warn("Snapshot deletion was saved, but continuity mirrors could not be updated."); }
+      return `Deleted ${entity.name} from the latest continuity snapshot.`;
+    });
+  }
+
   async function readCastVoiceMessage(chatId, messageId) {
     const find = messages => messages.find(entry => entry.id === messageId);
     const lean = api.host?.capabilities?.["chat-lean-messages-v1"] >= 1;
@@ -779,9 +825,40 @@ export function createStoryEngine(api) {
     }).catch(() => {});
   }
 
-  async function handleFrontend(payload, userId) {
+  const sceneJobs = new Map();
+  async function handleScene(payload, userId, frontendSessionId) {
+    const { chatId, requestId, type } = payload;
+    if (typeof chatId !== "string" || !chatId || typeof requestId !== "string" || !requestId) return;
+    const key = JSON.stringify([userKey(userId), chatId, requestId]);
+    if (type === "story_scene_cancel") { sceneJobs.get(key)?.abort(); return; }
+    const result = { type: "story_scene_result", chatId, requestId };
+    const controller = new AbortController();
+    sceneJobs.set(key, controller);
+    try {
+      const read = async () => {
+        if (!has("chats") || selection(userId) !== chatId || !await api.chats.get(chatId, userId))
+          throw new Error("Open the original chat and try again.");
+        return sceneSnapshot(await loadStore(chatId), await api.chat.getMessages(chatId), payload);
+      };
+      const snapshot = await read();
+      controller.signal.throwIfAborted();
+      if (type === "story_scene_prompt") {
+        if (payload.mode === "parsed_custom" && !has("generation")) throw new Error("Grant SCE Generation permission.");
+        const config = await loadConfig();
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeoutMs)]);
+        result.data = await composeScenePrompt(api, snapshot, payload, config, userId, signal);
+        await read();
+      } else result.data = snapshot.source;
+      if (selection(userId) !== chatId) throw new Error("Chat changed.");
+    } catch (error) { result.error = error.message; }
+    finally { sceneJobs.delete(key); }
+    if (!controller.signal.aborted) api.sendToFrontend(result, userId, { frontendSessionId });
+  }
+
+  async function handleFrontend(payload, userId, frontendSessionId) {
     const type = payload?.type;
     if (!type?.startsWith("story_")) return;
+    if (["story_scene_read", "story_scene_prompt", "story_scene_cancel"].includes(type)) return handleScene(payload, userId, frontendSessionId);
     if (type === "story_cast_voice_decide" || type === "story_cast_voice_decision_cancel")
       return handleCastDecision(payload, userId, type === "story_cast_voice_decision_cancel");
     if (type === "story_cast_voice_preview_get" || type === "story_cast_voice_preview_save") {
@@ -940,6 +1017,9 @@ export function createStoryEngine(api) {
         send({ type: "story_setup_result", chatId, requestId: payload.requestId, ok: true, message: "Initial profiles and story state are ready." }, userId);
       } else if (type === "story_fill_identity") {
         const message = await fillMissingIdentity(chatId, userId, payload.includePrivate);
+        send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message }, userId);
+      } else if (type === "story_remove_snapshot_entity") {
+        const message = await removeSnapshotEntity(chatId, userId, payload);
         send({ type: "story_action_result", requestId: payload.requestId, chatId, ok: true, message }, userId);
       } else if (type === "story_reprocess" || type === "story_retry_partial" || type === "story_refresh_cards") {
         await schedule(chatId, { reprocess: type === "story_reprocess", retryPartial: type === "story_retry_partial", refreshCards: type === "story_refresh_cards", includePrivate: payload.includePrivate }, userId);

@@ -100,8 +100,12 @@ export function portraitCrop(bitmap, { element, button, cancel, save, regenerate
       use.disabled = reset.disabled = slider.disabled = false;
     }
   }, true);
-  editor.append(element('div', 'sce-hint', 'Frame one face. Drag the square to move it or a corner to resize. Tap to center or use the arrow keys.'),
-    layout, status, actions);
+  const heading = element('div', 'sce-crop-heading');
+  heading.append(element('div', 'sce-hint', 'Frame one face. Drag the square to move it or a corner to resize. Tap to center or use the arrow keys.'));
+  const close = button(heading, '×', cancel);
+  close.classList.add('sce-crop-close');
+  close.setAttribute('aria-label', 'Close crop editor');
+  editor.append(heading, layout, status, actions);
 
   let square, drag;
   function draw(next) {
@@ -158,9 +162,6 @@ export function portraitCrop(bitmap, { element, button, cancel, save, regenerate
       : portraitSquare(width, height, start.x + dx, start.y + dy, start.side));
   });
   photo.addEventListener('lostpointercapture', event => { if (drag?.id === event.pointerId) drag = null; });
-  editor.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { event.stopPropagation(); cancel(); }
-  });
   center();
   return editor;
 }

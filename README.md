@@ -60,7 +60,9 @@ The status at the top shows whether SCE is ready, updating or needs attention. *
 
 **Cast Voices** adds [spoken dialogue](#cast-voices) and [animated portraits](#living-cast). Both are optional.
 
-**Continuity snapshot** shows the current time, weather, location, deadlines, character appearances, belongings, public relationships and places. With Cast Voices on, use the voice menu beside a character to override their default voice for this chat.
+**Continuity snapshot** shows the current scene, deadlines, cast, public relationships and places. Select **World and current scene**, a character name or a place name to expand its details. Each section starts collapsed and keeps its open or closed state as the snapshot updates. The main character and NPC voice menus stay visible below their headings when collapsed. The user character has no voice menu.
+
+Expand a play-time NPC or place and select **Delete** to remove it from the latest snapshot. Deleting an NPC also removes their tracked relationships and objectives from that snapshot. SCE protects the original setup and names it finds in saved card or lore sources. Earlier snapshots and chat messages are preserved. Reprocessing turns or encountering the entity again can bring it back.
 
 ### Actions
 
@@ -150,6 +152,7 @@ When you branch a chat, the new chat copies its parent’s Living Cast settings 
 | **Saved Portraits** | Reuse an existing portrait from this ComfyUI server without cropping it again. |
 | **Generate** | Opens [QuickGen](https://github.com/CreativityPod/lumiverse-quick-gen) for a main character or NPC. |
 | **Crop size** · **Reset** | Drag the square to frame one face. Resize with a corner or slider. Reset restores the largest centered square. |
+| **×** · **Cancel** | Discard the crop and return to Manage Living Cast. Clicking outside the editor keeps the crop open. |
 | **Regenerate** · **Use portrait** | Regenerate reopens QuickGen with your edits. Use portrait confirms the selection. **Cancel** keeps the previous assignment. |
 | **Remove** | Unassigns the portrait. The saved file remains on ComfyUI. |
 
@@ -174,6 +177,16 @@ Use QuickGen 0.3.1 or later for the options below. Grant it **Image Generation**
 </details>
 
 ## ImageGen
+
+### Generate a scene from a reply
+
+Enable QuickGen 0.4.0 or later. Select **Generate Scene with QuickGen** at the left of the Bubble toolbar or in the Minimal footer. Expand **Selected reply** in the updated QuickGen dialog to read the full message. The heading shows the swipe position when there are alternatives. The **Context messages** hint accounts for the history available at that reply. This works with Cast Voices and Living Cast turned off.
+
+1. Choose a ComfyUI workflow, Main Preset and characters. For a reference workflow, select an assigned portrait, Saved Portraits or Image Browser where supported.
+2. Choose **Generate Prompt** for a chat-aware preset. SCE uses the tracking LLM connection and up to ten messages ending at that reply. **Apply Prompt** resolves a plain Custom preset directly. **Manual prompt** skips both steps.
+3. Review the text and choose **Generate Image**. The result stays in the image library. **Insert into chat** adds a new message at the end, leaving earlier replies intact.
+
+If tracking is unavailable, **Use this message only** explicitly limits the draft to that reply. The assigned portrait reflects the current Living Cast choice for this chat and server. See the [Scene guide](IMGGEN.md#quickgen-scene) for details.
 
 Add `{{getchatvar::story_continuity.visual_text_v1}}` to a **Chat-aware Custom** ImageGen preset to describe the visible scene. See the [ImageGen guide](IMGGEN.md) for a sample prompt.
 

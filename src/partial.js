@@ -81,6 +81,11 @@ export function activePartialUpdates(store) {
     const accepted = normalizeAcceptedUpdates([...changedStateFields(previous, checkpoint.state), ...(normalizeAcceptedUpdates(checkpoint.acceptedUpdates) ?? [])]);
     for (const [key, entry] of pending) {
       const issue = entry.issue;
+      if (issue.kind !== "world" && issue.id && previous?.[issue.kind]?.some(record => record.id === issue.id)
+        && !checkpoint.state?.[issue.kind]?.some(record => record.id === issue.id)) {
+        pending.delete(key);
+        continue;
+      }
       const receipt = accepted.find(update => update.kind === issue.kind && (issue.kind === "world" || issue.id && update.id === issue.id));
       // Unidentified failures cannot be matched by an array index or stale alias.
       const required = issue.fields ?? trackerFieldPaths(issue.kind);

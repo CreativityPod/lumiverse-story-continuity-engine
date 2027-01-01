@@ -53,6 +53,10 @@ export function selectRelevantState(state, text = "", { focusCharacterId, retrie
 // A projection is never parsed back as canonical state.
 export function buildRoleplayContext(state, text = "", options = {}) {
   const selected = selectRelevantState(state, text, options.visualOnly ? { ...options, retrievedIds: undefined } : options);
+  if (options.visualOnly && options.visualCharacterIds) {
+    const ids = new Set(options.visualCharacterIds);
+    selected.characters = state.characters.filter(char => ids.has(char.id));
+  }
   const registry = createAliasRegistry(options.sources, state);
   const compact = encodeModelState(compactPromptState(selected), registry);
   const limit = Math.max(1200, Math.min(64000, options.maxChars ?? ROLEPLAY_CONTEXT_CHARS));
