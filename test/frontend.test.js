@@ -1908,6 +1908,67 @@ test('Living Cast restores separate local and LAN assignments across restarts an
   } finally { h.restore(); }
 });
 
+test('Living Cast follows the chat in this window even when server switch events are late or missing', () => {
+  let onChat;
+  const h = mountHarness(false, {
+    getActiveChat: () => ({ chatId: null }),
+    state: {
+      get(id) { assert.equal(id, 'chat.active'); return { chatId: 'chat' }; },
+      subscribe(id, listener) {
+        assert.equal(id, 'chat.active');
+        onChat = listener;
+        return () => { onChat = undefined; };
+      },
+    },
+    connections: { list: async () => [] },
+    messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem('sce:living:settings:chat', JSON.stringify({
+    enabled: true, origin: 'http://127.0.0.1:8188', portraits: [{ id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'none' }],
+  })));
+  const stage = () => document.querySelector('.sce-living-stage');
+  const status = () => h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+  const switchEvent = chatId => h.events.get('CHAT_SWITCHED')({ chatId });
+  const statusRequests = () => h.sent.filter(payload => payload.type === 'story_get_status');
+  try {
+    assert.equal(statusRequests().at(-1)?.chatId, 'chat');
+    status();
+    const original = stage();
+    assert(original);
+    switchEvent(null);
+    switchEvent('other');
+    h.status({ chatId: null, code: 'idle', snapshot: null });
+    assert.equal(stage(), original, 'another window cannot close the current chat widget');
+
+    onChat({ chatId: null });
+    assert(!original.isConnected, 'leaving the chat closes the widget immediately');
+    switchEvent('chat');
+    status();
+    assert.equal(stage(), null, 'a server switch and status cannot restore the widget on Home');
+    const onHome = statusRequests().length;
+    h.events.get('CONNECTED')({});
+    assert.equal(statusRequests().length, onHome);
+
+    onChat({ chatId: 'chat' });
+    assert.equal(statusRequests().at(-1)?.chatId, 'chat');
+    assert.equal(statusRequests().length, onHome + 1);
+    assert.equal(stage(), null, 'wait for the reopened chat’s status');
+    h.events.get('CONNECTED')({});
+    assert.equal(statusRequests().length, onHome + 2, 'reconnect retries the pending status request');
+    switchEvent('chat');
+    assert.equal(statusRequests().length, onHome + 3, 'a matching server switch can retry the pending status request');
+    status();
+    const restored = stage();
+    assert(restored);
+    assert.notEqual(restored, original);
+    const count = statusRequests().length;
+    onChat({ chatId: 'chat', avatarImageId: 'new-avatar' });
+    switchEvent('chat');
+    assert.equal(stage(), restored);
+    assert.equal(statusRequests().length, count);
+  } finally { h.restore(); }
+  assert.equal(onChat, undefined);
+});
+
 test('Living Cast gear opens the same settings as the drawer and restores focus after a widget rebuild', async t => {
   mockCastAudio(t);
   const h = mountHarness(false, {

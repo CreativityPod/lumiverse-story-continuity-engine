@@ -26,7 +26,7 @@ export function setup(ctx) {
   const pendingActions = new Map();
   const pendingTrackerSettings = new Map();
   let savedTrackerConfig, savedConfigRevision = -1, trackerSaveTimer;
-  let activeChatId, latestStatus = null, showPrivate = false, disposed = false, widget = null, widgetButton = null;
+  let activeChatId, followsLocalChat = false, latestStatus = null, showPrivate = false, disposed = false, widget = null, widgetButton = null;
   let connectionOptions = [{ value: "", label: "Active default connection" }], pendingSetup = null, downloadText = null, cleanupToken = null;
   let retrievalConnectionOptions = [{ value: "", label: "Default Decision connection" }];
   let routeGeneration = 0, generationBusy = false, lastPrivateRevision = -1;
@@ -675,8 +675,8 @@ export function setup(ctx) {
   }
   const scenes = sceneActions(ctx, () => activeChatId);
   cleanups.push(() => scenes.destroy());
-  function changeChat(chatId) {
-    if (chatId === activeChatId) return;
+  function changeChat(chatId, refreshStatus = true) {
+    if (disposed || chatId === activeChatId) return;
     flushTrackerSettings();
     clearSetupChoices();
     stopProgressTimer(); drawerProgress.root.hidden = true; drawerProgress.details.open = false; drawerProgress.error.textContent = "";
@@ -691,7 +691,8 @@ export function setup(ctx) {
     setupFeedback.hidden = false;
     previewNotice.hidden = true; previewNotice.textContent = ""; renderSnapshot(null); destroyWidget();
     if (chatId && widgetConfig) updateWidget({ chatId, config: widgetConfig, code: "loading", text: "Loading chat continuity…" });
-    updateButtons(); requestStatus();
+    updateButtons();
+    if (refreshStatus) requestStatus();
   }
   cleanups.push(ctx.onBackendMessage(payload => {
     if (payload?.type?.startsWith("story_cast_voice")) { castVoices.receive(payload); return; }
@@ -724,14 +725,31 @@ export function setup(ctx) {
       requestStatus();
     }
   }));
-  cleanups.push(ctx.events.on("CHAT_SWITCHED", payload => changeChat(typeof payload?.chatId === "string" ? payload.chatId : null)));
+  function requestMissingChatStatus() {
+    if (!disposed && activeChatId && !latestStatus) requestStatus();
+  }
+  cleanups.push(ctx.events.on("CHAT_SWITCHED", payload => {
+    const chatId = typeof payload?.chatId === "string" ? payload.chatId : null;
+    if (!followsLocalChat) changeChat(chatId);
+    else if (chatId === activeChatId) requestMissingChatStatus();
+  }));
   cleanups.push(ctx.events.on("CHAT_DELETED", payload => { if ((payload?.id ?? payload?.chatId) === activeChatId) changeChat(null); }));
   for (const name of ["GENERATION_STARTED", "GENERATION_ENDED", "GENERATION_STOPPED"]) cleanups.push(ctx.events.on(name, payload => { if (payload?.chatId === activeChatId) { generationBusy = name === "GENERATION_STARTED"; updateButtons(); if (name === "GENERATION_ENDED") castVoices.autoPlay(payload); } }));
   for (const name of ["MESSAGE_SENT", "MESSAGE_EDITED", "MESSAGE_DELETED", "MESSAGE_SWIPED", "SWIPE_EDITED"]) cleanups.push(ctx.events.on(name, payload => { if (activeChatId && payload?.chatId === activeChatId) { if (name !== "MESSAGE_SENT") scenes.close(); castVoices.messageChanged(name, payload); requestStatus(); } }));
   for (const name of ["CHARACTER_MESSAGE_RENDERED", "USER_MESSAGE_RENDERED"]) cleanups.push(ctx.events.on(name, payload => { if (payload?.chatId === activeChatId && payload.messageId === latestStatus?.setupTargetMessageId) renderSetupChoices(); }));
   cleanups.push(tab.onActivate(() => { requestStatus(); castVoices.activate(); }));
+  try {
+    // Set the window's chat before ready() releases any queued backend status.
+    if (typeof ctx.state?.get === "function" && typeof ctx.state.subscribe === "function") {
+      const active = ctx.state.get("chat.active");
+      cleanups.push(ctx.state.subscribe("chat.active", ({ chatId }) => changeChat(chatId ?? null, Boolean(chatId))));
+      followsLocalChat = true;
+      cleanups.push(ctx.events.on("CONNECTED", requestMissingChatStatus));
+      changeChat(active?.chatId ?? null, false);
+    } else if (typeof ctx.getActiveChat === "function") changeChat(ctx.getActiveChat()?.chatId ?? null, false);
+  } catch { /* Hosts without local chat state can report it through events and status. */ }
   ctx.ready();
-  try { if (typeof ctx.getActiveChat === "function") changeChat(ctx.getActiveChat()?.chatId ?? null); else requestStatus(); } catch { requestStatus(); }
+  if (!latestStatus) requestStatus();
   send({ type: "story_get_connections" });
   send({ type: "story_get_retrieval_connections" });
   return () => { flushTrackerSettings(); disposed = true; routeGeneration++; clearSetupChoices(); destroyWidget(); for (const handle of mounts.reverse()) { try { handle.destroy(); } catch { /* host teardown */ } } for (const cleanup of cleanups.reverse()) { try { cleanup(); } catch { /* host teardown */ } } ctx.dom.cleanup(); };
