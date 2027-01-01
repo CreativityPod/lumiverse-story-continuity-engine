@@ -1424,8 +1424,12 @@ function portraitCrop(bitmap, { element, button, cancel, save, regenerate, signa
       use.disabled = reset.disabled = slider.disabled = false;
     }
   }, true);
-  editor.append(element('div', 'sce-hint', 'Frame one face. Drag the square to move it or a corner to resize. Tap to center or use the arrow keys.'),
-    layout, status, actions);
+  const heading = element('div', 'sce-crop-heading');
+  heading.append(element('div', 'sce-hint', 'Frame one face. Drag the square to move it or a corner to resize. Tap to center or use the arrow keys.'));
+  const close = button(heading, '×', cancel);
+  close.classList.add('sce-crop-close');
+  close.setAttribute('aria-label', 'Close crop editor');
+  editor.append(heading, layout, status, actions);
 
   let square, drag;
   function draw(next) {
@@ -1482,9 +1486,6 @@ function portraitCrop(bitmap, { element, button, cancel, save, regenerate, signa
       : portraitSquare(width, height, start.x + dx, start.y + dy, start.side));
   });
   photo.addEventListener('lostpointercapture', event => { if (drag?.id === event.pointerId) drag = null; });
-  editor.addEventListener('keydown', event => {
-    if (event.key === 'Escape') { event.stopPropagation(); cancel(); }
-  });
   center();
   return editor;
 }
@@ -1640,6 +1641,14 @@ function createLivingCast(ctx, { fields, element, button, control }) {
   button(footer, 'Done', () => closeSettings(), true);
   settings.append(footer);
   body.append(content);
+  function showLivingDialog(title, content, persistent = false) {
+    const previous = modal;
+    const dialog = ctx.ui.showModal({ title, width: 680, maxHeight: 720, persistent });
+    modal = dialog;
+    dialog.onDismiss(() => { if (modal === dialog) closeSettings(false); });
+    dialog.root.append(content);
+    previous?.dismiss();
+  }
   function openSettings(event) {
     if (modal || manage.disabled) return;
     openedFromWidget = event.currentTarget !== manage;
@@ -1650,14 +1659,13 @@ function createLivingCast(ctx, { fields, element, button, control }) {
       return;
     }
     if (ctx.ui.showModal) {
-      const dialog = modal = ctx.ui.showModal({ title: 'Manage Living Cast', width: 680, maxHeight: 720 });
-      dialog.onDismiss(() => { if (modal === dialog) closeSettings(false); });
+      showLivingDialog('Manage Living Cast', settings);
     } else {
       const root = element('section', 'sce-cast-library-inline');
       manage.after(root);
       modal = { root, dismiss: () => root.remove() };
+      root.append(settings);
     }
-    modal.root.append(settings);
     quickGen = livingQuickGen(ctx, generateStatus);
     browser = livingImageBrowser(ctx, browserStatus);
     syncSettings();
@@ -1756,14 +1764,20 @@ function createLivingCast(ctx, { fields, element, button, control }) {
 
   function cancelPortrait() {
     if (!edit) return;
-    const { controller, trigger, editor } = edit;
+    const { controller, trigger, editor, cropDialog } = edit;
     edit = null;
     controller.abort();
     editor?.remove();
     if (!modal) return;
     if (editor) {
-      modal.root.append(settings);
-      modal.setTitle?.('Manage Living Cast');
+      if (cropDialog) {
+        try { showLivingDialog('Manage Living Cast', settings); }
+        catch { /* Restore settings in the current host if the modal limit is reached. */ }
+      }
+      if (settings.parentElement !== modal.root) {
+        modal.root.append(settings);
+        modal.setTitle?.('Manage Living Cast');
+      }
     }
     feedback.textContent = '';
     trigger.focus();
@@ -1845,6 +1859,7 @@ function createLivingCast(ctx, { fields, element, button, control }) {
     async function load() {
       if (current.loading || signal.aborted) return;
       current.loading = true;
+      let next;
       try {
         let file = localFile, result;
         if (generated) {
@@ -1863,7 +1878,7 @@ function createLivingCast(ctx, { fields, element, button, control }) {
         }
         feedback.textContent = 'Reading portrait…';
         // Keep the previous crop available if a second review is cancelled.
-        const next = new AbortController();
+        next = new AbortController();
         const bitmapSignal = AbortSignal.any([signal, next.signal]);
         const bitmap = await decodePortrait(file, bitmapSignal);
         bitmapSignal.throwIfAborted();
@@ -1875,6 +1890,13 @@ function createLivingCast(ctx, { fields, element, button, control }) {
             usePortrait(person, assigned, image);
           },
         });
+        if (!current.editor && ctx.ui.showModal) {
+          // The host fixes backdrop behavior when it creates the modal.
+          showLivingDialog('Crop portrait — ' + person.name, editor, true);
+          current.cropDialog = true;
+        } else {
+          (current.editor ?? settings).replaceWith(editor);
+        }
         // Commit both drafts only when the new crop can replace the old one.
         if (result) {
           review.editedPrompt = result.editedPrompt;
@@ -1883,11 +1905,11 @@ function createLivingCast(ctx, { fields, element, button, control }) {
         }
         bitmapController?.abort();
         bitmapController = next;
-        (current.editor ?? settings).replaceWith(editor);
+        next = null;
         current.editor = editor;
-        modal.setTitle?.('Crop portrait — ' + person.name);
         editor.querySelector('.sce-crop-box').focus();
       } catch (error) {
+        next?.abort();
         if (signal.aborted) return;
         if (current.editor) throw error;
         cancelPortrait();
@@ -3691,6 +3713,8 @@ export function setup(ctx) {
     .sce-saved-grid input{position:absolute;right:8px;bottom:8px;margin:0;width:18px;height:18px;accent-color:var(--lumiverse-primary);cursor:pointer}
     .sce-saved-grid label:has(input:checked){outline:3px solid var(--lumiverse-primary)}
     .sce-saved-grid label:has(input:focus-visible){outline:2px dashed var(--lumiverse-text);outline-offset:2px}
+    .sce-crop-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+    .sce-crop-heading .sce-crop-close{flex:none;font-size:1.25rem;line-height:1;min-width:36px}
     .sce-crop-layout{display:grid;grid-template-columns:minmax(0,1fr) 154px;gap:18px}
     .sce-crop-area{display:grid;place-items:center;background:#121318;border-radius:10px;overflow:hidden;min-width:0;grid-template-columns:100%}
     .sce-crop-photo{position:relative;overflow:hidden;user-select:none;touch-action:none;cursor:crosshair;background:#24252b}

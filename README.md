@@ -152,6 +152,7 @@ When you branch a chat, the new chat copies its parent’s Living Cast settings 
 | **Saved Portraits** | Reuse an existing portrait from this ComfyUI server without cropping it again. |
 | **Generate** | Opens [QuickGen](https://github.com/CreativityPod/lumiverse-quick-gen) for a main character or NPC. |
 | **Crop size** · **Reset** | Drag the square to frame one face. Resize with a corner or slider. Reset restores the largest centered square. |
+| **×** · **Cancel** | Discard the crop and return to Manage Living Cast. Clicking outside the editor keeps the crop open. |
 | **Regenerate** · **Use portrait** | Regenerate reopens QuickGen with your edits. Use portrait confirms the selection. **Cancel** keeps the previous assignment. |
 | **Remove** | Unassigns the portrait. The saved file remains on ComfyUI. |
 

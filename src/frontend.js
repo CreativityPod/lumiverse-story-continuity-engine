@@ -76,6 +76,8 @@ export function setup(ctx) {
     .sce-saved-grid input{position:absolute;right:8px;bottom:8px;margin:0;width:18px;height:18px;accent-color:var(--lumiverse-primary);cursor:pointer}
     .sce-saved-grid label:has(input:checked){outline:3px solid var(--lumiverse-primary)}
     .sce-saved-grid label:has(input:focus-visible){outline:2px dashed var(--lumiverse-text);outline-offset:2px}
+    .sce-crop-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+    .sce-crop-heading .sce-crop-close{flex:none;font-size:1.25rem;line-height:1;min-width:36px}
     .sce-crop-layout{display:grid;grid-template-columns:minmax(0,1fr) 154px;gap:18px}
     .sce-crop-area{display:grid;place-items:center;background:#121318;border-radius:10px;overflow:hidden;min-width:0;grid-template-columns:100%}
     .sce-crop-photo{position:relative;overflow:hidden;user-select:none;touch-action:none;cursor:crosshair;background:#24252b}
