@@ -68,6 +68,9 @@ export function setup(ctx) {
     .sce-portrait-fields{display:flex;flex-wrap:wrap;align-items:end;gap:8px;flex-basis:100%;min-width:0}
     .sce-portrait-fields>.sce-field{flex:1 1 132px;min-width:0;font-size:.77rem;color:var(--lumiverse-text-muted)}
     .sce-portrait-fields>.sce-field:first-child{flex-basis:196px}
+    .sce-living-group:not(:has(.sce-expression-source:not([hidden]))) .sce-dialogue-hint{display:none}
+    .sce-portrait-fields:has(.sce-expression-source:not([hidden]))>.sce-field{flex:1 1 44%}
+    .sce-portrait-fields:has(.sce-expression-source:not([hidden]))>.sce-field:first-child{flex-basis:max(190px,44%)}
     .sce-portrait-fields select{min-width:0;max-width:100%}
     .sce-living-choice .sce-hint{flex:1 1 140px}
     .sce-living-choice [hidden]{display:none!important}

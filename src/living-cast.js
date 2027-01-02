@@ -156,7 +156,8 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   const generateStatus = reason => pickerStatus(generateHint, '.sce-generate', 'Review a portrait prompt in QuickGen', reason);
   const speakerHint = 'Expression shows a still throughout speech. Animation + Expression returns to that still after each line. Turn off a portrait to keep just the voice.';
   const switchHint = element('div', 'sce-hint', speakerHint);
-  portraits.append(switchHint, generateHint, browserHint, feedback, rows);
+  const dialogueHint = element('div', 'sce-hint sce-dialogue-hint');
+  portraits.append(switchHint, dialogueHint, generateHint, browserHint, feedback, rows);
   const footer = element('div', 'sce-actions');
   footer.append(element('span', 'sce-hint', 'Apply new expressions before closing. Other changes save automatically.'));
   button(footer, 'Done', () => closeSettings(), true);
@@ -285,6 +286,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       // Replacing a still-only portrait must not opt that speaker into speech uploads.
       const next = { id, image, emotion: previous?.emotion ?? 'none' };
       if (previous?.portraitMode) next.portraitMode = livingPortraitMode(previous);
+      if (previous?.expressionSource === 'dialogue') next.expressionSource = 'dialogue';
       portraits.push(next);
     }
     change({ portraits });
@@ -511,8 +513,11 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
         commit(patch) {
           Object.assign(assigned, patch);
           Object.assign(assignedPortraits.get(person.id), patch);
-          displayLivingPortrait(thumb.firstChild, client, assigned);
-          session?.stage.updatePortrait(person.id);
+          if (patch.expressionSource === 'fixed' || patch.portraitMode === 'animation') session?.cancelExpressions?.(person.id);
+          if (!patch.expressionSource) {
+            displayLivingPortrait(thumb.firstChild, client, assigned);
+            session?.stage.updatePortrait(person.id);
+          }
           store();
         },
       }));
@@ -698,7 +703,8 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     }
   });
   return {
-    update(id, enabled, snapshot) {
+    update(id, enabled, snapshot, decisionHint) {
+      dialogueHint.textContent = decisionHint || 'From dialogue suggests expressions in the playback summary and prepares missing images in ComfyUI. The default stays on screen.';
       characters = snapshot;
       const next = characters.filter(p => ['main', 'npc'].includes(p.role)).map(({ id, name, role }) => ({ id, name, role }));
       next.push({ id: '@narrator', name: 'Narrator', role: 'narrator' });
@@ -709,7 +715,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       chatId = id; available = enabled; roster = next;
       redraw();
     },
-    begin(signal) {
+    begin(signal, message) {
       if (!session) return null;
       const { stage, notice } = session;
       session.performance?.abort();
@@ -727,9 +733,20 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       }, { once: true });
       const { mode, fps, preloadNext, preloadPassages } = prefs;
       const track = livingPerformance({ ...session, chatId, signal, mode, fps, preloadNext });
+      session.message = message;
+      session.cancelExpressions = track.cancelExpressions;
       return { ...track, speechAhead: preloadNext ? preloadPassages : 1, setGenerating: stage.setGenerating };
     },
-    messageChanged(type, payload) { session?.player.stopReplay(payload.messageId ?? payload.message?.id); },
+    messageChanged(type, payload) {
+      const id = payload.messageId ?? payload.message?.id;
+      session?.player.stopReplay(id);
+      // An attachment-only edit is expected when Cast Voices saves the audio.
+      if (session?.message && session.message.id === id && (type !== 'MESSAGE_EDITED' ||
+          typeof payload.message?.content === 'string' && payload.message.content !== session.message.content ||
+          Number.isInteger(payload.message?.swipe_id) && payload.message.swipe_id !== session.message.swipe_id)) {
+        session.cancelExpressions?.();
+      }
+    },
     destroy() { unsubscribeFork(); closeSettings(); teardown(); },
   };
 }

@@ -309,6 +309,71 @@ test('Cast Voices batches every spoken quote, accepts confident matches, and cac
   assert.equal(requests.length, 3);
 });
 
+test('dialogue expressions share speaker evaluation, accept independent confident answers and use a distinct cache', async () => {
+  const h = await castDecisionChat(), calls = [];
+  const choice = (choice, confidence = .9, probability = .9) => ({ type: 'choice', choice, confidence, probabilities: { [choice]: probability } });
+  h.api.decisions = { evaluate: async request => {
+    calls.push(request);
+    return { answers: {
+      quote_1: choice('cast_1'), quote_2: choice('cast_2'), quote_3: choice('cast_2'), quote_4: choice('unknown'),
+      expression_1: choice('Big Laugh', .75, .6), expression_2: choice('Hold'),
+      expression_3: choice('Shy', .74), expression_4: choice('Playful'),
+    } };
+  } };
+  await h.configure();
+  const regular = await h.read();
+  await h.configure();
+  assert.equal(h.sent.find(entry => entry.payload.type === 'story_cast_voice_decision_result').payload.expressions, undefined);
+  const request = { includeExpressions: true };
+  assert.deepEqual(await h.read(request), regular);
+  const expected = { [h.content.indexOf('“Stay,')]: 'Big Laugh', [h.content.indexOf('“We can leave.')]: 'Hold' };
+  assert.deepEqual(h.sent.at(-1).payload.expressions, expected);
+  assert.equal(calls.length, 2);
+  const combined = calls[1];
+  assert.equal(Object.keys(combined.questions).length, 8);
+  assert.deepEqual(combined.questions.quote_1, calls[0].questions.quote_1);
+  assert.deepEqual(combined.state, calls[0].state);
+  assert.equal(Object.keys(combined.questions.expression_1.criteria).length, 18);
+  assert.match(combined.questions.expression_1.instructions, /visible.*quote_1/);
+  assert.doesNotMatch(JSON.stringify(combined), /Hidden direction|Lantern Guild|char:ada|npc:mara|portraits/);
+  await h.configure();
+  const saved = h.files.get(h.path).castSpeakerCache[0];
+  assert.deepEqual(saved.expressions, expected);
+  saved.expressions[h.content.indexOf('“Which way?')] = '../../bad';
+  saved.expressions[9999] = 'Happy';
+  const restarted = createStoryEngine(h.api);
+  await restarted.handleFrontend({ type: 'story_get_status', chatId: 'chat' }, 'owner');
+  assert.equal((await h.read(request, restarted)).outcome, 'cached');
+  assert.deepEqual(h.sent.at(-1).payload.expressions, expected);
+  assert.equal((await h.read({}, restarted)).outcome, 'cached');
+  assert.equal(h.sent.at(-1).payload.expressions, undefined);
+  assert.equal(calls.length, 2);
+  h.api.decisions.evaluate = async () => ({ answers: {
+    quote_1: choice('cast_1'), quote_2: choice('cast_2'), quote_3: choice('cast_1'), quote_4: choice('cast_1', .7),
+    expression_1: choice('unsupported'), expression_2: choice('Afraid', .98, .59), expression_4: choice('Shy'),
+  } });
+  h.messages.get('chat').at(-1).swipe_id = 1;
+  const next = await h.read({ ...request, swipeId: 1 }, restarted);
+  assert.equal(Object.keys(next.attributions).length, 3);
+  assert.deepEqual(h.sent.at(-1).payload.expressions, {});
+});
+
+test('long replies retain all speaker questions within the host Decision limit', async () => {
+  const h = await castDecisionChat(), requests = [];
+  h.api.decisions = { evaluate: async request => { requests.push(request); return { answers: {} }; } };
+  await h.configure();
+  for (const count of [128, 129, 256]) {
+    const content = '“Ready.” '.repeat(count);
+    h.messages.get('chat').at(-1).content = content;
+    assert.equal((await h.read({ content, includeExpressions: true })).outcome, 'evaluated');
+    const { questions } = requests.at(-1);
+    assert.equal(Object.keys(questions).length, count === 128 ? 256 : count);
+    assert(questions['quote_' + count]);
+    assert.equal(Boolean(h.sent.at(-1).payload.expressionsLimited), count > 128);
+  }
+  assert.equal(requests.length, 3);
+});
+
 test('a failed or timed-out Cast Voices Decision request resolves locally and leaves the swipe eligible to retry', async t => {
   const h = await castDecisionChat();
   await h.configure();

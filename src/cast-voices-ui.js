@@ -100,7 +100,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     } catch { /* The drawer still shows the notice when the message bubble is unavailable. */ }
   }
 
-  function showDecisionSummary({ outcome, matched, total, elapsedMs }, message) {
+  function showDecisionSummary({ outcome, matched, total, elapsedMs, expressions, expressionsLimited }, message) {
     const detail = {
       cached: 'Cached matches', timeout: 'Decision timed out', failed: 'Decision request failed',
       unavailable: 'Decision unavailable', no_cast: 'Tracked cast unavailable', oversize: 'Decision batch too large',
@@ -108,7 +108,9 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     }[outcome];
     const elapsed = ['evaluated', 'cached', 'timeout', 'failed'].includes(outcome) ? `${(elapsedMs / 1000).toFixed(1)} s` : '';
     const counts = total ? [`Decision matches ${matched}/${total} quotes`, `Local fallback ${total - matched}`] : ['No spoken quotes'];
-    const text = ['Cast Voices', ...counts, detail, elapsed].filter(Boolean).join(' · ');
+    const picks = expressionsLimited ? 'Expression questions skipped for this long reply' : expressions?.length
+      ? 'Expression picks · ' + expressions.slice(0, 4).join(', ') + (expressions.length > 4 ? ' …' : '') : '';
+    const text = ['Cast Voices', ...counts, detail, elapsed, picks].filter(Boolean).join(' · ');
     notice.textContent = text;
     decisionSummary = { message, text };
     showChatPlaybackNotice(settings.showPlaybackSummaryInChat ? text : '', message.id, true);
@@ -139,7 +141,7 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
     });
   }
 
-  function decide(targetChatId, message, connectionId, signal) {
+  function decide(targetChatId, message, connectionId, signal, includeExpressions) {
     if (targetChatId !== chatId || signal.aborted) return Promise.resolve(null);
     const requestId = newRequestId();
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(CAST_DECISION_TIMEOUT_MS)]);
@@ -156,7 +158,8 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       timeout.addEventListener('abort', abort, { once: true });
       decisionRequests.set(requestId, { chatId: targetChatId, finish });
       try { ctx.sendToBackend({ type: 'story_cast_voice_decide', chatId: targetChatId, requestId,
-        messageId: message.id, content: message.content, swipeId: message.swipe_id, connectionId }); }
+        messageId: message.id, content: message.content, swipeId: message.swipe_id, connectionId,
+        ...(includeExpressions ? { includeExpressions: true } : {}) }); }
       catch { finish(null); }
     });
   }
@@ -781,7 +784,11 @@ export function createCastVoicesUI(ctx, section, { element, control, button, req
       showChatPlaybackNotice(settings.showPlaybackSummaryInChat ? decisionSummary.text : '', decisionSummary.message.id, true);
     fields.disabled = !editable;
     playback?.setReplayChat(editable && settings.enabled ? chatId : undefined);
-    living?.update(chatId, editable && settings.enabled, characters);
+    const expressionHint = settings.speakerMode !== 'decision'
+      ? 'From dialogue needs Local + Decision under TTS settings → Speaker detection. The default stays on screen.'
+      : !canUseDecision ? 'From dialogue needs the Decisions permission and a Decision connection. Using the default expression.'
+      : '';
+    living?.update(chatId, editable && settings.enabled, characters, expressionHint);
     settingsScope.textContent = settingsSource === 'card' ? 'TTS settings and the Voice Library are shared across chats for this card.'
       : 'TTS settings and the Voice Library are saved for this chat.';
     const options = [{ value: '', label: 'Choose a TTS connection' }, ...connections.map(entry => ({ value: entry.id, label: entry.name || entry.provider || entry.id }))];

@@ -175,7 +175,7 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
       const speechRules = hostSettings?.speechDetectionRules;
       const segments = preview ? null : parseCastSpeech(message.content, routing.characters, speechRules).segments;
       const validPlan = plan => plan.length > 0 && plan.length <= 80 && plan.every(item => item.text.length <= 5000);
-      const performanceTrack = preview ? null : living?.begin(signal);
+      const performanceTrack = preview ? null : living?.begin(signal, message);
       const options = { ...routing, narrator, speechRules, segments, identifySpeakers: Boolean(performanceTrack) };
       let plan = preview ? [{ connectionId: routing.connection.id, model: routing.connection.modelOverride, ...preview }] : planCastSpeech(message.content, options);
       if (!validPlan(plan)) {
@@ -199,7 +199,8 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
         const cast = new Map(routing.characters.filter(({ role }) => role === 'main' || role === 'npc').map(character => [character.id, character]));
         let outcome = !quotes.length ? 'no_quotes' : !routing.decisionAvailable ? 'unavailable' : !cast.size ? 'no_cast'
           : message.content.length > MAX_CAST_DECISION_TEXT ? 'oversize' : '';
-        const result = outcome ? null : await decide(chatId, message, routing.speakerConnectionId, signal);
+        const includeExpressions = performanceTrack?.expressionSpeakers.size > 0;
+        const result = outcome ? null : await decide(chatId, message, routing.speakerConnectionId, signal, includeExpressions);
         signal.throwIfAborted();
         outcome ||= result?.outcome ?? 'failed';
         let matched = 0;
@@ -209,13 +210,16 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
               ? cast.get(result.attributions[segment.quoteIndex]) : undefined;
             if (!speaker) return segment;
             matched++;
-            return { ...segment, speaker };
+            const expression = performanceTrack?.expressionSpeakers.has(speaker.id) ? result.expressions?.[segment.quoteIndex] : undefined;
+            return { ...segment, speaker, expression };
           });
           const attributedPlan = planCastSpeech(message.content, { ...options, segments: attributedSegments });
           if (validPlan(attributedPlan)) plan = attributedPlan;
           else { outcome = 'audio_limit'; matched = 0; }
         }
-        decisionFeedback({ outcome, matched, total: quotes.length, elapsedMs: performance.now() - started }, message);
+        const expressions = plan.filter(item => item.expression).map(item => cast.get(item.speakerId).name + ' → ' + item.expression);
+        decisionFeedback({ outcome, matched, total: quotes.length, elapsedMs: performance.now() - started,
+          expressions, expressionsLimited: result?.expressionsLimited }, message);
       }
       if (plan.some(item => item.model && !item.voice)) throw new Error('Choose a voice for the selected TTS model.');
       const unavailableVoices = new Set();
@@ -248,7 +252,10 @@ export function createCastVoicePlayback(ctx, { context, readMessage, decide, liv
           queue.push(previous ? previous.then(result =>
             result.error || signal.aborted ? result : prepare(item)) : prepare(item));
         }
-        await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await (turn ?? animate()));
+        const prepared = turn ?? animate();
+        const current = parts.length;
+        performanceTrack?.prepareExpressions(plan.slice(current, current + (performanceTrack.preloadNext ? 2 : 1)));
+        await playClip(buffer, hostSettings?.ttsVolume, signal, performanceTrack, await prepared);
         parts.push(recording);
       }
       performanceTrack?.setGenerating(false);

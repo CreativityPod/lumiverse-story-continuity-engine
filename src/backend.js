@@ -809,7 +809,7 @@ export function createStoryEngine(api) {
       if (message.content !== content || message.swipe_id !== swipeId) return { outcome: "stale" };
       if (!stillActive()) return null;
       return resolveCastSpeakers(api, { message, characters: store.current?.characters ?? [],
-        connectionId, userId, cache: store.castSpeakerCache ?? [] }, signal);
+        connectionId, userId, cache: store.castSpeakerCache ?? [], includeExpressions: payload.includeExpressions === true }, signal);
     };
     let result;
     try { result = await Promise.race([evaluate(), stopped]); }
@@ -817,7 +817,9 @@ export function createStoryEngine(api) {
     finally { clearTimeout(timer); pendingCastDecisions.delete(requestKey); }
     if (!stillActive()) result = null;
     const outcome = signal.reason?.name === "TimeoutError" ? "timeout" : result?.outcome ?? "unavailable";
-    send({ type: "story_cast_voice_decision_result", chatId, requestId, outcome, attributions: result?.attributions ?? {} }, userId);
+    send({ type: "story_cast_voice_decision_result", chatId, requestId, outcome, attributions: result?.attributions ?? {},
+      ...(result?.expressions ? { expressions: result.expressions } : {}),
+      ...(result?.limited ? { expressionsLimited: true } : {}) }, userId);
     if (result?.cacheEntry) void enqueue(chatId, async () => {
       const store = await loadStore(chatId);
       store.castSpeakerCache = rememberCastSpeakers(store.castSpeakerCache ?? [], result.cacheEntry);

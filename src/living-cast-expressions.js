@@ -1,4 +1,5 @@
 import { FLOAT_EMOTIONS } from './living-cast-comfy.js';
+import { CAST_EXPRESSION_CRITERIA } from './cast-voices.js';
 
 const livingPortraitModes = [
   ['animation', 'Animation'], ['expression', 'Expression'], ['combined', 'Animation + Expression'],
@@ -6,6 +7,119 @@ const livingPortraitModes = [
 
 export function livingPortraitMode(item) {
   return livingPortraitModes.find(([value]) => value === item.portraitMode)?.[0] ?? 'animation';
+}
+
+export function usesDialogueExpression(id, item) {
+  return id !== '@narrator' && item?.expressionSource === 'dialogue' && livingPortraitMode(item) !== 'animation';
+}
+
+const livingStillKey = origin => 'sce:living:expressions:v1:' + origin;
+
+function indexedStills(origin) {
+  try {
+    const items = JSON.parse(window.localStorage.getItem(livingStillKey(origin)));
+    if (Array.isArray(items)) return items.slice(0, 128);
+  } catch { /* Browser storage is optional. */ }
+  return [];
+}
+
+function rememberStill(origin, still) {
+  const others = indexedStills(origin).filter(item => item?.path !== still.path);
+  try { window.localStorage.setItem(livingStillKey(origin), JSON.stringify([still, ...others.slice(0, 127)])); }
+  catch { /* ComfyUI also caches the image on disk. */ }
+}
+
+async function decodeLivingStill(client, image, still, signal) {
+  signal.throwIfAborted();
+  const img = document.createElement('img');
+  img.referrerPolicy = 'no-referrer';
+  const stop = () => img.removeAttribute('src');
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    img.src = client.expressionUrl(image, still);
+    await img.decode();
+    signal.throwIfAborted();
+  } finally { signal.removeEventListener('abort', stop); }
+}
+
+// One queue per performance. The audio player never awaits an expression.
+export function livingExpressionQueue({ client, portraits, cachedOnly, signal, videoSubmitted, progress, notice }) {
+  const speakers = new Set([...portraits].filter(([id, item]) => usesDialogueExpression(id, item)).map(([id]) => id));
+  const seen = new Set(), pending = [];
+  let active, catalog, unavailable = false, warned = false;
+
+  async function prepare(item, name, timeout) {
+    const prior = [item.still, ...indexedStills(client.origin)].find(still =>
+      still?.source === item.image && still.file === 'livingcast.json' && still.name === name && still.intensity === 1);
+    if (prior) {
+      try {
+        await decodeLivingStill(client, item.image, prior, timeout);
+        return;
+      } catch { timeout.throwIfAborted(); }
+    }
+    if (cachedOnly || unavailable) return;
+    if (!catalog) {
+      try { catalog = await client.expressionPresets(timeout); }
+      catch (error) {
+        // Do not retry a missing API for every remaining passage.
+        if (!timeout.aborted) unavailable = true;
+        throw error;
+      }
+    }
+    timeout.throwIfAborted();
+    if (catalog.file !== 'livingcast.json' || !catalog.names.includes(name)) throw new Error('Preset unavailable.');
+    // Give any imminent FLOAT upload the first slot in ComfyUI's shared queue.
+    await videoSubmitted();
+    timeout.throwIfAborted();
+    const still = await client.expression(item.image, catalog, name, timeout);
+    await decodeLivingStill(client, item.image, still, timeout);
+    timeout.throwIfAborted();
+    rememberStill(client.origin, still);
+  }
+
+  async function drain() {
+    if (active) return;
+    while (!signal.aborted && pending.length) {
+      const job = pending.shift();
+      const { id, name } = job;
+      const item = portraits.get(id);
+      if (!speakers.has(id) || !usesDialogueExpression(id, item)) continue;
+      active = job;
+      progress('Preparing ' + item.name + ' · ' + name);
+      const timeout = AbortSignal.any([signal, job.controller.signal, AbortSignal.timeout(90000)]);
+      try {
+        await prepare(item, name, timeout);
+      } catch {
+        if (!signal.aborted && !job.controller.signal.aborted && !warned) {
+          warned = true;
+          notice('Could not prepare an expression. Check the Living Cast presets and ComfyUI.');
+        }
+      } finally {
+        active = null;
+      }
+    }
+    progress('');
+  }
+
+  function enqueue(items) {
+    if (signal.aborted || !speakers.size) return;
+    for (const { speakerId: id, expression: name } of items) {
+      if (!speakers.has(id) || typeof name !== 'string' || !Object.hasOwn(CAST_EXPRESSION_CRITERIA, name)
+          || name === 'Neutral' || name === 'Hold') continue;
+      const key = JSON.stringify([portraits.get(id).image, name]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pending.push({ id, name, controller: new AbortController() });
+    }
+    if (pending.length) void drain();
+  }
+  function cancel(id) {
+    if (id === undefined) speakers.clear();
+    else speakers.delete(id);
+    if (active && !speakers.has(active.id)) active.controller.abort();
+  }
+  signal.addEventListener('abort', () => { pending.length = 0; speakers.clear(); }, { once: true });
+  return { speakers, enqueue, cancel };
 }
 
 // Both the thumbnail and the gallery keep the original available if an output
@@ -56,6 +170,16 @@ export function livingPortraitControls({ element, button, select, options, clien
   const emotion = select(fields, 'Animation emotion', emotions, value => commit({ emotion: value }));
   emotion.setAttribute('aria-label', 'Animation emotion for ' + person.name);
   emotion.value = assigned.emotion;
+  const source = person.role === 'narrator' ? null : select(fields, 'Expression source',
+    [['fixed', 'Fixed'], ['dialogue', 'From dialogue']], value => {
+      commit({ expressionSource: value });
+      visibility();
+    });
+  if (source) {
+    source.setAttribute('aria-label', 'Expression source for ' + person.name);
+    source.parentElement.classList.add('sce-expression-source');
+    source.value = assigned.expressionSource === 'dialogue' ? 'dialogue' : 'fixed';
+  }
   const preset = select(fields, 'Expression', [], updateDraft);
   const actions = element('div', 'sce-actions');
   const apply = button(actions, 'Apply expression', () => presets ? render() : load());
@@ -79,8 +203,9 @@ export function livingPortraitControls({ element, button, select, options, clien
   function visibility() {
     const expressive = mode.value !== 'animation';
     emotion.parentElement.hidden = mode.value === 'expression';
+    if (source) source.parentElement.hidden = !expressive;
     preset.parentElement.hidden = actions.hidden = !expressive;
-    const title = mode.value === 'combined' ? 'Idle expression' : 'Expression';
+    const title = source?.value === 'dialogue' ? 'Default expression' : mode.value === 'combined' ? 'Idle expression' : 'Expression';
     preset.parentElement.firstChild.textContent = title;
     preset.setAttribute('aria-label', title + ' for ' + person.name);
   }
@@ -136,18 +261,13 @@ export function livingPortraitControls({ element, button, select, options, clien
     mode.disabled = apply.disabled = preset.disabled = true;
     cancel.hidden = false;
     status.textContent = 'Preparing expression… Keep this dialog open.';
-    const img = element('img');
-    img.referrerPolicy = 'no-referrer';
-    const stopLoading = () => img.removeAttribute('src');
-    signal.addEventListener('abort', stopLoading, { once: true });
     try {
       const still = await client.expression(assigned.image, presets, preset.value, signal, state => {
         if (!signal.aborted) status.textContent = state === 'queued' ? 'Expression queued… Keep this dialog open.' : 'Rendering expression… Keep this dialog open.';
       });
+      await decodeLivingStill(client, assigned.image, still, signal);
       signal.throwIfAborted();
-      img.src = client.expressionUrl(assigned.image, still);
-      await img.decode();
-      signal.throwIfAborted();
+      rememberStill(client.origin, still);
       commit({ portraitMode: mode.value, still });
       cancel.hidden = true;
       apply.textContent = 'Apply expression';
@@ -157,7 +277,6 @@ export function livingPortraitControls({ element, button, select, options, clien
       status.textContent = signal.aborted ? 'Expression timed out.' : error.message;
       apply.textContent = 'Retry';
     } finally {
-      signal.removeEventListener('abort', stopLoading);
       if (pending === job) {
         pending = null;
         mode.disabled = apply.disabled = preset.disabled = false;

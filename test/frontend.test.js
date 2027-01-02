@@ -1768,6 +1768,102 @@ test('Living Cast collapses both option groups and keeps disabled portraits edit
   } finally { h.restore(); }
 });
 
+test('From dialogue opts in per portrait and prepares only eligible picks without blocking audio or changing the default', async t => {
+  mockCastAudio(t);
+  const origin = 'http://127.0.0.1:8188', key = 'sce:living:settings:chat';
+  const file = 'livingcast.json', image = 'a'.repeat(64) + '.png', folder = 'LivingCast/expressions/' + image.slice(0, -4);
+  const still = { source: image, name: 'Happy', file, intensity: 1, path: folder + '/happy-100.jpg', version: 'b'.repeat(64) };
+  const portraits = ['char:ada', 'npc:mara', '@narrator'].map(id => ({ id, image, emotion: 'none', portraitMode: 'expression', still }));
+  const content = '“Hello.” “I remembered.” “Thank you.”';
+  const message = { id: 'reply', content, swipe_id: 0, hasAudio: false, audioId: null };
+  const pending = Promise.withResolvers(), requests = [], speech = [], decoded = [];
+  const job_id = 'a24e71c8-904a-4354-94fd-000000000001';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.endsWith('/models')) return Response.json({ models: [{ id: 'voice' }] });
+    if (url.endsWith('/voices')) return Response.json({ voices: [{ id: 'v', name: 'v' }] });
+    if (url.endsWith('/voiceSettings')) return Response.json({ value: {} });
+    if (url.endsWith('/synthesize')) {
+      speech.push(JSON.parse(init.body));
+      return new Response(new Blob(['test'], { type: 'audio/mpeg' }));
+    }
+    if (url.endsWith('/save-message-audio')) return Response.json({ swipe_id: 0, audio: { id: 'saved' } });
+    if (url.endsWith('/livingcast/info')) return Response.json({ version: 1, render: true, expression: true });
+    if (url.endsWith('/livingcast/expressions')) return Response.json({ default_preset_file: file, presets: { [file]: ['Neutral', 'Happy', 'Shy', 'Sad'] } });
+    if (url.endsWith('/livingcast/expression')) { requests.push(JSON.parse(init.body)); return Response.json({ job_id }); }
+    if (url.endsWith('/jobs/' + job_id)) return pending.promise;
+    throw new Error('Unexpected ' + url);
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [{ id: 'local', model: 'voice', voice: 'v' }] },
+    messages: { getContent: () => content, getRecent: () => [message] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({ origin, enabled: true, portraits })));
+  const get = name => document.querySelector('[aria-label="' + name + '"]');
+  const settings = () => JSON.parse(window.localStorage.getItem(key));
+  const change = (name, value) => { const input = get(name); input.value = value; input.dispatchEvent(new window.Event('change')); };
+  try {
+    window.HTMLImageElement.prototype.decode = async function () { decoded.push(this.src); };
+    window.requestAnimationFrame = () => 1;
+    window.cancelAnimationFrame = () => {};
+    const snapshot = publicTrackerSnapshot(fixtureState());
+    snapshot.characters.push({ ...snapshot.characters[0], id: 'npc:mara', name: 'Mara', role: 'npc' });
+    const show = (speakerMode, available) => h.status({ canUseCastVoices: true, snapshot, retrievalInfo: { available },
+      castVoices: { enabled: true, connectionId: 'local', speakerMode, profiles: [
+        { connectionId: 'local', model: 'voice', enabled: ['v'], main: 'v', narrator: 'v', npc: 'v' },
+      ] } });
+    show('local', true);
+    await waitForCast(() => !get('Voice library').disabled);
+    get('Manage Living Cast').click();
+    assert.equal(get('Expression source for Ada').value, 'fixed');
+    assert.equal(get('Expression source for Mara').value, 'fixed');
+    assert.equal(get('Expression source for Narrator'), null);
+    change('Expression source for Ada', 'dialogue');
+    assert.equal(settings().portraits[0].expressionSource, 'dialogue');
+    assert.equal(get('Speaker detection').value, 'local');
+    assert.match(document.querySelector('.sce-dialogue-hint').textContent, /Local \+ Decision/);
+    assert(!h.sent.some(item => item.type === 'story_save_cast_voices'));
+    show('decision', false);
+    assert.match(document.querySelector('.sce-dialogue-hint').textContent, /Decisions permission/);
+    show('decision', true);
+    await waitForCast(() => get('Default expression for Ada')?.value === 'Happy');
+    h.button('Done').click();
+    const button = castSpeaker(h, 'reply');
+    button.click();
+    const decision = () => h.sent.find(item => item.type === 'story_cast_voice_decide');
+    await waitForCast(decision);
+    assert.equal(decision().includeExpressions, true);
+    assert.doesNotMatch(JSON.stringify(decision()), /LivingCast|Happy|\.png/);
+    const offsets = [...content.matchAll(/“/g)].map(match => match.index);
+    h.backend({ type: 'story_cast_voice_decision_result', outcome: 'evaluated', chatId: 'chat', requestId: decision().requestId,
+      attributions: { [offsets[0]]: 'char:ada', [offsets[1]]: 'char:ada', [offsets[2]]: 'npc:mara' },
+      expressions: { [offsets[0]]: 'Shy', [offsets[1]]: 'Hold', [offsets[2]]: 'Sad' } });
+    const read = () => h.sent.find(item => item.type === 'story_cast_voice_message');
+    await waitForCast(() => read() && requests.length);
+    assert.deepEqual(requests, [{ portrait: 'LivingCast/portraits/' + image, expression: 'Shy', preset_file: file, intensity: 1, overwrite: false }]);
+    assert.deepEqual(speech.map(item => item.text), ['Hello. I remembered.', 'Thank you.']);
+    assert.doesNotMatch(JSON.stringify(speech), /Shy|Sad|expression/);
+    const summary = button.parentElement.querySelector('[data-sce-decision-summary]').textContent;
+    assert.match(summary, /Ada → Shy/);
+    assert.doesNotMatch(summary, /Mara|Sad/);
+    h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
+    await waitForCast(() => button.getAttribute('aria-label') === 'Play with TTS');
+    assert.equal(decoded.length, 0);
+    pending.resolve(Response.json({ status: 'completed', expression: 'Shy', preset_file: file, intensity: 1,
+      output_png: false, image_path: folder + '/shy-100.jpg', image_url: '/api/view?' + new URLSearchParams({
+        type: 'output', subfolder: folder, filename: 'shy-100.jpg', v: 'e'.repeat(64) }) }));
+    await waitForCast(() => decoded.length === 1);
+    assert.equal(settings().portraits[0].still.name, 'Happy');
+    assert.match(document.querySelector('.sce-living-gallery img').src, /happy-100.jpg/);
+    get('Manage Living Cast').click();
+    change('Portrait mode for Ada', 'animation');
+    assert(get('Expression source for Ada').parentElement.hidden);
+    change('Portrait mode for Ada', 'combined');
+    assert.equal(get('Expression source for Ada').value, 'dialogue');
+    change('Expression source for Ada', 'fixed');
+    assert.equal(settings().portraits[0].expressionSource, 'fixed');
+    assert(get('Idle expression for Ada'));
+  } finally { h.restore(); }
+});
+
 test('Living Cast applies a decoded expression in place, shares presets and restores the original safely', async t => {
   const key = 'sce:living:settings:chat', origin = 'http://127.0.0.1:8188';
   const original = { id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' };

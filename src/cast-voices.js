@@ -3,6 +3,27 @@ export const DEFAULT_CAST_PREVIEW_TEXT = 'The lantern is lit. We can find our wa
 export const MAX_CAST_PREVIEW_LENGTH = 500;
 export const CAST_DECISION_TIMEOUT_MS = 3000;
 export const MAX_CAST_DECISION_TEXT = 24000;
+// Decision choices are independent of any user-defined ComfyUI preset library.
+export const CAST_EXPRESSION_CRITERIA = {
+  Hold: 'No clear visible change, ambiguous speaker or insufficient evidence.',
+  Neutral: 'Explicitly returns to a neutral or relaxed face.',
+  Happy: 'Broad smile with open eyes.',
+  Laughing: 'Laughing with narrowed eyes and a raised chin.',
+  'Big Laugh': 'Wide open smile with open eyes.',
+  Shy: 'Smiling with a downward glance.',
+  Playful: 'Wink or teasing, tilted smile.',
+  Affectionate: 'Soft, warm smile with eye contact.',
+  Pouting: 'Pursed, protruding lips.',
+  Surprised: 'Raised brows and a wide, rounded mouth.',
+  Shocked: 'Frozen stare, mouth slightly open.',
+  Afraid: 'Wide eyes and a tense mouth.',
+  Worried: 'Raised inner brows and tense lips.',
+  Sad: 'Lowered gaze, downturned lips.',
+  Angry: 'Lowered brows and pressed lips.',
+  Skeptical: 'One raised brow and a sideways glance.',
+  Thoughtful: 'Eyes turned up or away in thought.',
+  Disappointed: 'Chin down, heavy eyelids and averted gaze.',
+};
 export const MAX_CAST_PROFILES = 16;
 export const MAX_CAST_VOICES = 512;
 export const CAST_PROFILE_LIMIT_NOTICE = `All ${MAX_CAST_PROFILES} Cast Voices profiles are in use. Choose a saved connection and model to keep your existing settings.`;
@@ -277,7 +298,7 @@ export function planCastSpeech(content, { characters, profile, voices, connectio
   if (!connection?.id && !defaults.main && !Object.keys(profile.assignments).length) return [];
   const output = [];
   const leads = identifySpeakers ? characters.filter(person => person.role === 'main') : [];
-  for (const { action, text, speaker } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
+  for (const { action, text, speaker, expression } of segments ?? parseCastSpeech(content, characters, speechRules).segments) {
     const selectedVoice = speaker?.id && Object.hasOwn(profile.assignments, speaker.id)
       ? profile.assignments[speaker.id] : defaults.npcMatches.get(speaker?.id);
     const inherited = action === 'narration' ? narrator : null;
@@ -295,6 +316,11 @@ export function planCastSpeech(content, { characters, profile, voices, connectio
       && last.fallbackVoice === fallbackVoice && last.text.length + text.length < 3500) last.text += ` ${text}`;
     else output.push({ voice, text, ...(identifySpeakers ? { speakerId } : {}), ...(connectionId ? { connectionId } : {}), ...(model ? { model } : {}), ...(parameters ? { parameters } : {}),
       ...(fallbackVoice !== undefined ? { fallbackVoice } : {}) });
+    // A merged passage has a single audio boundary. Hold preserves an earlier cue.
+    if (identifySpeakers && action === 'speech' && speaker?.id && expression !== 'Hold'
+        && typeof expression === 'string' && Object.hasOwn(CAST_EXPRESSION_CRITERIA, expression)) {
+      output.at(-1).expression = expression;
+    }
   }
   return output;
 }

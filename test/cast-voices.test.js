@@ -20,6 +20,19 @@ test('a single reply routes narration, card characters, tracked NPCs and unknown
   assert(!plan.some(item => item.text.includes('Mara Venn:')));
 });
 
+test('merged dialogue uses the final confident expression while preserving original voices, text and timing groups', () => {
+  const segments = ['Shy', 'Big Laugh', 'Hold', '../arbitrary', undefined].map((expression, index) =>
+    ({ action: 'speech', speaker: characters[0], text: String(index), expression }));
+  segments.push({ action: 'speech', speaker: characters[1], text: 'Ready?', expression: 'Neutral' });
+  const options = { ...routing, identifySpeakers: true, segments };
+  const result = planCastSpeech('', options);
+  assert.deepEqual(result.map(item => item.expression), ['Big Laugh', 'Neutral']);
+  assert.deepEqual(result.map(({ expression, ...item }) => item), planCastSpeech('', {
+    ...options, segments: segments.map(({ expression, ...item }) => item),
+  }));
+  assert(!planCastSpeech('', { ...options, identifySpeakers: false }).some(item => item.expression));
+});
+
 test('hidden assignments are used while ambiguous names and host speech detection use defaults', () => {
   const content = '<p>The door opened. <internal><internal>Private tracker</internal>More private text</internal></p> *She hesitates.* “Now,” Mara said.';
   const plan = planCastSpeech(content, { ...routing, voices: routing.voices.slice(0, 2), speechRules: { asterisked: 'thought' } });

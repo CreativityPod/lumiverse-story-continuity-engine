@@ -1,4 +1,5 @@
 import { castAttachmentId } from './cast-voice-audio.js';
+import { livingExpressionQueue } from './living-cast-expressions.js';
 
 function livingVideo() {
   const clip = document.createElement('video');
@@ -180,21 +181,27 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
   const capacity = preloadNext ? 2 : 1;
   let failed = false, elapsed = 0, nextSubmission = Promise.resolve(), attachment;
   const skip = new AbortController();
+  let expressionProgress = '';
+  const expressions = livingExpressionQueue({ client, portraits, cachedOnly: mode === 'cached', notice,
+    signal: AbortSignal.any([signal, skip.signal]), videoSubmitted: () => nextSubmission,
+    progress(text) { expressionProgress = text; updateQueue(); } });
   function updateQueue() {
     if (signal.aborted) return;
     if (stage.progress || !failed && !skip.signal.aborted) {
-      const text = [...active].map(job => job.text).filter(Boolean).join(' · ');
+      const text = [...active].map(job => job.text).concat(expressionProgress).filter(Boolean).join(' · ');
       if (progress.textContent !== text) progress.textContent = progress.title = text;
     }
-    if (stage.skip) stage.skip.hidden = !active.size;
-    stage.setRendering?.(active.size > 0);
+    const busy = active.size > 0 || Boolean(expressionProgress);
+    if (stage.skip) {
+      stage.skip.hidden = !busy;
+      const audioNow = mode !== 'audio' && active.size > 0;
+      stage.skip.textContent = audioNow ? 'Audio now' : 'Skip render';
+      stage.skip.title = audioNow ? 'Use audio now' : 'Skip rendering';
+      stage.skip.setAttribute('aria-label', stage.skip.title);
+    }
+    stage.setRendering?.(busy);
   }
-  if (stage.skip) {
-    stage.skip.textContent = mode === 'audio' ? 'Skip render' : 'Audio now';
-    stage.skip.title = mode === 'audio' ? 'Skip rendering' : 'Use audio now';
-    stage.skip.setAttribute('aria-label', stage.skip.title);
-    stage.skip.onclick = () => skip.abort();
-  }
+  if (stage.skip) stage.skip.onclick = () => skip.abort();
   player.stop();
 
   function prepare(speakerId, buffer) {
@@ -299,5 +306,6 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
         JSON.stringify({ messageId, swipeId, turns: timeline }));
     } catch { notice('Audio saved. Browser storage is full, so portrait replay is unavailable.'); }
   }
-  return { prepare, start, save, preloadNext };
+  return { prepare, start, save, preloadNext, expressionSpeakers: expressions.speakers,
+    prepareExpressions: expressions.enqueue, cancelExpressions: expressions.cancel };
 }

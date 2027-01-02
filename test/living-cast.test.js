@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { floatClient, floatOrigin, livingCastWav } from '../src/living-cast-comfy.js';
+import { livingExpressionQueue } from '../src/living-cast-expressions.js';
 import { livingPerformance, livingTimelineKey, createLivingPlayer, observeLivingReplay } from '../src/living-cast-player.js';
 import { planCastSpeech } from '../src/cast-voices.js';
 
@@ -114,6 +115,94 @@ test('expressions use only the saved portrait and preset, validating the output 
     { image_path: subfolder + '/../' + filename }, { expression: 'Sad' }, { image_url: image_url.replace(v, 'bad') }]) {
     await assert.rejects(submit(), /Unexpected Living Cast expression/);
   }
+});
+
+test('automatic expressions reuse decoded stills across performances, limit submissions and respect Cached only', async t => {
+  browser(t);
+  const client = floatClient(endpoint);
+  const file = 'livingcast.json', names = ['Shy', 'Sad', 'Happy'];
+  const still = (name, version = 'c') => ({ source: image, name, intensity: 1, file, version: version.repeat(64),
+    path: 'LivingCast/expressions/' + image.slice(0, -4) + '/' + name.toLowerCase() + '-100.jpg' });
+  const ada = { image, name: 'Ada', expressionSource: 'dialogue', portraitMode: 'combined', still: still('Happy') };
+  const portraits = new Map([['ada', ada], ['mara', { ...ada, portraitMode: 'expression' }],
+    ['fixed', { ...ada, expressionSource: 'fixed' }], ['video', { ...ada, portraitMode: 'animation' }], ['@narrator', ada]]);
+  const rendered = [], decoded = [];
+  let catalogs = 0, missing = false, concurrent = 0;
+  client.expressionPresets = async () => { catalogs++; return { file, names }; };
+  client.expression = async (source, presets, name) => {
+    assert.equal(source, image);
+    assert.equal(++concurrent, 1);
+    rendered.push(name);
+    await new Promise(resolve => setImmediate(resolve));
+    concurrent--;
+    return still(name, missing ? 'd' : 'c');
+  };
+  window.HTMLImageElement.prototype.decode = async function () {
+    decoded.push(this.src);
+    if (missing && this.src.includes('v=ccc')) throw new Error('Deleted');
+  };
+  const cue = (expression, speakerId = 'ada') => ({ speakerId, expression });
+  const submitted = Promise.withResolvers();
+  function run(items, cachedOnly = false) {
+    const done = Promise.withResolvers();
+    const queue = livingExpressionQueue({ client, portraits, cachedOnly, signal: signal(), videoSubmitted: () => submitted.promise,
+      notice: done.reject, progress(text) { if (!text) done.resolve(); } });
+    assert.deepEqual([...queue.speakers], ['ada', 'mara']);
+    queue.enqueue(items);
+    return done.promise;
+  }
+  const first = run([cue('Shy'), cue('Shy', 'mara'), cue('Sad'), cue('Happy'),
+    cue('Hold'), cue('Neutral'), cue('../invalid'), cue('Shy', 'fixed'), cue('Shy', '@narrator')]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(rendered, []);
+  submitted.resolve();
+  await first;
+  assert.deepEqual(rendered, ['Shy', 'Sad']);
+  assert.equal(catalogs, 1);
+  assert.equal(decoded.length, 3);
+  assert.equal(ada.still.name, 'Happy');
+  await run([cue('Shy')]);
+  assert.equal(decoded.length, 4);
+  missing = true;
+  await run([cue('Sad')], true);
+  assert.equal(catalogs, 1);
+  assert.deepEqual(rendered, ['Shy', 'Sad']);
+  await run([cue('Sad')]);
+  assert.deepEqual(rendered, ['Shy', 'Sad', 'Sad']);
+  assert.match(decoded.at(-1), /v=ddd/);
+  client.origin = 'http://localhost:9000';
+  await run([cue('Shy')], true);
+  assert.equal(decoded.length, 7);
+  assert.equal(catalogs, 2);
+});
+
+test('skipping a queued expression cancels the ComfyUI job and leaves speech and the default portrait intact', async t => {
+  browser(t);
+  const client = floatClient(endpoint), cancelled = [], skip = document.createElement('button');
+  const queued = Promise.withResolvers(), idle = Promise.withResolvers();
+  const portrait = { image, name: 'Ada', expressionSource: 'dialogue', portraitMode: 'expression' };
+  client.expressionPresets = async () => ({ file: 'livingcast.json', names: ['Happy', 'Sad'] });
+  let posts = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (init.method === 'POST') { posts++; return Response.json({ job_id: jobId(1) }); }
+    if (init.method === 'DELETE') { cancelled.push(url); return Response.json({}); }
+    queued.resolve();
+    return Response.json({ status: 'queued' });
+  });
+  const performance = livingPerformance({ chatId: 'chat', client, signal: signal(), notice: assert.fail,
+    portraits: new Map([['ada', portrait]]), player: { stop() {}, follow() {} },
+    stage: { status: {}, skip, setRendering(active) { if (!active) idle.resolve(); } } });
+  performance.prepareExpressions(['Happy', 'Sad'].map(expression => ({ speakerId: 'ada', expression })));
+  await queued.promise;
+  assert.equal(skip.hidden, false);
+  const turn = await performance.prepare('ada', buffer);
+  assert.equal(turn.duration, buffer.duration);
+  skip.click();
+  await idle.promise;
+  assert.equal(posts, 1);
+  assert.deepEqual(cancelled, [endpoint + jobPath(1)]);
+  assert.equal(portrait.still, undefined);
+  assert.equal(skip.hidden, true);
 });
 
 test('mixed portrait modes retain every speaking turn and skip video preparation for expressions', async t => {
