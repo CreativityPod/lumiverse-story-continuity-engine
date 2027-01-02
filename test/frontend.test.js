@@ -1672,17 +1672,17 @@ test('Living Cast snapshots the immediate parent once per branch and leaves repl
     assert.deepEqual(read('branch'), parent);
     assert.equal(storage.getItem(audioKey('branch')), null);
     get('Manage Living Cast').click();
-    get('Animate portrait for Ada').click();
+    get('Show portrait for Ada').click();
     open('branch');
     assert.equal(get('ComfyUI URL').value, parent.origin);
     get('Manage Living Cast').click();
     assert.equal(get('Frame rate').value, '15');
     assert.equal(get('Playback mode').value, 'audio');
     assert.equal(get('Preload queue size').value, '6');
-    assert(get('Animate portrait for Ada').checked);
-    assert(!get('Animate portrait for Narrator').checked);
-    assert.equal(get('FLOAT expression for Lee').value, 'sad');
-    get('Animate portrait for Lee').click();
+    assert(get('Show portrait for Ada').checked);
+    assert(!get('Show portrait for Narrator').checked);
+    assert.equal(get('Animation emotion for Lee').value, 'sad');
+    get('Show portrait for Lee').click();
     fork('chat', 'branch');
     assert.deepEqual(read('branch').disabledSpeakers, ['@narrator', 'npc:lee']);
     assert.deepEqual(read('chat').disabledSpeakers, ['@narrator', 'char:ada']);
@@ -1739,7 +1739,7 @@ test('Living Cast collapses both option groups and keeps disabled portraits edit
     options.querySelector('summary').click();
     await toggled;
     assert(!options.open);
-    const ada = get('Animate portrait for Ada');
+    const ada = get('Show portrait for Ada');
     assert(ada.checked);
     ada.click();
     assert(!ada.checked && ada.isConnected);
@@ -1747,24 +1747,169 @@ test('Living Cast collapses both option groups and keeps disabled portraits edit
     assert.equal(document.querySelector('.sce-living-gallery img').alt, 'Narrator');
     assert.equal(document.querySelectorAll('.sce-living-gallery img').length, 1);
     assert(!get('Upload portrait for Ada').disabled && !get('Saved Portraits for Ada').disabled);
-    const emotion = get('FLOAT expression for Ada');
+    const emotion = get('Animation emotion for Ada');
     emotion.value = 'sad';
     emotion.dispatchEvent(new window.Event('change'));
-    assert(!get('Animate portrait for Ada').checked);
-    get('Animate portrait for Narrator').click();
+    assert(!get('Show portrait for Ada').checked);
+    get('Show portrait for Narrator').click();
     assert(!document.querySelector('.sce-living-stage'));
     assert.equal(get('Manage Living Cast').textContent, 'Manage Living Cast · 2 portraits');
     h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
     h.events.get('CHAT_SWITCHED')({ chatId: 'chat' });
     show();
     assert(!get('Frame rate').closest('details').open);
-    assert(!get('Animate portrait for Ada').checked);
-    assert(!get('Animate portrait for Narrator').checked);
-    get('Animate portrait for Ada').click();
+    assert(!get('Show portrait for Ada').checked);
+    assert(!get('Show portrait for Narrator').checked);
+    get('Show portrait for Ada').click();
     const card = document.querySelector('.sce-living-gallery figure');
     assert.equal(card.dataset.image, portraits[0].image);
     assert.equal(card.dataset.emotion, 'sad');
     assert.equal(document.querySelectorAll('.sce-living-gallery img').length, 1);
+  } finally { h.restore(); }
+});
+
+test('Living Cast applies a decoded expression in place, shares presets and restores the original safely', async t => {
+  const key = 'sce:living:settings:chat', origin = 'http://127.0.0.1:8188';
+  const original = { id: 'char:ada', image: 'a'.repeat(64) + '.png', emotion: 'happy' };
+  const narrator = { id: '@narrator', image: 'b'.repeat(64) + '.png', emotion: 'none' };
+  const file = 'livingcast.json', job_id = 'a24e71c8-904a-4354-94fd-000000000001';
+  const folder = 'LivingCast/expressions/' + original.image.slice(0, -4);
+  const version = 'c'.repeat(64);
+  let catalogs = 0, expression, fail = false, queued = false, cancelled = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === origin + '/api/livingcast/info') return Response.json({ render: true, version: 1, expression: true });
+    if (url === origin + '/api/livingcast/expressions') {
+      catalogs++;
+      return Response.json({ default_preset_file: file, presets: { [file]: ['Neutral', 'Shy', 'Sad'] } });
+    }
+    if (url === origin + '/api/livingcast/expression') {
+      expression = JSON.parse(init.body).expression;
+      return Response.json({ job_id }, { status: 202 });
+    }
+    assert.equal(url, origin + '/api/livingcast/jobs/' + job_id);
+    if (init.method === 'DELETE') { cancelled++; return Response.json({}); }
+    if (queued) return Response.json({ status: 'queued' });
+    if (fail) return Response.json({ status: 'failed', error: 'Face unavailable' });
+    const filename = expression.toLowerCase() + '-100.jpg';
+    return Response.json({ status: 'completed', expression, intensity: 1, preset_file: file, output_png: false,
+      image_path: folder + '/' + filename, image_url: '/api/view?' + new URLSearchParams({
+        filename, subfolder: folder, type: 'output', v: version }) });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({ origin, enabled: true, portraits: [original, narrator] })));
+  const get = name => document.querySelector('[aria-label="' + name + '"]');
+  const change = (name, value) => {
+    const input = get(name + ' for Ada');
+    input.value = value;
+    input.dispatchEvent(new window.Event('change'));
+  };
+  const saved = () => JSON.parse(window.localStorage.getItem(key)).portraits[0];
+  try {
+    let decode;
+    window.HTMLImageElement.prototype.decode = () => new Promise(resolve => { decode = resolve; });
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    const gallery = document.querySelector('.sce-living-gallery img');
+    const originalUrl = gallery.src;
+    get('Manage Living Cast').click();
+    assert.equal(get('Portrait mode for Ada').value, 'animation');
+    assert.equal(catalogs, 0);
+    change('Portrait mode', 'combined');
+    const narratorMode = get('Portrait mode for Narrator');
+    narratorMode.value = 'expression';
+    narratorMode.dispatchEvent(new window.Event('change'));
+    const apply = get('Apply expression for Ada');
+    await waitForCast(() => !apply.disabled);
+    assert.equal(get('Expression for Narrator').options.length, 3);
+    get('Cancel expression for Narrator').click();
+    assert.equal(narratorMode.value, 'animation');
+    change('Idle expression', 'Shy');
+    apply.click();
+    await waitForCast(() => decode);
+    assert.deepEqual(saved(), original);
+    assert.equal(gallery.src, originalUrl);
+    decode();
+    await waitForCast(() => saved().portraitMode === 'combined');
+    assert.equal(saved().image, original.image);
+    assert.equal(saved().still.name, 'Shy');
+    assert.equal(gallery.closest('figure').dataset.image, original.image);
+    assert.equal(new URL(gallery.src).searchParams.get('filename'), 'shy-100.jpg');
+    assert.equal(document.querySelector('.sce-living-thumb img').src, gallery.src);
+    change('Animation emotion', 'sad');
+    change('Portrait mode', 'expression');
+    assert(get('Animation emotion for Ada').parentElement.hidden);
+    assert.equal(saved().emotion, 'sad');
+    assert.equal(saved().portraitMode, 'expression');
+    change('Expression', 'Sad');
+    fail = true;
+    apply.click();
+    await waitForCast(() => apply.textContent === 'Retry');
+    assert.equal(saved().still.name, 'Shy');
+    assert.match(document.body.textContent, /Face unavailable/);
+    fail = false;
+    queued = true;
+    apply.click();
+    await waitForCast(() => document.body.textContent.includes('Expression queued'));
+    get('Cancel expression for Ada').click();
+    await waitForCast(() => cancelled === 1);
+    assert.equal(get('Expression for Ada').value, 'Shy');
+    assert(!get('Portrait mode for Ada').disabled);
+    change('Portrait mode', 'animation');
+    assert.equal(gallery.src, originalUrl);
+    change('Portrait mode', 'combined');
+    assert.equal(get('Idle expression for Ada').value, 'Shy');
+    assert.equal(catalogs, 1);
+    assert(gallery.isConnected);
+    gallery.dispatchEvent(new window.Event('error'));
+    assert.equal(gallery.src, originalUrl);
+    assert.equal(saved().still.name, 'Shy');
+    h.button('Done').click();
+    h.events.get('CHAT_SWITCHED')({ chatId: 'other' });
+    h.events.get('CHAT_SWITCHED')({ chatId: 'chat' });
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    assert.match(document.querySelector('.sce-living-gallery img').src, /shy-100.jpg/);
+    get('Manage Living Cast').click();
+    await waitForCast(() => get('Idle expression for Ada').value === 'Shy');
+    change('Idle expression', 'Sad');
+    get('Apply expression for Ada').click();
+    await waitForCast(() => document.body.textContent.includes('Expression queued'));
+    h.button('Done').click();
+    await waitForCast(() => cancelled === 2);
+    assert.equal(saved().still.name, 'Shy');
+  } finally { h.restore(); }
+});
+
+test('replacing an expression portrait drops its old still without enabling speech uploads', async t => {
+  const origin = 'http://127.0.0.1:8188', key = 'sce:living:settings:chat';
+  const source = 'a'.repeat(64) + '.png', replacement = 'b'.repeat(64) + '.png';
+  const still = { name: 'Shy', source, file: 'livingcast.json', version: 'd'.repeat(64),
+    path: 'LivingCast/expressions/' + source.slice(0, -4) + '/shy-100.jpg' };
+  const portrait = { id: 'char:ada', image: source, emotion: 'none', portraitMode: 'expression', still };
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url === origin + '/api/livingcast/portraits') return Response.json({ portraits: [replacement] });
+    assert.equal(url, origin + '/api/livingcast/info');
+    return Response.json({ version: 1, render: true, expression: false });
+  });
+  const h = mountHarness(false, {
+    connections: { list: async () => [] }, messages: { getContent() {}, getRecent: () => [] }, tts: { stop() {} },
+  }, () => window.localStorage.setItem(key, JSON.stringify({ origin, enabled: true, portraits: [portrait] })));
+  try {
+    h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
+    document.querySelector('[aria-label="Manage Living Cast"]').click();
+    await waitForCast(() => document.body.textContent.includes('restart ComfyUI to use expressions'));
+    document.querySelector('[aria-label="Saved Portraits for Ada"]').click();
+    await waitForCast(() => document.querySelector('.sce-saved-grid img'));
+    const img = document.querySelector('.sce-saved-grid img');
+    img.dispatchEvent(new window.Event('load'));
+    img.click();
+    h.button('Use portrait').click();
+    const [saved] = JSON.parse(window.localStorage.getItem(key)).portraits;
+    assert.equal(saved.image, replacement);
+    assert.equal(saved.portraitMode, 'expression');
+    assert.equal(saved.still, undefined);
+    const card = document.querySelector('.sce-living-gallery figure');
+    assert.equal(card.dataset.portraitMode, 'expression');
+    assert.equal(new URL(card.querySelector('img').src).searchParams.get('filename'), replacement);
   } finally { h.restore(); }
 });
 
@@ -1788,7 +1933,7 @@ test('Living Cast switch reveals connection controls after Lumiverse releases de
   try {
     h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
     await Promise.resolve();
-    const switcher = get('Animate portraits on this device');
+    const switcher = get('Enable Living Cast on this device');
     const living = switcher.closest('details');
     const manage = get('Manage Living Cast');
     assert.equal(living.nextElementSibling, manage);
@@ -2003,9 +2148,12 @@ test('Living Cast gear opens the same settings as the drawer and restores focus 
     assert(settings.contains(document.activeElement));
     drawer.click();
     assert.equal(opened, 1);
-    const emotion = settings.querySelector('[aria-label="FLOAT expression for Ada"]');
+    const emotion = settings.querySelector('[aria-label="Animation emotion for Ada"]');
     emotion.value = 'happy';
     emotion.dispatchEvent(new window.Event('change'));
+    assert.equal(gear(), original);
+    settings.querySelector('[aria-label="Show portrait for Ada"]').click();
+    settings.querySelector('[aria-label="Show portrait for Ada"]').click();
     assert(!original.isConnected);
     h.button('Done').click();
     assert.equal(document.activeElement, gear());
@@ -2075,10 +2223,10 @@ test('Living Cast protects the animation switch during saved replay and releases
     window.requestAnimationFrame = callback => { tick = callback; return 1; };
     window.cancelAnimationFrame = () => { tick = null; };
     h.status({ canUseCastVoices: true, castVoices: { enabled: true } });
-    const toggle = document.querySelector('[aria-label="Animate portraits on this device"]');
+    const toggle = document.querySelector('[aria-label="Enable Living Cast on this device"]');
     const gallery = document.querySelector('.sce-living-stage').parentElement;
     document.querySelector('[aria-label="Manage Living Cast"]').click();
-    const speakerToggle = document.querySelector('[aria-label="Animate portrait for Ada"]');
+    const speakerToggle = document.querySelector('[aria-label="Show portrait for Ada"]');
     const audio = document.createElement('audio');
     const bubble = h.message('story');
     bubble.dataset.messageId = 'story';
@@ -2361,7 +2509,7 @@ test('Living Cast stays opt-in, preserves shared-voice turns on renderer failure
     ] } });
     await waitForCast(() => !document.querySelector('button[aria-label="Voice library"]').disabled);
     assert.equal(uploads, 0);
-    const toggle = document.querySelector('[aria-label="Animate portraits on this device"]');
+    const toggle = document.querySelector('[aria-label="Enable Living Cast on this device"]');
     assert(!toggle.checked);
     toggle.click();
     h.button('Check connection').click();
@@ -2464,7 +2612,7 @@ for (const depth of [2, 4, 6]) test('Living Cast prepares ' + depth + ' future p
       assert.equal(renders, 2);
       if (!current) sources[0].onended();
     }
-    const toggle = document.querySelector('[aria-label="Animate portraits on this device"]');
+    const toggle = document.querySelector('[aria-label="Enable Living Cast on this device"]');
     assert(toggle.disabled);
     speaker.click();
     await waitForCast(() => cancelled.length === 2);
@@ -2558,18 +2706,18 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert(!get('Portrait size'));
     const manage = get('Manage Living Cast');
     assert.equal(manage.textContent, 'Manage Living Cast · 3 portraits');
-    get('Animate portraits on this device').click();
+    get('Enable Living Cast on this device').click();
     assert(manage.disabled);
     assert.equal(manage.textContent, 'Manage Living Cast · 3 portraits');
-    get('Animate portraits on this device').click();
+    get('Enable Living Cast on this device').click();
     manage.click();
     assert.equal(modal.root.querySelectorAll('.sce-living-options input[type=checkbox]').length, 7);
     assert.equal(modal.root.querySelectorAll('[role=switch]').length, 3);
-    get('Animate portrait for Narrator').click();
+    get('Show portrait for Narrator').click();
     assert.equal(document.querySelectorAll('.sce-living-gallery img').length, 2);
     assert(modal.root.contains(get('Portrait for Narrator')));
     assert(modal.root.contains(get('Portrait for Mara')));
-    assert.equal(get('FLOAT expression for Ada').selectedOptions[0].textContent, 'From speech');
+    assert.equal(get('Animation emotion for Ada').selectedOptions[0].textContent, 'From speech');
     assert.equal(get('Frame rate').value, '25');
     assert.equal(get('Playback mode').value, 'sync');
     select('Playback mode', 'cached');
@@ -2601,7 +2749,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     await waitForCast(() => jobs.length === (preload ? 2 : 1) && speech.length >= 2);
     assert.deepEqual(speech, preload ? ['Here.', 'The door clicked.', 'Yes.'] : ['Here.', 'The door clicked.']);
     assert.equal(sources.length, 0, 'synchronized playback still waits for Ada, even if Mara is ready');
-    const toggle = get('Animate portraits on this device');
+    const toggle = get('Enable Living Cast on this device');
     assert(toggle.disabled, 'locked while rendering before speech');
     assert(!manage.disabled);
     const gear = stage.querySelector('.sce-living-gear');
@@ -2609,7 +2757,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     assert.equal(renderButton.textContent, 'Audio now');
     assert(!renderButton.hidden);
     gear.click();
-    assert(get('Animate portrait for Ada').disabled);
+    assert(get('Show portrait for Ada').disabled);
     h.button('Done').click();
     assert.equal(document.activeElement, gear);
     assert(!renderButton.hidden);
@@ -2624,7 +2772,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     gear.click();
     assert.equal(get('Frame rate').value, '15');
     assert.equal(get('Preload queue size').value, '6');
-    assert(get('Animate portrait for Ada').disabled);
+    assert(get('Show portrait for Ada').disabled);
     assert.equal(get('Preload queue size').disabled, !preload);
     const video = stage.querySelector('video');
     assert(video);
@@ -2652,7 +2800,7 @@ for (const preload of [true, false]) test('Living Cast dialog saves settings and
     const read = () => h.sent.find(entry => entry.type === 'story_cast_voice_message');
     await waitForCast(read);
     assert(!toggle.disabled, 'unlocked once speech and rendering finish');
-    assert(!get('Animate portrait for Ada').disabled);
+    assert(!get('Show portrait for Ada').disabled);
     h.backend({ type: 'story_cast_voice_message_result', chatId: 'chat', requestId: read().requestId, message });
     await waitForCast(() => window.localStorage.getItem('sce:living:audio:["chat","saved"]'));
     const timeline = JSON.parse(window.localStorage.getItem('sce:living:audio:["chat","saved"]'));

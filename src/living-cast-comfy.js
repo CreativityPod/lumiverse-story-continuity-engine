@@ -95,6 +95,54 @@ export function floatClient(address) {
     return result.portraits;
   }
 
+  async function expressionPresets(signal) {
+    const info = await check(signal);
+    if (info.expression !== true) throw new Error('Update ComfyUI-LivingCast and restart ComfyUI to use expressions.');
+    const catalog = await request(livingApi + '/expressions', signal, { cache: 'no-store' });
+    const file = catalog?.default_preset_file;
+    const names = catalog?.presets?.[file];
+    if (typeof file !== 'string' || !/^[^/\\]+\.json$/.test(file) || !Array.isArray(names) || !names.length ||
+        !names.every(name => typeof name === 'string' && name.trim())) {
+      throw new Error('Unexpected Living Cast expression presets.');
+    }
+    return { file, names };
+  }
+
+  // Accept only a default-library still belonging to this exact source. Rebuild
+  // the view URL here, including when restoring settings from browser storage.
+  function expressionUrl(image, still) {
+    const folder = 'LivingCast/expressions/' + image.slice(0, image.lastIndexOf('.'));
+    const filename = typeof still?.path === 'string' && still.path.split('/').at(-1);
+    if (!floatPortrait.test(image) || still?.source !== image || !filename ||
+        still.path !== folder + '/' + filename || !/^[a-z0-9]+(?:-[a-z0-9]+)*-100\.jpg$/.test(filename) ||
+        typeof still.version !== 'string' || !/^[a-f0-9]{64}$/.test(still.version)) {
+      throw new Error('Unexpected Living Cast expression path.');
+    }
+    return origin + comfyApi + '/view?' + new URLSearchParams({ type: 'output', subfolder: folder,
+      filename, v: still.version });
+  }
+
+  async function expression(image, presets, name, signal, onProgress) {
+    if (!floatPortrait.test(image) || !presets.names.includes(name)) throw new Error('Invalid expression selection.');
+    const body = JSON.stringify({ portrait: 'LivingCast/portraits/' + image, preset_file: presets.file,
+      expression: name, intensity: 1, overwrite: false });
+    const job = await request(livingApi + '/expression', signal, { method: 'POST', body,
+      headers: { 'Content-Type': 'application/json' } });
+    const result = await monitor(livingJobPath(job?.job_id), signal, onProgress);
+    if (result.expression !== name || result.preset_file !== presets.file || result.intensity !== 1 ||
+        result.output_png !== false || typeof result.image_url !== 'string' || !result.image_url.startsWith('/api/view?')) {
+      throw new Error('Unexpected Living Cast expression result.');
+    }
+    const url = new URL(result.image_url, origin);
+    const still = { source: image, file: presets.file, name, intensity: 1, path: result.image_path,
+      version: url.searchParams.get('v') };
+    const expected = new URL(expressionUrl(image, still));
+    url.searchParams.sort();
+    expected.searchParams.sort();
+    if (url.href !== expected.href) throw new Error('Unexpected Living Cast expression URL.');
+    return still;
+  }
+
   async function portrait(file, signal) {
     const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[file.type];
     if (!ext || !file.size || file.size > 16 * 1024 * 1024) throw new Error('Choose a PNG, JPEG or WebP up to 16 MB.');
@@ -159,7 +207,19 @@ export function floatClient(address) {
     body.append('keep_uploaded_audio', 'false');
     const job = await request(livingApi + '/render', signal, { method: 'POST', body });
     const path = livingJobPath(job?.job_id);
-    const result = monitor(path, index, signal, onProgress);
+    const result = monitor(path, signal, onProgress).then(result => {
+      const videoUrl = path + '/video';
+      if (result.video_url !== videoUrl && result.video_url !== videoUrl.slice(comfyApi.length)) {
+        throw new Error('Unexpected Living Cast video URL.');
+      }
+      if (result.video_path !== undefined &&
+          (typeof result.video_path !== 'string' || !livingVideoPath.test(result.video_path))) {
+        throw new Error('Unexpected Living Cast video path.');
+      }
+      const clip = result.video_path ?? videoUrl;
+      try { window.localStorage.setItem(index, clip); } catch { /* Optional cache. */ }
+      return clip;
+    });
     inFlight.set(index, { signal, result });
     try {
       onSubmitted?.();
@@ -169,7 +229,7 @@ export function floatClient(address) {
     }
   }
 
-  async function monitor(path, index, signal, onProgress) {
+  async function monitor(path, signal, onProgress) {
     let terminal = false;
     try {
       for (;;) {
@@ -177,17 +237,7 @@ export function floatClient(address) {
         const result = await request(path, signal, { cache: 'no-store' });
         if (result?.status === 'completed') {
           terminal = true;
-          const videoUrl = path + '/video';
-          if (result.video_url !== videoUrl && result.video_url !== videoUrl.slice(comfyApi.length)) {
-            throw new Error('Unexpected Living Cast video URL.');
-          }
-          if (result.video_path !== undefined &&
-              (typeof result.video_path !== 'string' || !livingVideoPath.test(result.video_path))) {
-            throw new Error('Unexpected Living Cast video path.');
-          }
-          const clip = result.video_path ?? videoUrl;
-          try { window.localStorage.setItem(index, clip); } catch { /* Optional cache. */ }
-          return clip;
+          return result;
         }
         if (result?.status === 'failed' || result?.status === 'cancelled') {
           terminal = true;
@@ -203,5 +253,6 @@ export function floatClient(address) {
       if (!terminal) void request(path, AbortSignal.timeout(5000), { method: 'DELETE' }).catch(() => {});
     }
   }
-  return { check, portrait, savedPortraits, render, mediaUrl, origin, loopback: floatLoopback.has(new URL(origin).hostname) };
+  return { check, portrait, savedPortraits, render, mediaUrl, expressionPresets, expression, expressionUrl,
+    origin, loopback: floatLoopback.has(new URL(origin).hostname) };
 }

@@ -17,7 +17,7 @@ export function createLivingPlayer(stage, client, notice) {
   let active, frame, owner;
   let video, ahead;
   function matches(turn, card) {
-    if (!card || !(turn.videoPath || turn.filename)) return false;
+    if (!card || card.dataset.portraitMode === 'expression' || !(turn.videoPath || turn.filename)) return false;
     // Older filename-only timelines predate LAN support and have no origin.
     if (turn.videoPath || turn.origin) {
       if (turn.origin !== client.origin) return false;
@@ -25,13 +25,14 @@ export function createLivingPlayer(stage, client, notice) {
     return turn.image === card.dataset.image && turn.emotion === card.dataset.emotion;
   }
   function preloadSaved(turn) {
+    if (turn && !matches(turn, stage.cards.get(turn.speakerId))) turn = null;
     if (turn === ahead?.turn || !turn && !ahead) return;
     if (ahead) {
       ahead.clip.removeAttribute('src');
       ahead.clip.load();
       ahead = null;
     }
-    if (!turn || !matches(turn, stage.cards.get(turn.speakerId))) return;
+    if (!turn) return;
     try {
       const clip = livingVideo();
       clip.src = client.mediaUrl(turn.videoPath ?? turn.filename);
@@ -60,6 +61,9 @@ export function createLivingPlayer(stage, client, notice) {
     active.card.querySelector('small').textContent = 'Idle';
     active = null;
     stage.setSpeaker?.(null);
+    detachVideo();
+  }
+  function detachVideo() {
     if (video) {
       video.onerror = video.onplaying = null;
       video.pause();
@@ -87,6 +91,7 @@ export function createLivingPlayer(stage, client, notice) {
       card.querySelector('small').textContent = 'Speaking';
       stage.setSpeaker?.(card);
     }
+    if (video && !matches(turn, active.card)) detachVideo();
     // Audio-first turns can acquire their clip after speech has already started.
     if (active && !video && matches(turn, active.card)) attach(turn, active.card);
     if (!active || !video || video.error || active.failed) return;
@@ -195,7 +200,7 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
   function prepare(speakerId, buffer) {
     const turn = { speakerId, duration: buffer.duration, start: 0 };
     const portrait = portraits.get(speakerId);
-    if (!portrait || failed || signal.aborted || skip.signal.aborted) return Promise.resolve(turn);
+    if (!portrait || portrait.portraitMode === 'expression' || failed || signal.aborted || skip.signal.aborted) return Promise.resolve(turn);
 
     // Only the next submission waits on this gate. Playback awaits the full
     // job, including canplay. Cache hits and errors also release the gate.
@@ -205,7 +210,7 @@ export function livingPerformance({ chatId, client, portraits, stage, player, si
     const job = { text: '' };
     job.done = previous.then(async () => {
       if (active.size >= capacity) await Promise.race([...active].map(item => item.done));
-      if (failed || signal.aborted || skip.signal.aborted) return turn;
+      if (portrait.portraitMode === 'expression' || failed || signal.aborted || skip.signal.aborted) return turn;
       return render(job, turn, portrait, buffer, release);
     }).finally(release);
     return mode === 'audio' ? Promise.resolve(turn) : job.done;

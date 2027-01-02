@@ -65,7 +65,12 @@ export function setup(ctx) {
     .sce-living-person:has(.sce-living-switch:not(:checked)) .sce-living-thumb{opacity:.55}
     @media(prefers-reduced-motion:no-preference){.sce-living-switch:before{transition:transform .15s}}
     .sce-living-choice>.sce-actions{flex-basis:100%;align-items:center}
-    .sce-living-choice>select{width:auto;max-width:100%;margin-left:auto}
+    .sce-portrait-fields{display:flex;flex-wrap:wrap;align-items:end;gap:8px;flex-basis:100%;min-width:0}
+    .sce-portrait-fields>.sce-field{flex:1 1 132px;min-width:0;font-size:.77rem;color:var(--lumiverse-text-muted)}
+    .sce-portrait-fields>.sce-field:first-child{flex-basis:196px}
+    .sce-portrait-fields select{min-width:0;max-width:100%}
+    .sce-living-choice .sce-hint{flex:1 1 140px}
+    .sce-living-choice [hidden]{display:none!important}
     .sce-browse-slot{display:inline-flex}.sce-browse-slot>button:disabled{pointer-events:none}
     .sce-saved-portraits,.sce-crop{display:grid;gap:16px;color:var(--lumiverse-text);font-size:.82rem;container-type:inline-size}
     .sce-saved-portraits>.sce-actions{justify-content:flex-end}

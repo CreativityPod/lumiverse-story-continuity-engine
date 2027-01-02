@@ -75,6 +75,62 @@ const jobPath = n => '/api/livingcast/jobs/' + jobId(n);
 const storedPath = 'LivingCast/dialogue/livingcast_' + 'd'.repeat(32) + '_00001.mp4';
 const info = () => Response.json({ version: 1, render: true, node: 'LivingCastApi' });
 
+test('expressions use only the saved portrait and preset, validating the output and version before display', async t => {
+  const client = floatClient(endpoint);
+  const source = 'a'.repeat(64) + ' (2).webp';
+  const subfolder = 'LivingCast/expressions/' + source.slice(0, -5);
+  const filename = 'big-laugh-100.jpg', v = 'd'.repeat(64);
+  const image_url = '/api/view?' + new URLSearchParams({ type: 'output', subfolder, filename, v });
+  const result = { status: 'completed', image_path: subfolder + '/' + filename, image_url,
+    output_png: false, expression: 'Big Laugh', preset_file: 'livingcast.json', intensity: 1, cached: true };
+  let overrides = {}, supported = false;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    if (url === endpoint + '/api/livingcast/info') return Response.json({ version: 1, render: true, expression: supported });
+    if (url === endpoint + '/api/livingcast/expressions') return Response.json({
+      default_preset_file: 'livingcast.json', presets: { 'livingcast.json': ['Big Laugh'], 'other.json': ['Other'] },
+    });
+    if (url === endpoint + '/api/livingcast/expression') {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers['Content-Type'], 'application/json');
+      assert.deepEqual(JSON.parse(init.body), { portrait: 'LivingCast/portraits/' + source, expression: 'Big Laugh',
+        intensity: 1, preset_file: 'livingcast.json', overwrite: false });
+      return Response.json({ job_id: jobId(1) }, { status: 202 });
+    }
+    assert.equal(url, endpoint + jobPath(1));
+    return Response.json({ ...result, ...overrides });
+  });
+  await assert.rejects(client.expressionPresets(signal()), /Update ComfyUI-LivingCast/);
+  supported = true;
+  const presets = await client.expressionPresets(signal());
+  assert.deepEqual(presets.names, ['Big Laugh']);
+  await assert.rejects(client.expression(source, presets, 'Other', signal()), /Invalid expression/);
+  const submit = () => client.expression(source, presets, 'Big Laugh', signal());
+  const still = await submit();
+  assert.equal(client.expressionUrl(source, still), endpoint + image_url);
+  assert.throws(() => client.expressionUrl(image, still), /path/);
+  for (overrides of [{ image_url: 'https://other.test' + image_url }, { image_url: image_url + '&type=input' },
+    { image_path: subfolder + '/../' + filename }, { expression: 'Sad' }, { image_url: image_url.replace(v, 'bad') }]) {
+    await assert.rejects(submit(), /Unexpected Living Cast expression/);
+  }
+});
+
+test('mixed portrait modes retain every speaking turn and skip video preparation for expressions', async t => {
+  browser(t);
+  const portraits = new Map(['animation', 'expression', 'combined'].map(portraitMode =>
+    [portraitMode, { image, emotion: 'happy', portraitMode, name: portraitMode }]));
+  const rendered = [];
+  const performance = livingPerformance({ chatId: 'chat', signal: signal(), stage: { status: {} },
+    player: { stop() {}, follow() {} }, portraits, notice: assert.fail,
+    client: { render(photo, emotion, samples) { rendered.push([photo, emotion, samples.id]); return null; } } });
+  for (const id of portraits.keys()) performance.start(await performance.prepare(id, { ...buffer, id }), {}, 0);
+  assert.deepEqual(rendered, [[image, 'happy', 'animation'], [image, 'happy', 'combined']]);
+  performance.save({ id: 'm', swipe_id: 0 }, { swipe_id: 0, audio: { id: 'saved' } });
+  const saved = JSON.parse(window.localStorage.getItem(livingTimelineKey('chat', 'saved')));
+  assert.deepEqual(saved.turns.map(t => [t.speakerId, t.start]), [['animation', 0], ['expression', 1.25], ['combined', 2.5]]);
+});
+
 for (const endpoint of ['http://127.0.0.1:8188', 'https://10.10.1.5:8188'])
 test('portrait upload, speech, polling, cache hits and expired job replacement on ' + endpoint, async t => {
   browser(t);
@@ -268,6 +324,10 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   assert(video.muted && !video.hidden && !video.paused);
   assert.equal(urls.mock.callCount(), 1);
   stage.preloadNext = true;
+  cards.get('leo').dataset.portraitMode = 'expression';
+  tick();
+  assert.equal(urls.mock.callCount(), 1, 'expression-only speakers never preload a saved clip');
+  cards.get('leo').dataset.portraitMode = 'combined';
   audio.pause(); audio.currentTime = 1; tick();
   assert.equal(urls.mock.callCount(), 2);
   assert.equal(urls.mock.calls[1].arguments[0], filename);
@@ -281,6 +341,12 @@ test('saved media follows playback, pause, seek, speed and end, with no new TTS 
   assert(next.muted && !next.paused);
   assert.equal(next.currentTime, 1.5);
   assert.equal(next.playbackRate, 1.5);
+  cards.get('leo').dataset.portraitMode = 'expression';
+  tick();
+  assert(!cards.get('leo').querySelector('video'));
+  assert(cards.get('leo').hasAttribute('data-speaking'));
+  tick();
+  assert.equal(urls.mock.callCount(), 2, 'still-only replay preserves highlighting without attaching video');
   Object.defineProperty(audio, 'ended', { value: true }); tick();
   assert.equal(document.querySelector('video'), null);
   assert.equal(tick, null);

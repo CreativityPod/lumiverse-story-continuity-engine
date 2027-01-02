@@ -1,6 +1,7 @@
 import { livingImageBrowser, livingQuickGen, livingPortraitPrompt } from './living-cast-image-browser.js';
 import { decodePortrait, portraitCrop } from './living-cast-crop.js';
-import { FLOAT_EMOTIONS, LIVING_FPS, floatClient, floatOrigin } from './living-cast-comfy.js';
+import { LIVING_FPS, floatClient, floatOrigin } from './living-cast-comfy.js';
+import { displayLivingPortrait, livingExpressionSession, livingPortraitControls, livingPortraitMode } from './living-cast-expressions.js';
 import { createLivingPlayer, livingPerformance, observeLivingReplay } from './living-cast-player.js';
 
 const livingDefault = 'http://127.0.0.1:8188';
@@ -36,8 +37,8 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   details.append(element('summary', '', 'Living Cast'), body);
 
   let chatId, available = false, roster = [], characters = [], prefs = livingPrefs(null), currentKey, session, operation;
-  const master = control('switch', body, 'Animate portraits on this device', false, {}, value => change({ enabled: value }));
-  const animationHint = 'Crop a portrait around one face or reuse a saved portrait for each speaker. The selected ComfyUI server receives speech for rendering and keeps portraits and silent clips.';
+  const master = control('switch', body, 'Enable Living Cast on this device', false, {}, value => change({ enabled: value }));
+  const animationHint = 'Choose a portrait for each speaker. ComfyUI keeps portraits, expressions and silent clips. Only animation sends speech to ComfyUI.';
   const masterHint = element('div', 'sce-hint', animationHint);
   body.append(masterHint);
   const content = element('div', 'sce-details-body');
@@ -52,8 +53,9 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   const check = button(actions, 'Check connection', () => {
     if (applyServer()) void run('Checking Living Cast…', async (client, signal) => {
       const capabilities = await client.check(signal);
-      return capabilities.video_path ? 'Connected. Living Cast is ready for saved replay.'
+      const message = capabilities.video_path ? 'Connected. Living Cast is ready for saved replay.'
         : 'Connected. Update ComfyUI-LivingCast in ComfyUI Manager to replay animations after job links expire.';
+      return message + (capabilities.expression ? ' Expressions supported.' : ' Update ComfyUI-LivingCast for expressions.');
     });
   });
   const info = element('div', 'sce-hint');
@@ -117,6 +119,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   checkbox(display, 'scroll', 'Automatically scroll to speaker');
   checkbox(display, 'speakerOnly', 'Show active speaker only');
   checkbox(display, 'hideIdle', 'Hide gallery when idle');
+  display.append(element('div', 'sce-hint', 'To keep expressions visible after speech, leave both visibility filters off.'));
   const fps = select(playback, 'Frame rate', LIVING_FPS.map(n => [n, n + ' FPS']),
     value => configure({ fps: Number(value) }));
   const mode = select(playback, 'Playback mode', Object.entries(livingModes).map(([value, [label]]) => [value, label]),
@@ -134,7 +137,13 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   const rows = element('div', 'sce-living-rows');
   const browserHint = element('div', 'sce-hint');
   const generateHint = element('div', 'sce-hint');
-  let browser, quickGen, edit;
+  let browser, quickGen, edit, expressions;
+  const portraitControls = [];
+  function expressionDialog(open) {
+    expressions?.close();
+    expressions = open ? livingExpressionSession(floatClient(prefs.origin)) : null;
+    for (const update of portraitControls) update(expressions);
+  }
   function pickerStatus(hint, selector, description, reason) {
     hint.textContent = reason;
     for (const trigger of rows.querySelectorAll(selector)) {
@@ -145,11 +154,11 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   }
   const browserStatus = reason => pickerStatus(browserHint, '.sce-browse', 'Browse your Lumiverse image library', reason);
   const generateStatus = reason => pickerStatus(generateHint, '.sce-generate', 'Review a portrait prompt in QuickGen', reason);
-  const speakerHint = 'Turn off a speaker to hide their portrait and skip animation. Their voice and saved image stay the same.';
+  const speakerHint = 'Expression shows a still throughout speech. Animation + Expression returns to that still after each line. Turn off a portrait to keep just the voice.';
   const switchHint = element('div', 'sce-hint', speakerHint);
   portraits.append(switchHint, generateHint, browserHint, feedback, rows);
   const footer = element('div', 'sce-actions');
-  footer.append(element('span', 'sce-hint', 'Changes save automatically for this chat.'));
+  footer.append(element('span', 'sce-hint', 'Apply new expressions before closing. Other changes save automatically.'));
   button(footer, 'Done', () => closeSettings(), true);
   settings.append(footer);
   body.append(content);
@@ -180,6 +189,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     }
     quickGen = livingQuickGen(ctx, generateStatus);
     browser = livingImageBrowser(ctx, browserStatus);
+    expressionDialog(true);
     syncSettings();
     summary.focus({ preventScroll: true });
   }
@@ -187,6 +197,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     if (!modal) return;
     const dialog = modal;
     modal = null;
+    expressionDialog(false);
     cancelPortrait();
     quickGen?.destroy();
     quickGen = null;
@@ -268,9 +279,14 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     catch { settingsNotice('Browser storage unavailable. These settings will only last until you leave this chat.'); }
   }
 
-  function assign(id, image, emotion) {
+  function assign(id, image, previous) {
     const portraits = prefs.portraits.filter(p => p && p.id !== id);
-    if (image) portraits.push({ id, image, emotion });
+    if (image) {
+      // Replacing a still-only portrait must not opt that speaker into speech uploads.
+      const next = { id, image, emotion: previous?.emotion ?? 'none' };
+      if (previous?.portraitMode) next.portraitMode = livingPortraitMode(previous);
+      portraits.push(next);
+    }
     change({ portraits });
   }
 
@@ -297,7 +313,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
 
   function usePortrait(person, assigned, image) {
     cancelPortrait();
-    assign(person.id, image, assigned?.emotion ?? 'none');
+    if (assigned?.image !== image) assign(person.id, image, assigned);
     feedback.textContent = 'Portrait ready for ' + person.name + '.';
     uploadButtons.get(person.id)?.focus();
   }
@@ -439,7 +455,8 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     const thumb = element('div', 'sce-living-thumb', person.name.slice(0, 1));
     if (assigned) {
       const image = element('img');
-      image.alt = ''; image.src = client.mediaUrl(assigned.image, true);
+      image.alt = '';
+      displayLivingPortrait(image, client, assigned);
       thumb.replaceChildren(image);
     }
     const options = element('div', 'sce-living-choice');
@@ -447,7 +464,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     const toggle = element('input', 'sce-living-switch');
     toggle.type = 'checkbox';
     toggle.setAttribute('role', 'switch');
-    toggle.setAttribute('aria-label', 'Animate portrait for ' + person.name);
+    toggle.setAttribute('aria-label', 'Show portrait for ' + person.name);
     toggle.checked = !prefs.disabledSpeakers.includes(person.id);
     toggle.addEventListener('change', () => {
       prefs.disabledSpeakers = prefs.disabledSpeakers.filter(id => id !== person.id);
@@ -490,15 +507,15 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       const remove = button(choose, 'Remove', () => assign(person.id));
       remove.title = 'Remove this portrait assignment';
       remove.setAttribute('aria-label', 'Remove portrait for ' + person.name);
-      const emotion = element('select', 'sce-control');
-      emotion.setAttribute('aria-label', 'FLOAT expression for ' + person.name);
-      for (const value of FLOAT_EMOTIONS) {
-        const option = element('option', '', value === 'none' ? 'From speech' : value[0].toUpperCase() + value.slice(1));
-        option.value = value; emotion.append(option);
-      }
-      emotion.value = assigned.emotion;
-      emotion.addEventListener('change', () => assign(person.id, assigned.image, emotion.value));
-      options.append(emotion);
+      portraitControls.push(livingPortraitControls({ element, button, select, options, client, person, assigned,
+        commit(patch) {
+          Object.assign(assigned, patch);
+          Object.assign(assignedPortraits.get(person.id), patch);
+          displayLivingPortrait(thumb.firstChild, client, assigned);
+          session?.stage.updatePortrait(person.id);
+          store();
+        },
+      }));
     }
     options.append(choose, file); row.append(thumb, options); rows.append(row);
   }
@@ -541,17 +558,23 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     skip.hidden = true;
     const list = element('div', 'sce-living-gallery');
     const cards = new Map();
-    for (const [id, item] of portraits) {
-      const card = element('figure');
+    function updatePortrait(id) {
+      const card = cards.get(id);
+      if (!card) return;
+      const item = portraits.get(id);
       card.dataset.image = item.image;
       card.dataset.emotion = item.emotion;
+      card.dataset.portraitMode = livingPortraitMode(item);
+      displayLivingPortrait(card.querySelector('img'), client, item, notice);
+    }
+    for (const [id, item] of portraits) {
+      const card = element('figure');
       const image = element('img');
       image.alt = item.name;
-      image.addEventListener('error', () => notice('Portrait unavailable. Check ComfyUI.'));
-      image.src = client.mediaUrl(item.image, true);
       const caption = element('figcaption');
       caption.append(element('strong', '', item.name), element('small', '', 'Idle'));
       card.append(image, caption); list.append(card); cards.set(id, card);
+      updatePortrait(id);
     }
     root.append(header, list); widget.root.append(root);
     const lifecycle = new AbortController();
@@ -589,7 +612,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
       updateVisibility();
       updateCards();
     }
-    const stage = { cards, status, progress, skip, signal: lifecycle.signal,
+    const stage = { cards, status, progress, skip, updatePortrait, signal: lifecycle.signal,
       get preloadNext() { return prefs.preloadNext; },
       setGenerating(value) { generating = value; updateMaster(); },
       setPlaying(value, paused = false) { playing = value; replayPaused = paused; updateMaster(); updateVisibility(); },
@@ -604,6 +627,8 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
   }
 
   function teardown() {
+    expressionDialog(false);
+    portraitControls.length = 0;
     cancelPortrait();
     operation?.abort(); operation = null; check.disabled = false;
     if (session) { session.destroy(); session = null; }
@@ -647,6 +672,7 @@ export function createLivingCast(ctx, { fields, element, button, control }) {
     const count = assignedPortraits.size;
     manage.textContent = 'Manage Living Cast' + (count ? ' · ' + count + (count === 1 ? ' portrait' : ' portraits') : '');
     if (content.hidden) { closeSettings(); return; }
+    if (modal) expressionDialog(true);
     browserStatus(browserHint.textContent);
     generateStatus(generateHint.textContent);
     rebuildStage(client);

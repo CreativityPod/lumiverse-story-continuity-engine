@@ -116,11 +116,21 @@ Chats using the same card share TTS settings and the voice library. Individual v
 
 ## Living Cast
 
-Living Cast animates portraits during Cast Voices playback. Use a trusted ComfyUI server because your browser sends it portraits and speech.
+Living Cast shows a portrait for each speaker during Cast Voices playback. Use a trusted ComfyUI server. It stores portraits, expressive images and silent clips. Only animated speakers send speech to ComfyUI.
 
 1. Enable Cast Voices and grant **UI Panels**. Install [ComfyUI-LivingCast](https://github.com/CreativityPod/ComfyUI-LivingCast) through ComfyUI Manager and restart ComfyUI.
-2. Open Lumiverse over HTTPS or localhost. Under **Cast Voices → Living Cast**, turn on **Animate portraits on this device**. Set **ComfyUI URL** to your local or trusted LAN server and select **Check connection**. If needed, add the CORS option shown in the drawer to your ComfyUI launch command and restart it.
-3. Open **Manage Living Cast**, choose **Upload** or **Saved Portraits** beside a speaker, then select **Use portrait**. Click the speaker on a reply to play it.
+2. Open Lumiverse over HTTPS or localhost. Under **Cast Voices → Living Cast**, turn on **Enable Living Cast on this device**. Set **ComfyUI URL** to your local or trusted LAN server and select **Check connection**. If needed, add the CORS option shown in the drawer to your ComfyUI launch command and restart it.
+3. Open **Manage Living Cast**, choose **Upload** or **Saved Portraits** beside a speaker, then select **Use portrait**. Choose a **Portrait mode** for each speaker. Click the speaker on a reply to play it.
+
+| Portrait mode | During speech | Between lines |
+| --- | --- | --- |
+| **Animation** (default) | Lip-sync video | Original portrait |
+| **Expression** | Highlighted still, no video job | Selected expression |
+| **Animation + Expression** | Lip-sync video | Selected expression, also visible before the first line |
+
+For expressions, install the [LivingCast expression API dependencies](https://github.com/CreativityPod/ComfyUI-LivingCast#livingcast-expression-api) including AdvancedLivePortrait-Universal. Select a preset and click **Apply expression**. Keep the dialog open until the thumbnail updates. Each image comes from the saved original. If you replace the original, apply a new expression. Leave **Show active speaker only** and **Hide gallery when idle** off to see expressions after speech.
+
+Replay uses the current portrait mode and expression. It plays compatible clips from the recording without generating new media. Lines recorded in Expression mode have no clip. If an expression file is missing, the original appears until you apply the preset again.
 
 The **gear beside Living Cast** on the floating widget reopens the same dialog. Changes save automatically. If the widget is hidden, use the drawer.
 
@@ -147,7 +157,8 @@ When you branch a chat, the new chat copies its parent’s Living Cast settings 
 | Control | What it does |
 | --- | --- |
 | **Speaker switch** | Turn it off to keep the voice and hide the portrait. Pause or stop playback and let rendering finish before changing it. |
-| **From speech** | Lets Living Cast infer the expression from speech. Choose a fixed expression to override it. |
+| **Animation emotion** | **From speech** lets FLOAT infer the emotion for the clip. A fixed emotion overrides it. |
+| **Expression** · **Idle expression** | Choose a still from the server’s default presets. **Apply expression** generates or reuses the image independently of animation emotion. |
 | **Upload** · **Image Browser** | Pick a local PNG, JPEG or WebP, or crop a Lumiverse image with [Image Browser](https://github.com/CreativityPod/lumiverse-image-browser) 0.1.10 or later. Grant Image Browser **Images** permission. |
 | **Saved Portraits** | Reuse an existing portrait from this ComfyUI server without cropping it again. |
 | **Generate** | Opens [QuickGen](https://github.com/CreativityPod/lumiverse-quick-gen) for a main character or NPC. |

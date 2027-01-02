@@ -1,3 +1,8 @@
+# 1.13.0
+
+- Choose Animation, Expression or Animation + Expression for each Living Cast speaker. Apply a saved portrait preset once and keep the expression visible between lines.
+- Expression-only speakers keep their voices and highlighting without sending speech to ComfyUI. Existing assignments continue using Animation.
+
 # 1.12.1
 
 - **World and current scene**, main characters and the user character now collapse independently in the continuity snapshot. Main character voice menus stay visible when collapsed, just like NPC voice menus.
